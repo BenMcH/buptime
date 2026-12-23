@@ -161,7 +161,7 @@ Stop Uptime Kuma (or point at a copy of its database) and run:
 
 The UI is plain HTML/CSS/JS with no CDN, no external fonts, and no build step:
 
-- Dark oxblood/crimson palette with glassy layered panels, glossy blood-drop brand mark, and CSS-only animated plasma blobs that respect `prefers-reduced-motion`.
+- Visceral oxblood/crimson design: wet layered panels, a flowing plasma backdrop with vein lattice and slow drips, glossy blood-drop brand mark and status droplets, and a gooey blood puddle that slides between navigation tabs. All motion respects `prefers-reduced-motion`.
 - Installable PWA: `manifest.webmanifest`, service worker app-shell caching with offline shell fallback; `/api/*` responses are never cached.
 - Views: login/first-run setup, dashboard with summary + monitor cards, monitor create/edit modal, monitor detail with SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
 - All user-supplied text is HTML-escaped before rendering; inputs are validated server-side.

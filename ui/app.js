@@ -11,6 +11,7 @@
     detailRange: '24h',
     publicTimer: null,
     route: '',
+    navPuddle: null,
   };
 
   // ---------- escaping & formatting ----------
@@ -157,13 +158,51 @@
     return '<svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">' +
       '<defs><linearGradient id="bm" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff5573"/><stop offset="1" stop-color="#8a0f28"/></linearGradient></defs>' +
       '<path d="M32 5c-6.5 10.5-16 19-16 30.5a16 16 0 0 0 32 0C48 24 38.5 15.5 32 5z" fill="url(#bm)"/>' +
-      '<ellipse cx="26.5" cy="38" rx="4" ry="7.5" fill="#ffe1e6" opacity=".42" transform="rotate(-18 26.5 38)"/></svg>';
+      '<ellipse cx="26.5" cy="38" rx="4" ry="7.5" fill="#ffe1e6" opacity=".42" transform="rotate(-18 26.5 38)"/>' +
+      '<path class="brand-drip" d="M32 47c0 5-2.6 7.5-2.6 10.2a2.6 2.6 0 0 0 5.2 0C34.6 54.5 32 52 32 47z" fill="#ff4767"/></svg>';
+  }
+  function positionNavPuddle(animate) {
+    const nav = document.querySelector('.topnav');
+    const puddle = nav && nav.querySelector('.nav-puddle');
+    const link = nav && nav.querySelector('.navlink.active');
+    if (!nav || !puddle || !link) return;
+    const nr = nav.getBoundingClientRect();
+    const lr = link.getBoundingClientRect();
+    const x = lr.left - nr.left;
+    const w = lr.width;
+    const y = lr.top - nr.top + 2;
+    const h = Math.max(20, lr.height - 4);
+    const prev = state.navPuddle;
+    const move = () => {
+      puddle.style.width = w + 'px';
+      puddle.style.height = h + 'px';
+      puddle.style.top = y + 'px';
+      puddle.style.transform = 'translate3d(' + x + 'px,0,0)';
+    };
+    if (animate && prev && Number.isFinite(prev.x)) {
+      puddle.style.transition = 'none';
+      puddle.style.width = prev.w + 'px';
+      puddle.style.height = h + 'px';
+      puddle.style.top = y + 'px';
+      puddle.style.transform = 'translate3d(' + prev.x + 'px,0,0)';
+      void puddle.offsetWidth;
+      puddle.style.transition = '';
+      requestAnimationFrame(() => {
+        move();
+        puddle.classList.add('is-moving');
+        setTimeout(() => puddle.classList.remove('is-moving'), 640);
+      });
+    } else {
+      move();
+    }
+    state.navPuddle = { x: x, w: w };
   }
   function shell(active) {
     app.innerHTML =
       '<header class="topbar">' +
         '<a class="brand" href="#/monitors">' + brandMarkup() + '<span>bup<b>time</b></span></a>' +
         '<nav class="topnav" aria-label="Main">' +
+          '<span class="nav-puddle" aria-hidden="true"></span>' +
           '<a class="navlink' + (active === 'monitors' ? ' active' : '') + '" href="#/monitors">Monitors</a>' +
           '<a class="navlink' + (active === 'notifications' ? ' active' : '') + '" href="#/notifications">Notifications</a>' +
           '<a class="navlink' + (active === 'status-pages' ? ' active' : '') + '" href="#/status-pages">Status pages</a>' +
@@ -172,10 +211,12 @@
         '</nav>' +
       '</header>' +
       '<main id="view-root"></main>';
+    positionNavPuddle(true);
     const logout = document.getElementById('logout-btn');
     if (logout) logout.addEventListener('click', async () => {
       try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) {}
       state.auth = null;
+      state.navPuddle = null;
       startPolling(null);
       location.hash = '#/monitors';
       boot();
@@ -515,28 +556,59 @@
     const scaleY = Math.max(maxLat, 1);
     const xOf = (x) => padL + ((x - minX) / spanX) * (W - padL - padR);
     const yOf = (y) => H - padB - (y / scaleY) * (H - padT - padB);
-    let linePts = [];
-    for (const p of pts) linePts.push(xOf(p.x).toFixed(1) + ',' + yOf(p.y).toFixed(1));
+    const coords = pts.map((p) => ({ x: xOf(p.x), y: yOf(p.y), s: p.s }));
+    // Catmull-Rom through the samples so the latency trace reads as a
+    // continuous vessel instead of a jagged polyline.
+    function curvePath(points, closeToBaseline) {
+      if (points.length === 0) return '';
+      let d = 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1);
+      for (let i = 0; i < points.length - 1; i++) {
+        const p0 = points[i - 1] || points[i];
+        const p1 = points[i];
+        const p2 = points[i + 1];
+        const p3 = points[i + 2] || p2;
+        const c1x = p1.x + (p2.x - p0.x) / 6;
+        const c1y = p1.y + (p2.y - p0.y) / 6;
+        const c2x = p2.x - (p3.x - p1.x) / 6;
+        const c2y = p2.y - (p3.y - p1.y) / 6;
+        d += ' C' + c1x.toFixed(1) + ',' + c1y.toFixed(1) + ' ' + c2x.toFixed(1) + ',' + c2y.toFixed(1) + ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1);
+      }
+      if (closeToBaseline) {
+        d += ' L' + points[points.length - 1].x.toFixed(1) + ',' + (H - padB) + ' L' + points[0].x.toFixed(1) + ',' + (H - padB) + ' Z';
+      }
+      return d;
+    }
+    const linePath = curvePath(coords, false);
+    const areaPath = curvePath(coords, true);
     let grid = '';
     for (let i = 0; i <= 3; i++) {
       const val = (scaleY * i) / 3;
       const y = yOf(val);
-      grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="rgba(255,110,130,.12)" stroke-width="1"/>';
+      grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="rgba(255,110,130,.13)" stroke-width="1" stroke-dasharray="2 5"/>';
       grid += '<text x="' + (padL - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end" fill="#bb9aa0" font-size="10">' + esc(Math.round(val)) + '</text>';
     }
     let dots = '';
-    for (const p of pts) {
-      const cx = xOf(p.x).toFixed(1), cy = yOf(p.y).toFixed(1);
-      const color = p.s === 'down' ? '#ff4d6d' : '#ff7a90';
-      dots += '<circle cx="' + cx + '" cy="' + cy + '" r="' + (p.s === 'down' ? '3' : '2') + '" fill="' + color + '"/>';
+    for (const p of coords) {
+      const cx = p.x.toFixed(1), cy = p.y.toFixed(1);
+      if (p.s === 'down') {
+        dots += '<circle cx="' + cx + '" cy="' + cy + '" r="6" fill="rgba(255,45,84,.2)"/>' +
+          '<circle cx="' + cx + '" cy="' + cy + '" r="3.4" fill="#ff2f54" stroke="#4a0410" stroke-width="1.2"/>' +
+          '<circle cx="' + cx + '" cy="' + cy + '" r="1.1" fill="rgba(255,220,224,.8)"/>';
+      } else {
+        dots += '<circle cx="' + cx + '" cy="' + cy + '" r="2.1" fill="#ff9aab" stroke="#ff2f54" stroke-width="0.8"/>';
+      }
     }
     const minLabel = new Date(minX * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const maxLabel = new Date(maxX * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     return '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="Latency history">' +
-      '<defs><linearGradient id="lg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="rgba(255,77,109,.35)"/><stop offset="1" stop-color="rgba(255,77,109,0)"/></linearGradient></defs>' +
+      '<defs>' +
+        '<linearGradient id="lg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="rgba(225,29,63,.42)"/><stop offset=".65" stop-color="rgba(122,12,32,.16)"/><stop offset="1" stop-color="rgba(122,12,32,0)"/></linearGradient>' +
+        '<filter id="vesselGlow" x="-10%" y="-30%" width="120%" height="160%"><feGaussianBlur stdDeviation="3.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>' +
+      '</defs>' +
       grid +
-      '<polyline fill="none" stroke="#ff5573" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' + linePts.join(' ') + '"/>' +
-      '<polygon fill="url(#lg)" points="' + padL + ',' + (H - padB) + ' ' + linePts.join(' ') + ' ' + (W - padR) + ',' + (H - padB) + '"/>' +
+      '<path d="' + areaPath + '" fill="url(#lg)"/>' +
+      '<path d="' + linePath + '" fill="none" stroke="#5d0717" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>' +
+      '<path d="' + linePath + '" fill="none" stroke="#ff5674" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" filter="url(#vesselGlow)"/>' +
       dots +
       '<text x="' + padL + '" y="' + (H - 6) + '" fill="#bb9aa0" font-size="10">' + esc(minLabel) + '</text>' +
       '<text x="' + (W - padR) + '" y="' + (H - 6) + '" text-anchor="end" fill="#bb9aa0" font-size="10">' + esc(maxLabel) + '</text>' +
@@ -1087,6 +1159,9 @@
   window.addEventListener('hashchange', () => {
     if (location.pathname.startsWith('/status/') || location.pathname.startsWith('/s/')) return;
     renderAdminRoute();
+  });
+  window.addEventListener('resize', () => {
+    if (document.querySelector('.nav-puddle')) positionNavPuddle(false);
   });
   window.addEventListener('beforeunload', () => { if (state.pollTimer) clearInterval(state.pollTimer); if (state.publicTimer) clearInterval(state.publicTimer); });
 
