@@ -257,10 +257,10 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     } else {
         old.kind.clone()
     }
-    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" {
+    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" || kind_raw == "ping" || kind_raw == "dns" {
         kind_raw
     } else {
-        fail ApiError { status: 400u16, message: "kind must be http, https or tcp" }
+        fail ApiError { status: 400u16, message: "kind must be http, https, tcp, ping or dns" }
     }
     let target_raw: str = if j_str(root, "target") is .Some(s) {
         s.trim().clone()
@@ -275,6 +275,11 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     let target: str = if is_http_kind(kind) {
         if !valid_http_url(target_raw) {
             fail ApiError { status: 400u16, message: "HTTP(S) monitor target must start with http:// or https://" }
+        }
+        target_raw
+    } else if kind == "ping" || kind == "dns" {
+        if target_raw.len() > 253 || target_raw.starts_with("-") || target_raw.contains("/") || target_raw.contains(" ") || target_raw.contains("\t") {
+            fail ApiError { status: 400u16, message: "${kind} monitor target must be a hostname or IP address" }
         }
         target_raw
     } else {
@@ -339,15 +344,36 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     if keyword.len() > 500 || has_control(keyword) {
         fail ApiError { status: 400u16, message: "keyword is too long or contains control characters" }
     }
+    let dns_type_raw: str = if j_str(root, "dns_type") is .Some(s) {
+        s
+    } else if is_create {
+        "A".clone()
+    } else {
+        old.dns_type.clone()
+    }
+    let .Some(dns_type) = normalize_dns_type(dns_type_raw) else {
+        fail ApiError { status: 400u16, message: "dns_type must be A, AAAA, CNAME, MX, TXT, NS or PTR" }
+    }
+    let dns_server_raw: str = if j_str(root, "dns_server") is .Some(s) {
+        s.clone()
+    } else if is_create {
+        "".clone()
+    } else {
+        old.dns_server.clone()
+    }
+    let dns_server: str = dns_server_raw.trim().clone()
+    if dns_server.len() > 255 || has_control(dns_server) || dns_server.contains(" ") || dns_server.contains("/") {
+        fail ApiError { status: 400u16, message: "dns_server must be empty or a resolver IP/hostname (optionally :port)" }
+    }
     let notes: str = if j_str(root, "notes") is .Some(s) { s } else if is_create { "".clone() } else { old.notes.clone() }
     if notes.len() > 4000 || has_control(notes) {
         fail ApiError { status: 400u16, message: "notes are too long or contain control characters" }
     }
     MonitorInput {
         name,
-        kind,
+        kind: kind.clone(),
         target,
-        port: if is_http_kind(kind.clone()) { 0i64 } else { port },
+        port: if kind == "tcp" { port } else { 0i64 },
         interval_sec,
         timeout_ms,
         retries,
@@ -355,6 +381,8 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
         method: method_raw,
         expected_status,
         keyword,
+        dns_type: if kind == "dns" { dns_type } else { "A".clone() },
+        dns_server: if kind == "dns" { dns_server } else { "".clone() },
         notes,
     }
 }
@@ -443,6 +471,8 @@ priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) {
     w.field_str("method", m.method)
     w.field_i64("expected_status", m.expected_status)
     w.field_str("keyword", m.keyword)
+    w.field_str("dns_type", m.dns_type)
+    w.field_str("dns_server", m.dns_server)
     w.field_str("notes", m.notes)
     w.field_str("last_status", m.last_status)
     w.field_f64("last_latency_ms", m.last_latency_ms)
@@ -1102,6 +1132,10 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
         w.field_i64("id", m.id)
         w.field_str("name", m.name)
         w.field_str("kind", m.kind)
+        w.field_str("target", m.target)
+        w.field_i64("port", m.port)
+        w.field_str("dns_type", m.dns_type)
+        w.field_str("dns_server", m.dns_server)
         w.field_str("status", m.last_status)
         w.field_f64("latency_ms", m.last_latency_ms)
         w.field_i64("last_checked_at", m.last_checked_at)

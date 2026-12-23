@@ -13,6 +13,11 @@ Environment=BUPTIME_ADMIN_PASSWORD=replace-with-a-long-password
 Environment=BUPTIME_RETENTION_DAYS=14
 Restart=on-failure
 RestartSec=3
+# ICMP ping monitors: native raw ICMP sockets need CAP_NET_RAW, and the same
+# capability lets the /bin/ping fallback work even with NoNewPrivileges=true
+# (which blocks /bin/ping's file capabilities from being gained on exec).
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
 # Basic hardening; buptime only needs its data directory and outbound probes.
 NoNewPrivileges=true
 PrivateTmp=true

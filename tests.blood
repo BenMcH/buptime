@@ -14,7 +14,7 @@ test "parse_kuma_time handles seconds, milliseconds and UTC text" {
     assert parse_kuma_time("not-a-date") is .None
 }
 
-test "map_kuma_monitor maps http, keyword and tcp rows" {
+test "map_kuma_monitor maps http, keyword, tcp, ping and dns rows" {
     let http_row = KumaMonitorRow {
         id: "7",
         name: "Example HTTP",
@@ -32,6 +32,8 @@ test "map_kuma_monitor maps http, keyword and tcp rows" {
         timeout: "10",
         notes: "",
         description: "",
+        dns_type_col: "",
+        dns_server_col: "",
     }
     let mapped = map_kuma_monitor(http_row) ?? (fail ApiError { status: 500u16, message: "expected http mapping" })
     assert mapped.kuma_id == 7i64
@@ -62,6 +64,8 @@ test "map_kuma_monitor maps http, keyword and tcp rows" {
         timeout: "48",
         notes: "n",
         description: "d",
+        dns_type_col: "",
+        dns_server_col: "",
     }
     let mapped_kw = map_kuma_monitor(kw_row) ?? (fail ApiError { status: 500u16, message: "expected keyword mapping" })
     assert mapped_kw.input.kind == "http"
@@ -87,6 +91,8 @@ test "map_kuma_monitor maps http, keyword and tcp rows" {
         timeout: "5",
         notes: "",
         description: "",
+        dns_type_col: "",
+        dns_server_col: "",
     }
     let mapped_tcp = map_kuma_monitor(tcp_row) ?? (fail ApiError { status: 500u16, message: "expected tcp mapping" })
     assert mapped_tcp.input.kind == "tcp"
@@ -112,8 +118,65 @@ test "map_kuma_monitor maps http, keyword and tcp rows" {
         timeout: "10",
         notes: "",
         description: "",
+        dns_type_col: "",
+        dns_server_col: "",
     }
-    assert map_kuma_monitor(ping_row) is .None
+    let mapped_ping = map_kuma_monitor(ping_row) ?? (fail ApiError { status: 500u16, message: "expected ping mapping" })
+    assert mapped_ping.input.kind == "ping"
+    assert mapped_ping.input.target == "127.0.0.1"
+    assert mapped_ping.input.port == 0i64
+
+    let dns_row = KumaMonitorRow {
+        id: "11",
+        name: "DNS Check",
+        kind_col: "dns",
+        url: "",
+        hostname: "example.com",
+        port: "",
+        interval: "120",
+        retries: "0",
+        maxretries: "3",
+        active: "1",
+        keyword: "93.184",
+        accepted_statuscodes_json: "",
+        method: "",
+        timeout: "5",
+        notes: "dns note",
+        description: "",
+        dns_type_col: "a",
+        dns_server_col: "1.1.1.1",
+    }
+    let mapped_dns = map_kuma_monitor(dns_row) ?? (fail ApiError { status: 500u16, message: "expected dns mapping" })
+    assert mapped_dns.input.kind == "dns"
+    assert mapped_dns.input.target == "example.com"
+    assert mapped_dns.input.dns_type == "A"
+    assert mapped_dns.input.dns_server == "1.1.1.1"
+    assert mapped_dns.input.keyword == "93.184"
+    assert mapped_dns.input.interval_sec == 120i64
+    assert mapped_dns.input.retries == 3i64
+    assert mapped_dns.input.timeout_ms == 5000i64
+
+    let unsupported = KumaMonitorRow {
+        id: "12",
+        name: "Docker",
+        kind_col: "docker",
+        url: "",
+        hostname: "app",
+        port: "",
+        interval: "60",
+        retries: "0",
+        maxretries: "0",
+        active: "1",
+        keyword: "",
+        accepted_statuscodes_json: "",
+        method: "",
+        timeout: "10",
+        notes: "",
+        description: "",
+        dns_type_col: "",
+        dns_server_col: "",
+    }
+    assert map_kuma_monitor(unsupported) is .None
 }
 
 test "map_kuma_heartbeat maps status and filters cutoff" {
@@ -150,6 +213,8 @@ test "store aggregates uptime stats and prunes old heartbeats" {
             method: "GET",
             expected_status: 0i64,
             keyword: "",
+            dns_type: "A".clone(),
+            dns_server: "".clone(),
             notes: "",
         }
         let m = insert_monitor(input, 100i64, 160i64)?
@@ -203,9 +268,9 @@ test "import_into_db maps monitors, imports window heartbeats and reuses monitor
         let now: i64 = 1_800_000_000i64
         let cutoff: i64 = now - 14i64 * 86_400i64
         let monitors: Vec<KumaMonitorRow> = [
-            KumaMonitorRow { id: "10", name: "HTTP One", kind_col: "http", url: "http://example.test/", hostname: "", port: "", interval: "60", retries: "0", maxretries: "1", active: "1", keyword: "", accepted_statuscodes_json: "[\"200-299\"]", method: "GET", timeout: "10", notes: "", description: "" },
-            KumaMonitorRow { id: "20", name: "TCP One", kind_col: "tcp", url: "", hostname: "127.0.0.1", port: "8080", interval: "30", retries: "0", maxretries: "0", active: "1", keyword: "", accepted_statuscodes_json: "", method: "", timeout: "5", notes: "", description: "" },
-            KumaMonitorRow { id: "30", name: "Ping One", kind_col: "ping", url: "", hostname: "127.0.0.1", port: "", interval: "60", retries: "0", maxretries: "0", active: "1", keyword: "", accepted_statuscodes_json: "", method: "", timeout: "10", notes: "", description: "" },
+            KumaMonitorRow { id: "10", name: "HTTP One", kind_col: "http", url: "http://example.test/", hostname: "", port: "", interval: "60", retries: "0", maxretries: "1", active: "1", keyword: "", accepted_statuscodes_json: "[\"200-299\"]", method: "GET", timeout: "10", notes: "", description: "", dns_type_col: "", dns_server_col: "" },
+            KumaMonitorRow { id: "20", name: "TCP One", kind_col: "tcp", url: "", hostname: "127.0.0.1", port: "8080", interval: "30", retries: "0", maxretries: "0", active: "1", keyword: "", accepted_statuscodes_json: "", method: "", timeout: "5", notes: "", description: "", dns_type_col: "", dns_server_col: "" },
+            KumaMonitorRow { id: "30", name: "Ping One", kind_col: "ping", url: "", hostname: "127.0.0.1", port: "", interval: "60", retries: "0", maxretries: "0", active: "1", keyword: "", accepted_statuscodes_json: "", method: "", timeout: "10", notes: "", description: "", dns_type_col: "", dns_server_col: "" },
         ]
         let hb_now_1: str = "${now - 100i64}"
         let hb_now_2: str = "${now - 50i64}"
@@ -218,11 +283,11 @@ test "import_into_db maps monitors, imports window heartbeats and reuses monitor
             KumaHeartbeatRow { id: "4", monitor_id: "10", status: "1", msg: "old", time_text: hb_old, ping: "9" },
         ]
         let sum: ImportSummary = import_into_db(monitors, heartbeats, 14i64, cutoff, now)?
-        assert sum.monitors_imported == 2u64
-        assert sum.monitors_skipped == 1u64
+        assert sum.monitors_imported == 3u64
+        assert sum.monitors_skipped == 0u64
         assert sum.heartbeats_imported == 3u64
         let all: Vec<MonitorRow> = list_monitors()?
-        assert all.len() == 2u64
+        assert all.len() == 3u64
         let .Some(m1) = all.get_view(0) else { assert false; return }
         assert m1.name == "HTTP One"
         assert m1.last_status == "down"
@@ -231,13 +296,17 @@ test "import_into_db maps monitors, imports window heartbeats and reuses monitor
         assert m2.name == "TCP One"
         assert m2.kind == "tcp" && m2.port == 8080i64
         assert m2.last_status == "up"
+        let .Some(m3) = all.get_view(2) else { assert false; return }
+        assert m3.name == "Ping One"
+        assert m3.kind == "ping"
+        assert m3.target == "127.0.0.1"
         let hb: Vec<HeartbeatRow> = list_heartbeats(m1.id, 0i64, 100u64)?
         assert hb.len() == 2u64
         let old_removed: i64 = prune_heartbeats(now)?
         assert old_removed == 3i64
 
         let monitors_only: Vec<KumaMonitorRow> = [
-            KumaMonitorRow { id: "10", name: "HTTP One", kind_col: "http", url: "http://example.test/", hostname: "", port: "", interval: "60", retries: "0", maxretries: "1", active: "1", keyword: "", accepted_statuscodes_json: "[\"200-299\"]", method: "GET", timeout: "10", notes: "", description: "" },
+            KumaMonitorRow { id: "10", name: "HTTP One", kind_col: "http", url: "http://example.test/", hostname: "", port: "", interval: "60", retries: "0", maxretries: "1", active: "1", keyword: "", accepted_statuscodes_json: "[\"200-299\"]", method: "GET", timeout: "10", notes: "", description: "", dns_type_col: "", dns_server_col: "" },
         ]
         let sum2: ImportSummary = import_into_db(monitors_only, [], 14i64, cutoff, now)?
         assert sum2.monitors_imported == 0u64
@@ -262,4 +331,160 @@ test "slugify and validation helpers" {
     assert valid_color("#c8102e")
     assert !valid_color("red")
     assert percent_decode("hello%20world") == "hello world"
+}
+
+
+test "parse_ping_output handles iputils variants and failures" {
+    let ok = parse_ping_output("64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.119 ms\n", "", true)
+    assert ok.ok
+    assert test_near(ok.latency_ms, 0.119)
+    let sub = parse_ping_output("64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time<1ms\n", "", true)
+    assert sub.ok
+    assert test_near(sub.latency_ms, 1.0)
+    let loss = parse_ping_output("--- 10.0.0.1 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms\n", "", false)
+    assert !loss.ok
+    assert loss.message == "request timed out"
+    let unreachable = parse_ping_output("From 10.0.0.1 icmp_seq=1 Destination Host Unreachable\n", "", false)
+    assert !unreachable.ok
+    assert unreachable.message == "host unreachable"
+    let denied = parse_ping_output("", "ping: socket: Operation not permitted\n", false)
+    assert !denied.ok
+    assert denied.message == "permission denied"
+    let resolve = parse_ping_output("", "ping: nonexistent.invalid: Name or service not known\n", false)
+    assert !resolve.ok
+    assert resolve.message == "could not resolve target"
+}
+
+test "dns query build, response parse and server parsing" {
+    assert dns_type_code("a") == .Some(1u16)
+    assert dns_type_code("AAAA") == .Some(28u16)
+    assert dns_type_code("bogus") is .None
+    let q = dns_build_query(0x1234u16, "example.com", 1u16) ?? (fail ApiError { status: 500u16, message: "query build failed" })
+    assert q.len() == 29u64
+    assert q[0] == 0x12u8 && q[1] == 0x34u8
+    assert q[2] == 0x01u8 && q[3] == 0x00u8
+    assert q[5] == 1u8
+    assert q[12] == 7u8 && q[13] == 101u8
+    assert dns_build_query(1u16, "", 1u16) is .None
+    assert dns_build_query(1u16, "-bad.example", 1u16) is .None
+
+    let resp: Vec<u8> = Vec.new()
+    resp.push(0x12u8); resp.push(0x34u8)
+    resp.push(0x81u8); resp.push(0x80u8)
+    resp.push(0u8); resp.push(1u8)
+    resp.push(0u8); resp.push(1u8)
+    resp.push(0u8); resp.push(0u8); resp.push(0u8); resp.push(0u8)
+    let ex: [u8] = "example"
+    let com: [u8] = "com"
+    resp.push(7u8)
+    for i in 0..ex.len() { resp.push(ex[i]) }
+    resp.push(3u8)
+    for i in 0..com.len() { resp.push(com[i]) }
+    resp.push(0u8); resp.push(0u8); resp.push(1u8); resp.push(0u8); resp.push(1u8)
+    resp.push(0xc0u8); resp.push(0x0cu8)
+    resp.push(0u8); resp.push(1u8); resp.push(0u8); resp.push(1u8)
+    resp.push(0u8); resp.push(0u8); resp.push(0u8); resp.push(60u8)
+    resp.push(0u8); resp.push(4u8)
+    resp.push(93u8); resp.push(184u8); resp.push(216u8); resp.push(34u8)
+    let parsed = dns_parse_response(resp.view_of(), 0x1234u16) ?? (fail ApiError { status: 500u16, message: "parse failed" })
+    assert parsed.rcode == 0u8
+    assert parsed.answers.len() == 1u64
+    assert (parsed.answers.get_cloned(0) ?? "") == "93.184.216.34"
+    assert dns_parse_response(resp.view_of(), 0x9999u16) is .None
+    assert dns_parse_response([1u8, 2u8], 1u16) is .None
+
+    // Synthetic AAAA answer (no question section) for 2001:db8::1.
+    let aaaa: Vec<u8> = Vec.new()
+    aaaa.push(0x12u8); aaaa.push(0x34u8); aaaa.push(0x81u8); aaaa.push(0x80u8)
+    aaaa.push(0u8); aaaa.push(0u8); aaaa.push(0u8); aaaa.push(1u8)
+    aaaa.push(0u8); aaaa.push(0u8); aaaa.push(0u8); aaaa.push(0u8)
+    aaaa.push(0u8)
+    aaaa.push(0u8); aaaa.push(28u8); aaaa.push(0u8); aaaa.push(1u8)
+    aaaa.push(0u8); aaaa.push(0u8); aaaa.push(0u8); aaaa.push(0u8)
+    aaaa.push(0u8); aaaa.push(16u8)
+    for i in 0..16u64 { aaaa.push(if i == 0u64 { 0x20u8 } else if i == 1u64 { 0x01u8 } else if i == 2u64 { 0x0du8 } else if i == 3u64 { 0xb8u8 } else if i == 15u64 { 1u8 } else { 0u8 }) }
+    let p6 = dns_parse_response(aaaa.view_of(), 0x1234u16) ?? (fail ApiError { status: 500u16, message: "aaaa parse failed" })
+    assert p6.answers.len() == 1u64
+    assert std.text.contains(p6.answers.get_cloned(0) ?? "", "2001:0db8")
+
+    resp[3] = 0x83u8
+    resp[7] = 0u8
+    let nx = dns_parse_response(resp.view_of(), 0x1234u16) ?? (fail ApiError { status: 500u16, message: "nx parse failed" })
+    assert nx.rcode == 3u8
+
+    assert parse_dns_server("1.1.1.1") == .Some(("1.1.1.1".clone(), 53u16))
+    assert parse_dns_server("127.0.0.53:5353") == .Some(("127.0.0.53".clone(), 5353u16))
+    assert parse_dns_server("[2001:db8::1]:53") == .Some(("2001:db8::1".clone(), 53u16))
+    assert parse_dns_server("2001:db8::1") == .Some(("2001:db8::1".clone(), 53u16))
+    assert parse_dns_server("bad server") is .None
+    assert parse_dns_server("1.1.1.1:0") is .None
+    assert resolv_conf_nameserver("search lan\nnameserver 127.0.0.53\nnameserver 8.8.8.8\n") == .Some("127.0.0.53".clone())
+    assert resolv_conf_nameserver("# nameserver 8.8.8.8\n") is .None
+}
+
+test "probe_ping and probe_dns work against local services" {
+    provide { std.sys.Host, std.os.Libc } {
+        let ping_row = blank_monitor()
+        ping_row.kind = "ping".clone()
+        ping_row.target = "127.0.0.1".clone()
+        ping_row.timeout_ms = 2000i64
+        let pres = probe_ping(ping_row)
+        assert pres.ok
+        assert pres.latency_ms > 0.0
+        let bad_ping = blank_monitor()
+        bad_ping.kind = "ping".clone()
+        bad_ping.target = "nonexistent.invalid".clone()
+        bad_ping.timeout_ms = 2000i64
+        let pbad = probe_ping(bad_ping)
+        assert !pbad.ok
+        assert pbad.message.len() > 0
+    }
+    provide { std.sys.Host, std.os.Libc } {
+        let dns_row = blank_monitor()
+        dns_row.kind = "dns".clone()
+        dns_row.target = "localhost".clone()
+        dns_row.timeout_ms = 3000i64
+        dns_row.dns_type = "A".clone()
+        dns_row.dns_server = "127.0.0.53".clone()
+        let dres = probe_dns(dns_row)
+        assert dres.ok
+        assert dres.latency_ms > 0.0
+        let kw_row = blank_monitor()
+        kw_row.kind = "dns".clone()
+        kw_row.target = "localhost".clone()
+        kw_row.timeout_ms = 3000i64
+        kw_row.dns_server = "127.0.0.53".clone()
+        kw_row.keyword = "127.0.0".clone()
+        assert probe_dns(kw_row).ok
+        kw_row.keyword = "definitely-not-an-answer".clone()
+        let bres = probe_dns(kw_row)
+        assert !bres.ok
+        assert bres.message == "keyword not found in DNS answer"
+        let nx_row = blank_monitor()
+        nx_row.kind = "dns".clone()
+        nx_row.target = "does-not-exist.invalid".clone()
+        nx_row.timeout_ms = 3000i64
+        nx_row.dns_server = "127.0.0.53".clone()
+        let nxres = probe_dns(nx_row)
+        assert !nxres.ok
+        assert nxres.message == "NXDOMAIN (domain not found)"
+    }
+}
+
+test "icmp echo build, checksum and reply parsing" {
+    let pkt = icmp_build_echo(0x1234u16, 1u16)
+    assert pkt.len() == 24u64
+    assert pkt[0] == 8u8 && pkt[1] == 0u8
+    assert pkt[4] == 0x12u8 && pkt[5] == 0x34u8
+    assert pkt[6] == 0u8 && pkt[7] == 1u8
+    assert icmp_checksum(pkt.view_of()) == 0u16
+    let reply: Vec<u8> = Vec.new()
+    for i in 0..20u64 { reply.push(if i == 0u64 { 0x45u8 } else if i == 9u64 { 1u8 } else { 0u8 }) }
+    reply.push(0u8); reply.push(0u8); reply.push(0u8); reply.push(0u8)
+    reply.push(0x12u8); reply.push(0x34u8); reply.push(0u8); reply.push(1u8)
+    for i in 0..16u64 { reply.push(0u8) }
+    assert icmp_parse_reply(reply.view_of(), 0x1234u16, 1u16)
+    assert !icmp_parse_reply(reply.view_of(), 0x1234u16, 2u16)
+    assert !icmp_parse_reply(reply.view_of(), 0x9999u16, 1u16)
+    assert !icmp_parse_reply(reply.view_of()[0..10u64], 0x1234u16, 1u16)
 }

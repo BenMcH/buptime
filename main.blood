@@ -50,6 +50,38 @@ priv fn serve_loop(
     }
 }
 
+priv fn run_http_attempt(
+    listener: std.os.Fd,
+    host: str,
+    port: u16,
+    db_path: str,
+    ui_dir: str,
+    retention_default: i64,
+    env_pw: Option<str>,
+) -> bool needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    http.Client,
+} {
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let ui_copy: str = ui_dir.clone()
+            let ret_copy: i64 = retention_default
+            let env_copy: Option<str> = env_pw.clone()
+            provide { Api(ui_copy, ret_copy, env_copy) } {
+                serve_loop(listener, host, port, db_path, ui_dir, retention_default)
+            }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+}
+
 priv fn run_http(
     host: str,
     port: u16,
@@ -82,23 +114,19 @@ priv fn run_http(
             return
         },
     }
-    let init_ok: bool = try {
-        provide { sql.sqlite.Open(db_path, .{}) } {
-            let ui_copy: str = ui_dir.clone()
-            let ret_copy: i64 = retention_default
-            let env_copy: Option<str> = env_pw.clone()
-            provide { Api(ui_copy, ret_copy, env_copy) } {
-                serve_loop(listener, host, port, db_path, ui_dir, retention_default)
-            }
+    let attempts: i64 = 0i64
+    let started: bool = false
+    while attempts < 100i64 {
+        attempts += 1i64
+        if run_http_attempt(listener, host, port, db_path, ui_dir, retention_default, env_pw) {
+            started = true
+            break
         }
-        true
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("buptime: server failed: ${std.text.show(err)}")
-            false
-        },
+        std.time.sleep(std.time.millis(100))
     }
-    let _ = init_ok
+    if !started {
+        std.sys.Stdio.eprintln("buptime: server failed to start after retries")
+    }
     std.sys.Net.close_quiet(listener)
 }
 
@@ -113,6 +141,7 @@ pub fn main() -> u8 needs {
     std.sys.Dns,
     std.sys.TlsRoots,
     std.sys.Process,
+    std.os.Libc,
 } {
     let args: Vec<str> = std.os.args()
     if args.len() > 0u64 {

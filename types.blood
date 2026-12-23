@@ -24,6 +24,8 @@ pub struct MonitorRow {
     pub method: str
     pub expected_status: i64
     pub keyword: str
+    pub dns_type: str
+    pub dns_server: str
     pub notes: str
     pub last_status: str
     pub last_latency_ms: f64
@@ -144,6 +146,8 @@ pub struct MonitorInput {
     pub method: str
     pub expected_status: i64
     pub keyword: str,
+    pub dns_type: str,
+    pub dns_server: str,
     pub notes: str,
 }
 
@@ -168,6 +172,17 @@ pub fn is_http_kind(kind: str) -> bool {
     kind == "http" || kind == "https"
 }
 
+/// Whether a DNS record type is supported by the DNS monitor probe.
+pub fn valid_dns_type(s: str) -> bool {
+    s == "A" || s == "AAAA" || s == "CNAME" || s == "MX" || s == "TXT" || s == "NS" || s == "PTR"
+}
+
+/// Uppercase and validate a DNS record type.
+pub fn normalize_dns_type(raw: str) -> Option<str> {
+    let t: str = std.text.upper(raw.trim().clone())
+    if valid_dns_type(t.clone()) { .Some(t) } else { .None }
+}
+
 /// Blank monitor row used when parsing a create request.
 pub fn blank_monitor() -> MonitorRow {
     MonitorRow {
@@ -183,6 +198,8 @@ pub fn blank_monitor() -> MonitorRow {
         method: "GET",
         expected_status: 0i64,
         keyword: "",
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
         notes: "",
         last_status: "pending",
         last_latency_ms: 0.0,
