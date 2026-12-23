@@ -1,0 +1,265 @@
+namespace buptime
+
+priv fn test_near(a: f64, b: f64) -> bool {
+    let d: f64 = a - b
+    d < 0.000001 && d > -0.000001
+}
+
+test "parse_kuma_time handles seconds, milliseconds and UTC text" {
+    assert parse_kuma_time("1700000000") == .Some(1700000000i64)
+    assert parse_kuma_time("1700000000123") == .Some(1700000000i64)
+    assert parse_kuma_time("2026-12-23 18:00:00.000") == .Some(1798048800i64)
+    assert parse_kuma_time("2026-12-23T18:00:00Z") == .Some(1798048800i64)
+    assert parse_kuma_time("") is .None
+    assert parse_kuma_time("not-a-date") is .None
+}
+
+test "map_kuma_monitor maps http, keyword and tcp rows" {
+    let http_row = KumaMonitorRow {
+        id: "7",
+        name: "Example HTTP",
+        kind_col: "http",
+        url: "https://example.com/health",
+        hostname: "",
+        port: "",
+        interval: "60",
+        retries: "0",
+        maxretries: "2",
+        active: "1",
+        keyword: "",
+        accepted_statuscodes_json: "[\"200-299\"]",
+        method: "get",
+        timeout: "10",
+        notes: "",
+        description: "",
+    }
+    let mapped = map_kuma_monitor(http_row) ?? (fail ApiError { status: 500u16, message: "expected http mapping" })
+    assert mapped.kuma_id == 7i64
+    assert mapped.input.kind == "http"
+    assert mapped.input.target == "https://example.com/health"
+    assert mapped.input.interval_sec == 60i64
+    assert mapped.input.timeout_ms == 10000i64
+    assert mapped.input.retries == 2i64
+    assert mapped.input.method == "GET"
+    assert mapped.input.enabled
+    assert mapped.input.expected_status == 0i64
+    assert std.text.contains(mapped.input.notes, "Imported from Uptime Kuma")
+
+    let kw_row = KumaMonitorRow {
+        id: "8",
+        name: "Keyword",
+        kind_col: "keyword",
+        url: "http://example.test/",
+        hostname: "",
+        port: "",
+        interval: "30",
+        retries: "0",
+        maxretries: "0",
+        active: "0",
+        keyword: "healthy",
+        accepted_statuscodes_json: "[\"201\"]",
+        method: "GET",
+        timeout: "48",
+        notes: "n",
+        description: "d",
+    }
+    let mapped_kw = map_kuma_monitor(kw_row) ?? (fail ApiError { status: 500u16, message: "expected keyword mapping" })
+    assert mapped_kw.input.kind == "http"
+    assert !mapped_kw.input.enabled
+    assert mapped_kw.input.keyword == "healthy"
+    assert mapped_kw.input.expected_status == 201i64
+    assert mapped_kw.input.timeout_ms == 48000i64
+
+    let tcp_row = KumaMonitorRow {
+        id: "9",
+        name: "TCP",
+        kind_col: "tcp",
+        url: "",
+        hostname: "127.0.0.1",
+        port: "8080",
+        interval: "20",
+        retries: "0",
+        maxretries: "1",
+        active: "1",
+        keyword: "",
+        accepted_statuscodes_json: "",
+        method: "",
+        timeout: "5",
+        notes: "",
+        description: "",
+    }
+    let mapped_tcp = map_kuma_monitor(tcp_row) ?? (fail ApiError { status: 500u16, message: "expected tcp mapping" })
+    assert mapped_tcp.input.kind == "tcp"
+    assert mapped_tcp.input.target == "127.0.0.1"
+    assert mapped_tcp.input.port == 8080i64
+    assert mapped_tcp.input.interval_sec == 20i64
+    assert mapped_tcp.input.retries == 1i64
+
+    let ping_row = KumaMonitorRow {
+        id: "10",
+        name: "Ping",
+        kind_col: "ping",
+        url: "",
+        hostname: "127.0.0.1",
+        port: "",
+        interval: "60",
+        retries: "0",
+        maxretries: "0",
+        active: "1",
+        keyword: "",
+        accepted_statuscodes_json: "",
+        method: "",
+        timeout: "10",
+        notes: "",
+        description: "",
+    }
+    assert map_kuma_monitor(ping_row) is .None
+}
+
+test "map_kuma_heartbeat maps status and filters cutoff" {
+    let base: i64 = 1_800_000_000i64
+    let cutoff: i64 = base - 1000i64
+    let up_row = KumaHeartbeatRow { id: "1", monitor_id: "5", status: "1", msg: "OK", time_text: "${base - 100i64}", ping: "12" }
+    let h = map_kuma_heartbeat(up_row, cutoff) ?? (fail ApiError { status: 500u16, message: "expected up" })
+    assert h.kuma_monitor_id == 5i64
+    assert h.ts == base - 100i64
+    assert h.status == "up"
+    assert test_near(h.latency_ms, 12.0)
+    let down_row = KumaHeartbeatRow { id: "2", monitor_id: "5", status: "0", msg: "timeout", time_text: "${base - 90i64}", ping: "0" }
+    let hd = map_kuma_heartbeat(down_row, cutoff) ?? (fail ApiError { status: 500u16, message: "expected down" })
+    assert hd.status == "down"
+    let pending_row = KumaHeartbeatRow { id: "3", monitor_id: "5", status: "2", msg: "retrying", time_text: "${base - 80i64}", ping: "3" }
+    let hp = map_kuma_heartbeat(pending_row, cutoff) ?? (fail ApiError { status: 500u16, message: "expected pending" })
+    assert hp.status == "pending"
+    let old_row = KumaHeartbeatRow { id: "4", monitor_id: "5", status: "1", msg: "old", time_text: "${base - 5000i64}", ping: "5" }
+    assert map_kuma_heartbeat(old_row, cutoff) is .None
+}
+
+test "store aggregates uptime stats and prunes old heartbeats" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let input = MonitorInput {
+            name: "Test",
+            kind: "http",
+            target: "http://example.test/",
+            port: 0i64,
+            interval_sec: 60i64,
+            timeout_ms: 2000i64,
+            retries: 0i64,
+            enabled: true,
+            method: "GET",
+            expected_status: 0i64,
+            keyword: "",
+            notes: "",
+        }
+        let m = insert_monitor(input, 100i64, 160i64)?
+        insert_heartbeat(m.id, 1000i64, "up", 10.0, 200i64, "")?
+        insert_heartbeat(m.id, 1001i64, "up", 20.0, 200i64, "")?
+        insert_heartbeat(m.id, 1002i64, "down", 5.0, 500i64, "err")?
+        insert_heartbeat(m.id, 1003i64, "pending", 4.0, 0i64, "retry")?
+        let st: Stats = compute_stats(m.id, 0i64)?
+        assert st.up_count == 2u64 && st.down_count == 1u64 && st.pending_count == 1u64
+        assert st.sample_count == 4u64
+        assert test_near(st.uptime_pct, 66.66666666666666)
+        assert test_near(st.avg_ms, 11.666666666666666)
+        assert test_near(st.min_ms, 5.0)
+        assert test_near(st.max_ms, 20.0)
+        let removed: i64 = prune_heartbeats(1002i64)?
+        assert removed == 2i64
+        let left: Vec<HeartbeatRow> = list_heartbeats(m.id, 0i64, 100u64)?
+        assert left.len() == 2u64
+    }
+}
+
+test "notification config masks secrets and preserves them on update" {
+    let first: str = normalize_channel_config(
+        "ntfy",
+        "{\"server_url\":\"https://ntfy.example\",\"topic\":\"alerts\",\"token\":\"topsecret\",\"password\":\"pw\"}",
+        .None,
+    )?
+    assert std.text.contains(first, "topsecret")
+    let redacted: str = redact_config("ntfy", first)
+    assert !std.text.contains(redacted, "topsecret")
+    assert std.text.contains(redacted, SECRET_MASK)
+    let updated: str = normalize_channel_config(
+        "ntfy",
+        "{\"server_url\":\"https://ntfy.example\",\"topic\":\"alerts\",\"token\":\"${SECRET_MASK}\",\"password\":\"newpw\",\"priority\":5}",
+        .Some(first.clone()),
+    )?
+    assert std.text.contains(updated, "topsecret")
+    assert std.text.contains(updated, "newpw")
+    let bad = try {
+        let _ = normalize_channel_config("discord", "{\"webhook_url\":\"not a url\"}", .None)?
+        false
+    } catch {
+        _ => true,
+    }
+    assert bad
+}
+
+test "import_into_db maps monitors, imports window heartbeats and reuses monitors" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let now: i64 = 1_800_000_000i64
+        let cutoff: i64 = now - 14i64 * 86_400i64
+        let monitors: Vec<KumaMonitorRow> = [
+            KumaMonitorRow { id: "10", name: "HTTP One", kind_col: "http", url: "http://example.test/", hostname: "", port: "", interval: "60", retries: "0", maxretries: "1", active: "1", keyword: "", accepted_statuscodes_json: "[\"200-299\"]", method: "GET", timeout: "10", notes: "", description: "" },
+            KumaMonitorRow { id: "20", name: "TCP One", kind_col: "tcp", url: "", hostname: "127.0.0.1", port: "8080", interval: "30", retries: "0", maxretries: "0", active: "1", keyword: "", accepted_statuscodes_json: "", method: "", timeout: "5", notes: "", description: "" },
+            KumaMonitorRow { id: "30", name: "Ping One", kind_col: "ping", url: "", hostname: "127.0.0.1", port: "", interval: "60", retries: "0", maxretries: "0", active: "1", keyword: "", accepted_statuscodes_json: "", method: "", timeout: "10", notes: "", description: "" },
+        ]
+        let hb_now_1: str = "${now - 100i64}"
+        let hb_now_2: str = "${now - 50i64}"
+        let hb_now_3: str = "${now - 200i64}"
+        let hb_old: str = "${now - 20i64 * 86_400i64}"
+        let heartbeats: Vec<KumaHeartbeatRow> = [
+            KumaHeartbeatRow { id: "1", monitor_id: "10", status: "1", msg: "OK", time_text: hb_now_1, ping: "12" },
+            KumaHeartbeatRow { id: "2", monitor_id: "10", status: "0", msg: "timeout", time_text: hb_now_2, ping: "0" },
+            KumaHeartbeatRow { id: "3", monitor_id: "20", status: "1", msg: "connected", time_text: hb_now_3, ping: "4" },
+            KumaHeartbeatRow { id: "4", monitor_id: "10", status: "1", msg: "old", time_text: hb_old, ping: "9" },
+        ]
+        let sum: ImportSummary = import_into_db(monitors, heartbeats, 14i64, cutoff, now)?
+        assert sum.monitors_imported == 2u64
+        assert sum.monitors_skipped == 1u64
+        assert sum.heartbeats_imported == 3u64
+        let all: Vec<MonitorRow> = list_monitors()?
+        assert all.len() == 2u64
+        let .Some(m1) = all.get_view(0) else { assert false; return }
+        assert m1.name == "HTTP One"
+        assert m1.last_status == "down"
+        assert m1.retries == 1i64
+        let .Some(m2) = all.get_view(1) else { assert false; return }
+        assert m2.name == "TCP One"
+        assert m2.kind == "tcp" && m2.port == 8080i64
+        assert m2.last_status == "up"
+        let hb: Vec<HeartbeatRow> = list_heartbeats(m1.id, 0i64, 100u64)?
+        assert hb.len() == 2u64
+        let old_removed: i64 = prune_heartbeats(now)?
+        assert old_removed == 3i64
+
+        let monitors_only: Vec<KumaMonitorRow> = [
+            KumaMonitorRow { id: "10", name: "HTTP One", kind_col: "http", url: "http://example.test/", hostname: "", port: "", interval: "60", retries: "0", maxretries: "1", active: "1", keyword: "", accepted_statuscodes_json: "[\"200-299\"]", method: "GET", timeout: "10", notes: "", description: "" },
+        ]
+        let sum2: ImportSummary = import_into_db(monitors_only, [], 14i64, cutoff, now)?
+        assert sum2.monitors_imported == 0u64
+        assert sum2.monitors_reused == 1u64
+    }
+}
+
+test "scheduler jitter stays bounded" {
+    let off = jitter_offset(12345i64, 60i64)
+    assert off >= 0i64 && off <= 12i64
+    let next = next_check_at(1000i64, 60i64, 7i64)
+    assert next >= 1060i64 && next <= 1072i64
+    let initial = initial_check_at(1000i64, 60i64, 9i64)
+    assert initial >= 1000i64 && initial <= 1012i64
+}
+
+test "slugify and validation helpers" {
+    assert slugify("My Homelab Status!") == "my-homelab-status"
+    assert slugify("  Hello   World  ") == "hello-world"
+    assert valid_slug("homelab-1")
+    assert !valid_slug("Homelab")
+    assert valid_color("#c8102e")
+    assert !valid_color("red")
+    assert percent_decode("hello%20world") == "hello world"
+}

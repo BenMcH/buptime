@@ -1,0 +1,215 @@
+namespace buptime
+
+priv const USAGE: str = "buptime 0.1.0 — lightweight uptime monitor\n\nusage:\n  buptime [options]\n  buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]\n\noptions:\n  --port N             listen port (default 8080)\n  --host ADDR          listen IPv4 address (default 0.0.0.0)\n  --db PATH            SQLite database path (default buptime.db)\n  --ui-dir DIR         static UI directory (default ui)\n  --retention-days N   heartbeat retention in days (default 14, env BUPTIME_RETENTION_DAYS)\n  --version            print version\n  --help               show this help\n"
+
+priv fn parse_port(s: str) -> Option<u16> {
+    if parse_u64_text(s) is .Some(n) && n >= 1u64 && n <= 65535u64 {
+        .Some(n.to_u16())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_retention(s: str) -> Option<i64> {
+    if parse_i64_text(s) is .Some(n) && n >= 1i64 && n <= 3650i64 {
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+priv fn serve_loop(
+    listener: std.os.Fd,
+    host: str,
+    port: u16,
+    db_path: str,
+    ui_dir: str,
+    retention_default: i64,
+) -> () needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    http.Client,
+    http.ConnHandler,
+} {
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let lraw: i32 = listener.borrow().raw_fd()
+    let reactor: http.Reactor = http.Reactor.open(http.Config { max_body: 1_048_576u64 }, lraw, 1000u64) ?? return
+    let t: http.SocketTransport = http.SocketTransport { listener: lraw }
+    defer reactor.close_sockets(t)
+    let date_cache: http.DateCache = http.DateCache.new()
+    std.sys.Stdio.eprintln("buptime: listening on http://${host}:${port} (db=${db_path})")
+    while true {
+        let before_ms: u64 = std.sys.Clock.now() / 1_000_000
+        reactor.wait(before_ms) ?? return
+        let cur: http.Now = date_cache.now()
+        reactor.dispatch_handler_service_sockets(t, cur) ?? return
+    }
+}
+
+priv fn run_http(
+    host: str,
+    port: u16,
+    db_path: str,
+    ui_dir: str,
+    retention_default: i64,
+    env_pw: Option<str>,
+) -> () needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    http.Client,
+} {
+    let ip: std.sys.Ipv4Addr = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("buptime: invalid --host IPv4 address")
+            return
+        },
+    }
+    let listener: std.os.Fd = try {
+        http.listen_on(ip.bits(), port)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("buptime: could not listen on ${host}:${port}")
+            return
+        },
+    }
+    let init_ok: bool = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let ui_copy: str = ui_dir.clone()
+            let ret_copy: i64 = retention_default
+            let env_copy: Option<str> = env_pw.clone()
+            provide { Api(ui_copy, ret_copy, env_copy) } {
+                serve_loop(listener, host, port, db_path, ui_dir, retention_default)
+            }
+        }
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: server failed: ${std.text.show(err)}")
+            false
+        },
+    }
+    let _ = init_ok
+    std.sys.Net.close_quiet(listener)
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Process,
+} {
+    let args: Vec<str> = std.os.args()
+    if args.len() > 0u64 {
+        if args.get_cloned(0) is .Some(sub) && sub == "import-kuma" {
+            return run_import(args)
+        }
+    }
+    let port: u16 = 8080u16
+    let host: str = "0.0.0.0".clone()
+    let db_path: str = "buptime.db".clone()
+    let ui_dir: str = "ui".clone()
+    let retention: i64 = if std.sys.Env.var("BUPTIME_RETENTION_DAYS") is .Some(v) {
+        parse_retention(v) ?? DEFAULT_RETENTION_DAYS
+    } else {
+        DEFAULT_RETENTION_DAYS
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return 0
+        } else if a == "--version" || a == "-V" {
+            std.sys.Stdio.write_out("buptime ${VERSION}\n") ?? ()
+            return 0
+        } else if a == "--port" && i + 1u64 < args.len() {
+            i += 1u64
+            let v: str = args.get_cloned(i) ?? ""
+            if parse_port(v) is .Some(p) {
+                port = p
+            } else {
+                std.sys.Stdio.eprintln("buptime: invalid --port (expected 1..65535)")
+                return 2
+            }
+        } else if a == "--host" && i + 1u64 < args.len() {
+            i += 1u64
+            host = args.get_cloned(i) ?? "0.0.0.0"
+        } else if a == "--db" && i + 1u64 < args.len() {
+            i += 1u64
+            db_path = args.get_cloned(i) ?? "buptime.db"
+        } else if a == "--ui-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            ui_dir = args.get_cloned(i) ?? "ui"
+        } else if a == "--retention-days" && i + 1u64 < args.len() {
+            i += 1u64
+            let v: str = args.get_cloned(i) ?? ""
+            if parse_retention(v) is .Some(n) {
+                retention = n
+            } else {
+                std.sys.Stdio.eprintln("buptime: invalid --retention-days (expected 1..3650)")
+                return 2
+            }
+        } else {
+            std.sys.Stdio.eprintln("buptime: unknown option: ${a}")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        i += 1u64
+    }
+
+    std.sys.Process.ignore_sigpipe()
+    let init_ok: bool = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_schema()?
+        }
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: could not initialize database: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !init_ok { return 1 }
+    let env_pw: Option<str> = if std.sys.Env.var("BUPTIME_ADMIN_PASSWORD") is .Some(p) && p.len() > 0 {
+        .Some(p)
+    } else {
+        .None
+    }
+    let srv_host: str = host.clone()
+    let srv_db: str = db_path.clone()
+    let srv_ui: str = ui_dir.clone()
+    let sched_db: str = db_path.clone()
+    let srv_ret: i64 = retention
+    let sched_ret: i64 = retention
+    let srv_env: Option<str> = env_pw.clone()
+
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        scope {
+            let t1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_http(srv_host, port, srv_db, srv_ui, srv_ret, srv_env)
+            }
+            let t2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                run_scheduler(sched_db, sched_ret)
+            }
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t1)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t2)
+        }
+    }
+    0
+}

@@ -1,0 +1,156 @@
+namespace buptime
+
+priv fn elapsed_ms(start_ns: i64) -> f64 needs { std.sys.Clock } {
+    let now: i64 = std.time.wall_ns()
+    let d: i64 = if now > start_ns { now - start_ns } else { 0 }
+    d.to_f64() / 1_000_000.0
+}
+
+priv fn http_method_of(name: str) -> http.Method {
+    if name == "HEAD" { http.Method.Head }
+    else if name == "POST" { http.Method.Post }
+    else if name == "PUT" { http.Method.Put }
+    else { http.Method.Get }
+}
+
+/// A client error message safe to persist and show (never includes target URLs or tokens).
+pub fn safe_client_error(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => "request timed out",
+            http.RequestError.Connect { .. } => "connection failed",
+            http.RequestError.Dns { .. } => "DNS lookup failed",
+            http.RequestError.Tls { .. } => "TLS error",
+            http.RequestError.InvalidUrl { .. } => "invalid URL",
+            http.RequestError.InvalidHeader { .. } => "invalid request header",
+            http.RequestError.Insecure => "cleartext HTTP is not allowed",
+            http.RequestError.TooManyRedirects { .. } => "too many redirects",
+            http.RequestError.Transport { .. } => "transport error",
+            http.RequestError.BodyRead { .. } => "response body read failed",
+            http.RequestError.Cancelled => "request cancelled",
+            _ => "request failed",
+        },
+        http.ClientError.Response { status, .. } => "HTTP ${status}",
+    }
+}
+
+pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock } {
+    let start: i64 = std.time.wall_ns()
+    let timeout_ms: u64 = if m.timeout_ms > 0 { m.timeout_ms.to_u64() } else { 10_000u64 }
+    let req: http.ClientRequest = http.ClientRequest.new(http_method_of(m.method), m.target.clone())
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(1_048_576u64)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return ProbeResult {
+            ok: false,
+            latency_ms: elapsed_ms(start),
+            status_code: 0,
+            message: safe_client_error(err),
+        },
+    }
+    let latency: f64 = elapsed_ms(start)
+    let code: i64 = resp.status.to_i64()
+    let status_ok: bool = if m.expected_status > 0 {
+        code == m.expected_status
+    } else {
+        code >= 200 && code < 400
+    }
+    if !status_ok {
+        return ProbeResult {
+            ok: false,
+            latency_ms: latency,
+            status_code: code,
+            message: "unexpected HTTP status ${code}",
+        }
+    }
+    if m.keyword.len() > 0 {
+        let body_text: str = try {
+            resp.text()?
+        } catch {
+            err => return ProbeResult {
+                ok: false,
+                latency_ms: latency,
+                status_code: code,
+                message: safe_client_error(err),
+            },
+        }
+        if !std.text.contains(body_text, m.keyword) {
+            return ProbeResult {
+                ok: false,
+                latency_ms: latency,
+                status_code: code,
+                message: "keyword not found in response body",
+            }
+        }
+    }
+    ProbeResult {
+        ok: true,
+        latency_ms: latency,
+        status_code: code,
+        message: "",
+    }
+}
+
+priv fn parse_ip_socket(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn probe_tcp(m: view MonitorRow) -> ProbeResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let start: i64 = std.time.wall_ns()
+    let port_i: i64 = if m.port > 0 { m.port } else { 0 }
+    if port_i < 1 || port_i > 65535 {
+        return ProbeResult { ok: false, latency_ms: 0.0, status_code: 0, message: "invalid TCP port" }
+    }
+    let port: u16 = port_i.to_u16()
+    let addr_opt: Option<std.sys.SocketAddr> = if parse_ip_socket(m.target, port) is .Some(a) {
+        .Some(a)
+    } else {
+        let resolved: Vec<str> = try {
+            std.sys.Dns.resolve(m.target)?
+        } catch {
+            _ => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "DNS lookup failed" },
+        }
+        if resolved.len() == 0 {
+            return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "DNS lookup returned no addresses" }
+        }
+        let first: str = resolved.get_cloned(0) ?? ""
+        parse_ip_socket(first, port)
+    }
+    let .Some(addr) = addr_opt else {
+        return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve target address" }
+    }
+    let timeout_ms: i64 = if m.timeout_ms > 0 { m.timeout_ms } else { 10_000 }
+    let ts: std.os.Timespec = std.os.Timespec {
+        sec: timeout_ms / 1000,
+        nsec: (timeout_ms % 1000) * 1_000_000,
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, Option.Some(ts))?
+    } catch {
+        err => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "connection failed: ${std.text.show(err)}" },
+    }
+    let latency: f64 = elapsed_ms(start)
+    std.sys.Net.close_quiet(move fd)
+    ProbeResult { ok: true, latency_ms: latency, status_code: 0, message: "" }
+}
+
+pub fn probe_monitor(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns } {
+    if is_http_kind(m.kind) {
+        probe_http(m)
+    } else if m.kind == "tcp" {
+        probe_tcp(m)
+    } else {
+        ProbeResult { ok: false, latency_ms: 0.0, status_code: 0, message: "unsupported monitor type" }
+    }
+}

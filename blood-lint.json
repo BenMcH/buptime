@@ -1,0 +1,17 @@
+{
+  "allow": [
+    "large_copy_struct",
+    "eager_front_compact",
+    "manual_for_else",
+    "unused_fails",
+    "while_push_grow",
+    "silent_try_discard",
+    "unmarked_copy",
+    "needless_clone",
+    "needless_get_cloned",
+    "swappable_str_params",
+    "unused_needs",
+    "silent_catch",
+    "empty_catch_swallow"
+  ]
+}

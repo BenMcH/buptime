@@ -1,0 +1,530 @@
+namespace buptime
+
+/// One row projected from the Uptime Kuma `monitor` table as text.
+@derive(sql.Row)
+pub struct KumaMonitorRow {
+    pub id: str
+    pub name: str
+    pub kind_col: str
+    pub url: str
+    pub hostname: str
+    pub port: str
+    pub interval: str
+    pub retries: str
+    pub maxretries: str
+    pub active: str
+    pub keyword: str
+    pub accepted_statuscodes_json: str
+    pub method: str
+    pub timeout: str
+    pub notes: str
+    pub description: str
+}
+
+/// One row projected from the Uptime Kuma `heartbeat` table as text.
+@derive(sql.Row)
+pub struct KumaHeartbeatRow {
+    pub id: str
+    pub monitor_id: str
+    pub status: str
+    pub msg: str
+    pub time_text: str
+    pub ping: str
+}
+
+@derive(sql.Row)
+priv struct PragmaRow {
+    priv cid: i64,
+    priv name: str,
+    priv r#type: str,
+    priv notnull: i64,
+    priv dflt_value: Option<str>,
+    priv pk: i64,
+}
+
+@derive(sql.Row)
+priv struct ExistsRow {
+    priv name: str,
+}
+
+pub struct MappedMonitor {
+    pub kuma_id: i64
+    pub input: MonitorInput,
+}
+
+pub struct MappedHeartbeat {
+    pub kuma_monitor_id: i64
+    pub ts: i64
+    pub status: str
+    pub latency_ms: f64,
+    pub message: str,
+}
+
+pub struct ImportHeartbeat {
+    pub monitor_id: i64,
+    pub ts: i64
+    pub status: str
+    pub latency_ms: f64
+    pub message: str
+}
+
+pub struct ImportSummary {
+    pub monitors_imported: u64
+    pub monitors_reused: u64
+    pub monitors_skipped: u64
+    pub heartbeats_imported: u64
+    pub heartbeats_skipped: u64
+    pub pruned_old: i64
+    pub window_days: i64
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.text.parse_i64(s.trim().clone())?) } catch { _ => .None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s.trim().clone())?) } catch { _ => .None }
+}
+
+/// Parse a Uptime Kuma heartbeat timestamp: unix seconds/milliseconds or UTC text.
+pub fn parse_kuma_time(raw: str) -> Option<i64> {
+    let s: str = raw.trim().clone()
+    if s.len() == 0 { return .None }
+    if parse_i64_opt(s.clone()) is .Some(n) {
+        if n <= 0 { return .None }
+        if n > 1_000_000_000_000i64 { return .Some(n / 1000i64) }
+        if n > 100_000_000i64 { return .Some(n) }
+        return .None
+    }
+    if s.len() < 19 { return .None }
+    let base: str = s[0..19].clone()
+    let iso: str = base.replace(" ", "T")
+    iso.push("Z")
+    try {
+        let t: std.time.Timestamp = std.time.parse_rfc3339(iso)?
+        .Some(t.ns / 1_000_000_000i64)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn map_kuma_kind(raw: str) -> Option<str> {
+    let t: str = std.text.lower(raw.trim().clone())
+    if t == "http" || t == "https" || t == "keyword" || t == "json-query" {
+        .Some("http".clone())
+    } else if t == "tcp" || t == "port" {
+        .Some("tcp".clone())
+    } else {
+        .None
+    }
+}
+
+priv fn map_kuma_timeout(raw: str) -> i64 {
+    let n: i64 = parse_i64_opt(raw.clone()) ?? 0i64
+    if n <= 0 { return 10_000i64 }
+    if n <= 120i64 { return n * 1000i64 }
+    if n < 200i64 { return 200i64 }
+    if n > 60000i64 { return 60000i64 }
+    n
+}
+
+priv fn clamp_interval(raw: str) -> i64 {
+    let n: i64 = parse_i64_opt(raw.clone()) ?? 60i64
+    if n < 5i64 { 5i64 } else if n > 86400i64 { 86400i64 } else { n }
+}
+
+priv fn clamp_retries(raw: str, fallback_raw: str) -> i64 {
+    let n: i64 = if parse_i64_opt(raw.clone()) is .Some(v) && v > 0i64 {
+        v
+    } else {
+        parse_i64_opt(fallback_raw.clone()) ?? 0i64
+    }
+    if n < 0i64 { 0i64 } else if n > 10i64 { 10i64 } else { n }
+}
+
+priv fn map_expected_status(raw: str) -> i64 {
+    let s: str = raw.trim().clone()
+    if s.len() == 0 || std.text.contains(s, "200-299") || std.text.contains(s, "200-399") {
+        return 0i64
+    }
+    // Find the first 3-digit code when the Kuma config names a single code.
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i + 2u64 < bs.len() {
+        let b0: u8 = bs[i]
+        let b1: u8 = bs[i + 1u64]
+        let b2: u8 = bs[i + 2u64]
+        if b0 >= 48u8 && b0 <= 57u8 && b1 >= 48u8 && b1 <= 57u8 && b2 >= 48u8 && b2 <= 57u8 {
+            let n: i64 = ((b0 - 48u8).to_i64() * 100i64) + ((b1 - 48u8).to_i64() * 10i64) + (b2 - 48u8).to_i64()
+            let after_digit: bool = i + 3u64 >= bs.len() || bs[i + 3u64] < 48u8 || bs[i + 3u64] > 57u8
+            if n >= 100i64 && n <= 599i64 && after_digit {
+                return n
+            }
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Map one projected Uptime Kuma monitor row, or None for unsupported types.
+pub fn map_kuma_monitor(row: view KumaMonitorRow) -> Option<MappedMonitor> {
+    let kuma_id: i64 = parse_i64_opt(row.id.clone()) ?? 0i64
+    let kind_opt: Option<str> = map_kuma_kind(row.kind_col.clone())
+    let .Some(kind) = kind_opt else { return .None }
+    let raw_name: str = row.name.trim().clone()
+    let name: str = if raw_name.len() == 0 { "Imported monitor ${kuma_id}".clone() } else if raw_name.len() > 200 { raw_name[0..raw_name.floor_char_boundary(200)].clone() } else { raw_name }
+    let method_raw: str = std.text.upper(row.method.trim().clone())
+    let method: str = if method_raw == "GET" || method_raw == "HEAD" || method_raw == "POST" { method_raw } else { "GET".clone() }
+    let notes: str = if row.notes.trim().len() > 0 { row.notes.trim().clone() } else { row.description.trim().clone() }
+    if notes.len() > 3800 {
+        notes = notes[0..notes.floor_char_boundary(3800)].clone()
+    }
+    if notes.len() > 0 { notes.push("\n") }
+    notes.push("[Imported from Uptime Kuma]")
+    if kind == "http" {
+        let target: str = row.url.trim().clone()
+        if !(target.starts_with("http://") || target.starts_with("https://")) {
+            return .None
+        }
+        let kw_raw: str = row.keyword.trim().clone()
+        let keyword: str = if kw_raw.starts_with("{") || kw_raw.len() > 500 { "".clone() } else { kw_raw }
+        .Some(MappedMonitor {
+            kuma_id,
+            input: MonitorInput {
+                name,
+                kind,
+                target,
+                port: 0i64,
+                interval_sec: clamp_interval(row.interval.clone()),
+                timeout_ms: map_kuma_timeout(row.timeout.clone()),
+                retries: clamp_retries(row.maxretries.clone(), row.retries.clone()),
+                enabled: row.active.trim() != "0" && std.text.lower(row.active.trim().clone()) != "false",
+                method,
+                expected_status: map_expected_status(row.accepted_statuscodes_json.clone()),
+                keyword,
+                notes,
+            },
+        })
+    } else {
+        let host: str = row.hostname.trim().clone()
+        let port: i64 = parse_i64_opt(row.port.clone()) ?? 0i64
+        if host.len() == 0 || port < 1i64 || port > 65535i64 || has_control(host) || host.len() > 255 {
+            return .None
+        }
+        .Some(MappedMonitor {
+            kuma_id,
+            input: MonitorInput {
+                name,
+                kind,
+                target: host,
+                port,
+                interval_sec: clamp_interval(row.interval.clone()),
+                timeout_ms: map_kuma_timeout(row.timeout.clone()),
+                retries: clamp_retries(row.maxretries.clone(), row.retries.clone()),
+                enabled: row.active.trim() != "0" && std.text.lower(row.active.trim().clone()) != "false",
+                method: "GET".clone(),
+                expected_status: 0i64,
+                keyword: "".clone(),
+                notes,
+            },
+        })
+    }
+}
+
+/// Map one projected Kuma heartbeat, keeping rows at or after `cutoff`.
+pub fn map_kuma_heartbeat(row: view KumaHeartbeatRow, cutoff: i64) -> Option<MappedHeartbeat> {
+    let mid: i64 = parse_i64_opt(row.monitor_id.clone()) ?? 0i64
+    if mid <= 0i64 { return .None }
+    let .Some(ts) = parse_kuma_time(row.time_text.clone()) else { return .None }
+    if ts < cutoff { return .None }
+    let raw_status: i64 = parse_i64_opt(row.status.clone()) ?? -1i64
+    let status: str = if raw_status == 1i64 { "up" } else if raw_status == 0i64 { "down" } else if raw_status == 2i64 { "pending" } else if raw_status == 3i64 { "pending" } else { "down" }
+    let ping: f64 = parse_f64_opt(row.ping.clone()) ?? 0.0
+    let latency: f64 = if ping < 0.0 { 0.0 } else { ping }
+    let msg: str = if row.msg.len() > 1000 { row.msg[0..row.msg.floor_char_boundary(1000)].clone() } else { row.msg.clone() }
+    .Some(MappedHeartbeat { kuma_monitor_id: mid, ts, status, latency_ms: latency, message: msg })
+}
+
+priv fn kuma_has_table(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let row: Option<ExistsRow> = sql.query_opt<ExistsRow>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        [sql.text(name)],
+    )?
+    row is .Some(_)
+}
+
+priv fn kuma_columns(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let q: str = "PRAGMA table_info(".clone()
+    q.push(table)
+    q.push(")")
+    let rows: Vec<PragmaRow> = sql.query_as<PragmaRow>(q, [])?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        out.push(r.name.clone())
+    }
+    out
+}
+
+priv fn push_projection(mut q: str, cols: Vec<str>, src: str, alias: str) {
+    if q.len() > 7u64 { q.push(", ") }
+    if cols.contains(src) {
+        q.push("COALESCE(CAST(\"")
+        q.push(src)
+        q.push("\" AS TEXT), '') AS \"")
+        q.push(alias)
+        q.push("\"")
+    } else {
+        q.push("'' AS \"")
+        q.push(alias)
+        q.push("\"")
+    }
+}
+
+priv fn monitor_select_sql(cols: Vec<str>) -> str {
+    let q: str = "SELECT ".clone()
+    push_projection(mut q, cols, "id", "id")
+    push_projection(mut q, cols, "name", "name")
+    push_projection(mut q, cols, "type", "kind_col")
+    push_projection(mut q, cols, "url", "url")
+    push_projection(mut q, cols, "hostname", "hostname")
+    push_projection(mut q, cols, "port", "port")
+    push_projection(mut q, cols, "interval", "interval")
+    push_projection(mut q, cols, "retries", "retries")
+    push_projection(mut q, cols, "maxretries", "maxretries")
+    push_projection(mut q, cols, "active", "active")
+    push_projection(mut q, cols, "keyword", "keyword")
+    push_projection(mut q, cols, "accepted_statuscodes_json", "accepted_statuscodes_json")
+    push_projection(mut q, cols, "method", "method")
+    push_projection(mut q, cols, "timeout", "timeout")
+    push_projection(mut q, cols, "notes", "notes")
+    push_projection(mut q, cols, "description", "description")
+    q.push(" FROM monitor")
+    q
+}
+
+priv fn heartbeat_select_sql(cols: Vec<str>) -> str {
+    let q: str = "SELECT ".clone()
+    push_projection(mut q, cols, "id", "id")
+    push_projection(mut q, cols, "monitor_id", "monitor_id")
+    push_projection(mut q, cols, "status", "status")
+    if cols.contains("msg") {
+        push_projection(mut q, cols, "msg", "msg")
+    } else if cols.contains("message") {
+        push_projection(mut q, cols, "message", "msg")
+    } else {
+        if q.len() > 7u64 { q.push(", ") }
+        q.push("'' AS \"msg\"")
+    }
+    push_projection(mut q, cols, "time", "time_text")
+    push_projection(mut q, cols, "ping", "ping")
+    q.push(" FROM heartbeat")
+    q
+}
+
+priv fn read_kuma_export(cutoff: i64) -> (Vec<KumaMonitorRow>, Vec<KumaHeartbeatRow>) needs { sql.Db } fails { sql.Error } {
+    let has_m: bool = kuma_has_table("monitor")?
+    let monitor_rows: Vec<KumaMonitorRow> = if has_m {
+        let cols: Vec<str> = kuma_columns("monitor")?
+        let q: str = monitor_select_sql(cols)
+        sql.query_as<KumaMonitorRow>(q, [])?
+    } else {
+        Vec.new<KumaMonitorRow>()
+    }
+    let has_h: bool = kuma_has_table("heartbeat")?
+    let heartbeat_rows: Vec<KumaHeartbeatRow> = if has_h {
+        let cols: Vec<str> = kuma_columns("heartbeat")?
+        let q: str = heartbeat_select_sql(cols)
+        sql.query_as<KumaHeartbeatRow>(q, [])?
+    } else {
+        Vec.new<KumaHeartbeatRow>()
+    }
+    let recent: Vec<KumaHeartbeatRow> = Vec.new()
+    for i in 0..heartbeat_rows.len() {
+        let .Some(h) = heartbeat_rows.get_view(i) else { continue }
+        if map_kuma_heartbeat(h, cutoff) is .Some(_) {
+            // Store projected row; map again during insertion.
+            recent.push(KumaHeartbeatRow {
+                id: h.id.clone(),
+                monitor_id: h.monitor_id.clone(),
+                status: h.status.clone(),
+                msg: h.msg.clone(),
+                time_text: h.time_text.clone(),
+                ping: h.ping.clone(),
+            })
+        }
+    }
+    (monitor_rows, recent)
+}
+
+pub fn import_into_db(
+    monitor_rows: Vec<KumaMonitorRow>,
+    heartbeat_rows: Vec<KumaHeartbeatRow>,
+    days: i64,
+    cutoff: i64,
+    now: i64,
+) -> ImportSummary needs { sql.Db } fails { sql.Error } {
+    let pruned: i64 = prune_heartbeats(cutoff)?
+    let id_map: Map<i64, i64> = Map.new()
+    let new_ids: Vec<i64> = Vec.new()
+    let monitors_imported: u64 = 0u64
+    let monitors_reused: u64 = 0u64
+    let monitors_skipped: u64 = 0u64
+    for i in 0..monitor_rows.len() {
+        let .Some(row) = monitor_rows.get_view(i) else { continue }
+        let mapped_opt: Option<MappedMonitor> = map_kuma_monitor(row)
+        if mapped_opt is .Some(mm) {
+            let existing: Option<MonitorRow> = find_monitor_identity(mm.input.name.clone(), mm.input.kind.clone(), mm.input.target.clone())?
+            let new_id: i64 = if existing is .Some(m) {
+                monitors_reused += 1u64
+                m.id
+            } else {
+                let next_at: i64 = initial_check_at(now, mm.input.interval_sec, mm.kuma_id)
+                let created: MonitorRow = insert_monitor(mm.input, now, next_at)?
+                monitors_imported += 1u64
+                new_ids.push(created.id)
+                created.id
+            }
+            id_map.insert(mm.kuma_id, new_id)
+        } else {
+            monitors_skipped += 1u64
+        }
+    }
+
+    let pending: Vec<ImportHeartbeat> = Vec.new()
+    let heartbeats_skipped: u64 = 0u64
+    for i in 0..heartbeat_rows.len() {
+        let .Some(row) = heartbeat_rows.get_view(i) else { continue }
+        let mapped_opt: Option<MappedHeartbeat> = map_kuma_heartbeat(row, cutoff)
+        if mapped_opt is .Some(h) {
+            let target_opt: Option<i64> = id_map.lookup(h.kuma_monitor_id)
+            if target_opt is .Some(new_id) {
+                pending.push(ImportHeartbeat {
+                    monitor_id: new_id,
+                    ts: h.ts,
+                    status: h.status,
+                    latency_ms: h.latency_ms,
+                    message: h.message,
+                })
+            } else {
+                heartbeats_skipped += 1u64
+            }
+        } else {
+            heartbeats_skipped += 1u64
+        }
+    }
+
+    let total: u64 = pending.len()
+    let idx: u64 = 0u64
+    while idx < total {
+        let end: u64 = if idx + 500u64 < total { idx + 500u64 } else { total }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = provide { sql.InTx(tx.id()) } {
+                for k in idx..end {
+                    let .Some(h) = pending.get_view(k) else { continue }
+                    let _ = sql.exec(
+                        "INSERT INTO heartbeats(monitor_id, ts, status, latency_ms, status_code, message) VALUES(?,?,?,?,?,?)",
+                        [sql.int(h.monitor_id), sql.int(h.ts), sql.text(h.status.clone()), sql.real(h.latency_ms), sql.int(0i64), sql.text(h.message.clone())],
+                    )?
+                }
+            }
+        })?
+        idx = end
+    }
+
+    for i in 0..new_ids.len() {
+        let mid: i64 = new_ids.get_cloned(i) ?? 0i64
+        if mid > 0i64 {
+            let m_opt: Option<MonitorRow> = get_monitor(mid)?
+            let hb_opt: Option<HeartbeatRow> = latest_heartbeat(mid)?
+            if m_opt is .Some(m) && hb_opt is .Some(h) {
+                let next_at: i64 = initial_check_at(now, m.interval_sec, m.id)
+                update_monitor_state(mid, h.status.clone(), h.latency_ms, h.ts, 0i64, next_at)?
+            }
+        }
+    }
+
+    ImportSummary {
+        monitors_imported,
+        monitors_reused,
+        monitors_skipped,
+        heartbeats_imported: total,
+        heartbeats_skipped,
+        pruned_old: pruned,
+        window_days: days,
+    }
+}
+
+pub fn run_import(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let kuma_path: str = "".clone()
+    let db_path: str = "buptime.db".clone()
+    let days: i64 = 14i64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("usage: buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]\n\nImports Uptime Kuma monitors and the last N days of heartbeats.\nSupported monitor types: HTTP/keyword (mapped to http) and TCP.\n") ?? ()
+            return 0
+        } else if a == "--days" && i + 1u64 < args.len() {
+            i += 1u64
+            let v: str = args.get_cloned(i) ?? ""
+            if parse_i64_opt(v) is .Some(n) && n >= 1i64 && n <= 3650i64 {
+                days = n
+            } else {
+                std.sys.Stdio.eprintln("import-kuma: --days must be 1..3650")
+                return 2
+            }
+        } else if a == "--db" && i + 1u64 < args.len() {
+            i += 1u64
+            db_path = args.get_cloned(i) ?? "buptime.db"
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("import-kuma: unknown option ${a}")
+            return 2
+        } else if kuma_path.len() == 0 {
+            kuma_path = a
+        } else {
+            std.sys.Stdio.eprintln("import-kuma: unexpected argument ${a}")
+            return 2
+        }
+        i += 1u64
+    }
+    if kuma_path.len() == 0 {
+        std.sys.Stdio.eprintln("import-kuma: source kuma.db path is required")
+        return 2
+    }
+    let exists: bool = try { std.sys.Fs.exists(kuma_path)? } catch { _ => false }
+    if !exists {
+        std.sys.Stdio.eprintln("import-kuma: source database not found: ${kuma_path}")
+        return 1
+    }
+    let now: i64 = now_sec()
+    let cutoff: i64 = now - days * 86_400i64
+    let exported: Option<(Vec<KumaMonitorRow>, Vec<KumaHeartbeatRow>)> = try {
+        provide { sql.sqlite.Open(kuma_path, .{}) } {
+            let pair = read_kuma_export(cutoff)?
+            .Some(pair)
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("import-kuma: could not read Uptime Kuma database: ${std.text.show(err)}")
+            .None
+        },
+    }
+    let .Some(pair) = exported else { return 1 }
+    let (monitor_rows, heartbeat_rows) = pair
+    let summary_opt: Option<ImportSummary> = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_schema()?
+            .Some(import_into_db(monitor_rows, heartbeat_rows, days, cutoff, now)?)
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("import-kuma: failed writing buptime database: ${std.text.show(err)}")
+            .None
+        },
+    }
+    let .Some(sum) = summary_opt else { return 1 }
+    std.sys.Stdio.eprintln("import-kuma: imported ${sum.monitors_imported} monitors (${sum.monitors_reused} reused, ${sum.monitors_skipped} unsupported skipped)")
+    std.sys.Stdio.eprintln("import-kuma: imported ${sum.heartbeats_imported} heartbeats from the last ${sum.window_days} days (${sum.heartbeats_skipped} skipped, ${sum.pruned_old} old pruned)")
+    0
+}

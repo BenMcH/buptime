@@ -1,0 +1,1432 @@
+namespace buptime
+
+const ADMIN_HEADERS: str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+const PAGE_LIMIT_MAX: u64 = 5000
+
+priv fn error_json(message: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    w.finish()
+}
+
+priv fn respond_json(mut tx: std.bytes.Bytes, status: u16, body: str, extra: str, date: [u8], close: bool, mode: http.BodyMode) {
+    let headers: str = "${ADMIN_HEADERS}${extra}"
+    let resp: http.Response = http.Response {
+        status,
+        content_type: "application/json",
+        headers,
+        body: http.Body.Text(body.clone()),
+    }
+    http.write_response(mut tx, resp, date, close, mode)
+}
+
+priv fn respond_error(mut tx: std.bytes.Bytes, status: u16, message: str, date: [u8], close: bool, mode: http.BodyMode) {
+    respond_json(mut tx, status, error_json(message), "", date, close, mode)
+}
+
+priv fn respond_empty(mut tx: std.bytes.Bytes, status: u16, extra: str, date: [u8], close: bool) {
+    let headers: str = "${ADMIN_HEADERS}${extra}"
+    let resp: http.Response = http.Response {
+        status,
+        content_type: "",
+        headers,
+        body: http.Body.Empty,
+    }
+    http.write_response(mut tx, resp, date, close, http.BodyMode.Full)
+}
+
+priv fn header_value(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let sp: std.bytes.Span = try { http.header(rx, head, name)? } catch { std.NotFound { .. } => return .None }
+    let off: u64 = sp.off.to_u64()
+    let end: u64 = off + sp.len.to_u64()
+    .Some(std.text.from_utf8_lossy(rx[off..end]))
+}
+
+priv fn body_text(rx: [u8], req: http.WireRequest) -> str {
+    let off: u64 = req.body.off.to_u64()
+    let len: u64 = req.body.len.to_u64()
+    std.text.from_utf8_lossy(rx[off..off + len])
+}
+
+priv fn query_get(q: str, key: str) -> Option<str> {
+    if q.len() == 0 { return .None }
+    for part in q.split("&") {
+        let eq: u64 = try { part.find("=")? } catch { _ => part.len() }
+        let k: str = part[0..eq].clone()
+        if k == key {
+            if eq < part.len() {
+                let raw: str = part[eq + 1..part.len()].clone()
+                return .Some(percent_decode(raw))
+            }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if b == 43u8 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37u8 && i + 2 < bs.len() {
+            if hex_nibble(bs[i + 1]) is .Some(hi) && hex_nibble(bs[i + 2]) is .Some(lo) {
+                out.push_byte(hi * 16u8 + lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_i64_text(s: str) -> Option<i64> {
+    try { .Some(std.text.parse_i64(s)?) } catch { _ => .None }
+}
+
+priv fn parse_u64_text(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { _ => .None }
+}
+
+priv fn json_doc(body: str) -> std.json.Doc fails { ApiError } {
+    try {
+        std.json.Doc.parse(body)?
+    } catch {
+        _ => fail ApiError { status: 400u16, message: "invalid JSON body" },
+    }
+}
+
+priv fn j_str(n: std.json.DocNode, key: str) -> Option<str> {
+    match n.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn j_i64(n: std.json.DocNode, key: str) -> Option<i64> {
+    match n.get(key) {
+        .Some(v) => {
+            if v.as_i64() is .Some(i) { .Some(i) }
+            else if v.as_u64() is .Some(u) && u <= 9223372036854775807u64 { .Some(u.to_i64()) }
+            else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn j_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    match n.get(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn valid_http_url(s: str) -> bool {
+    (s.starts_with("http://") && s.len() > 7) || (s.starts_with("https://") && s.len() > 8)
+}
+
+priv fn has_control(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slugify(s: str) -> str {
+    let bs: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let last_dash: bool = false
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            last_dash = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+            last_dash = false
+        } else if !last_dash && out.len() > 0 {
+            out.push_byte(45u8)
+            last_dash = true
+        }
+    }
+    let raw: str = std.text.from_utf8_lossy(out.view_of())
+    while raw.ends_with("-") {
+        raw = raw[0..raw.len() - 1].clone()
+    }
+    raw
+}
+
+priv fn valid_slug(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_color(s: str) -> bool {
+    if s.len() != 7 || !s.starts_with("#") { return false }
+    let bs: [u8] = s
+    for i in 1..7 {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_logo(s: str) -> bool {
+    if s.len() == 0 { return true }
+    if s.len() > 500 || has_control(s) { return false }
+    s.starts_with("http://") || s.starts_with("https://") || s.starts_with("/")
+}
+
+// ---- request body parsing helpers ----
+
+priv struct PageInput {
+    slug: str
+    title: str
+    description: str
+    logo_url: str
+    accent_color: str
+    visible: bool
+    has_monitors: bool
+    monitor_ids: Vec<i64>,
+}
+
+priv fn parse_id_array(node: std.json.DocNode) -> Vec<i64> fails { ApiError } {
+    if !node.is_array() {
+        fail ApiError { status: 400u16, message: "monitor_ids must be an array" }
+    }
+    let out: Vec<i64> = Vec.new()
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        if el.as_i64() is .Some(i) {
+            out.push(i)
+        } else if el.as_u64() is .Some(u) && u <= 9223372036854775807u64 {
+            out.push(u.to_i64())
+        } else {
+            fail ApiError { status: 400u16, message: "monitor_ids must contain integers" }
+        }
+    }
+    out
+}
+
+priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_create: bool) -> MonitorInput fails { ApiError } {
+    let name_raw: str = if j_str(root, "name") is .Some(s) {
+        s
+    } else if is_create {
+        fail ApiError { status: 400u16, message: "name is required" }
+    } else {
+        old.name.clone()
+    }
+    let name: str = name_raw.trim().clone()
+    if name.len() == 0 || name.len() > 200 || has_control(name) {
+        fail ApiError { status: 400u16, message: "name must be 1..200 characters without control characters" }
+    }
+    let kind_raw: str = if j_str(root, "kind") is .Some(s) {
+        std.text.lower(s)
+    } else if is_create {
+        "http".clone()
+    } else {
+        old.kind.clone()
+    }
+    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" {
+        kind_raw
+    } else {
+        fail ApiError { status: 400u16, message: "kind must be http, https or tcp" }
+    }
+    let target_raw: str = if j_str(root, "target") is .Some(s) {
+        s.trim().clone()
+    } else if is_create {
+        fail ApiError { status: 400u16, message: "target is required" }
+    } else {
+        old.target.clone()
+    }
+    if target_raw.len() == 0 || target_raw.len() > 2048 || has_control(target_raw) {
+        fail ApiError { status: 400u16, message: "target is required and must not contain control characters" }
+    }
+    let target: str = if is_http_kind(kind) {
+        if !valid_http_url(target_raw) {
+            fail ApiError { status: 400u16, message: "HTTP(S) monitor target must start with http:// or https://" }
+        }
+        target_raw
+    } else {
+        target_raw
+    }
+    let port: i64 = if root.get("port") is .Some(v) {
+        if v.is_null() { 0i64 } else { j_i64(root, "port") ?? (fail ApiError { status: 400u16, message: "port must be an integer" }) }
+    } else if is_create {
+        0i64
+    } else {
+        old.port
+    }
+    if kind == "tcp" && (port < 1 || port > 65535) {
+        fail ApiError { status: 400u16, message: "TCP monitor requires port 1..65535" }
+    }
+    let interval_sec: i64 = if root.get("interval_sec") is .Some(_) {
+        j_i64(root, "interval_sec") ?? (fail ApiError { status: 400u16, message: "interval_sec must be an integer" })
+    } else if is_create {
+        60i64
+    } else {
+        old.interval_sec
+    }
+    if interval_sec < 5 || interval_sec > 86400 {
+        fail ApiError { status: 400u16, message: "interval_sec must be 5..86400" }
+    }
+    let timeout_ms: i64 = if root.get("timeout_ms") is .Some(_) {
+        j_i64(root, "timeout_ms") ?? (fail ApiError { status: 400u16, message: "timeout_ms must be an integer" })
+    } else if is_create {
+        10_000i64
+    } else {
+        old.timeout_ms
+    }
+    if timeout_ms < 200 || timeout_ms > 60000 {
+        fail ApiError { status: 400u16, message: "timeout_ms must be 200..60000" }
+    }
+    let retries: i64 = if root.get("retries") is .Some(_) {
+        j_i64(root, "retries") ?? (fail ApiError { status: 400u16, message: "retries must be an integer" })
+    } else if is_create {
+        0i64
+    } else {
+        old.retries
+    }
+    if retries < 0 || retries > 10 {
+        fail ApiError { status: 400u16, message: "retries must be 0..10" }
+    }
+    let enabled: bool = if j_bool(root, "enabled") is .Some(b) { b } else if is_create { true } else { old.enabled != 0 }
+    let method_raw: str = if j_str(root, "method") is .Some(s) { std.text.upper(s) } else if is_create { "GET".clone() } else { old.method.clone() }
+    if method_raw != "GET" && method_raw != "HEAD" && method_raw != "POST" {
+        fail ApiError { status: 400u16, message: "method must be GET, HEAD or POST" }
+    }
+    let expected_status: i64 = if root.get("expected_status") is .Some(v) {
+        if v.is_null() { 0i64 } else { j_i64(root, "expected_status") ?? (fail ApiError { status: 400u16, message: "expected_status must be an integer" }) }
+    } else if is_create {
+        0i64
+    } else {
+        old.expected_status
+    }
+    if expected_status < 0 || expected_status > 599 {
+        fail ApiError { status: 400u16, message: "expected_status must be 0..599 (0 = any 2xx/3xx)" }
+    }
+    let keyword: str = if j_str(root, "keyword") is .Some(s) { s } else if is_create { "".clone() } else { old.keyword.clone() }
+    if keyword.len() > 500 || has_control(keyword) {
+        fail ApiError { status: 400u16, message: "keyword is too long or contains control characters" }
+    }
+    let notes: str = if j_str(root, "notes") is .Some(s) { s } else if is_create { "".clone() } else { old.notes.clone() }
+    if notes.len() > 4000 || has_control(notes) {
+        fail ApiError { status: 400u16, message: "notes are too long or contain control characters" }
+    }
+    MonitorInput {
+        name,
+        kind,
+        target,
+        port: if is_http_kind(kind.clone()) { 0i64 } else { port },
+        interval_sec,
+        timeout_ms,
+        retries,
+        enabled,
+        method: method_raw,
+        expected_status,
+        keyword,
+        notes,
+    }
+}
+
+priv fn parse_page_input(root: std.json.DocNode, old: view StatusPageRow, is_create: bool) -> PageInput fails { ApiError } {
+    let title_raw: str = if j_str(root, "title") is .Some(s) {
+        s.trim().clone()
+    } else if is_create {
+        fail ApiError { status: 400u16, message: "title is required" }
+    } else {
+        old.title.clone()
+    }
+    if title_raw.len() == 0 || title_raw.len() > 200 || has_control(title_raw) {
+        fail ApiError { status: 400u16, message: "title must be 1..200 characters without control characters" }
+    }
+    let slug_raw: str = if j_str(root, "slug") is .Some(s) {
+        std.text.lower(s.trim().clone())
+    } else if is_create {
+        slugify(title_raw.clone())
+    } else {
+        old.slug.clone()
+    }
+    let slug: str = if valid_slug(slug_raw) { slug_raw } else if is_create && slug_raw.len() == 0 { slugify(title_raw.clone()) } else { fail ApiError { status: 400u16, message: "slug must use lowercase letters, digits and hyphens (max 64)" } }
+    if !valid_slug(slug) {
+        fail ApiError { status: 400u16, message: "slug must use lowercase letters, digits and hyphens (max 64)" }
+    }
+    let description: str = if j_str(root, "description") is .Some(s) { s } else if is_create { "".clone() } else { old.description.clone() }
+    if description.len() > 2000 || has_control(description) {
+        fail ApiError { status: 400u16, message: "description is too long or contains control characters" }
+    }
+    let logo_url: str = if j_str(root, "logo_url") is .Some(s) { s.trim().clone() } else if is_create { "".clone() } else { old.logo_url.clone() }
+    if !valid_logo(logo_url) {
+        fail ApiError { status: 400u16, message: "logo_url must be empty, an http(s) URL or an absolute path" }
+    }
+    let accent_color: str = if j_str(root, "accent_color") is .Some(s) { s.trim().clone() } else if is_create { "#c8102e".clone() } else { old.accent_color.clone() }
+    if !valid_color(accent_color) {
+        fail ApiError { status: 400u16, message: "accent_color must be a #rrggbb hex color" }
+    }
+    let visible: bool = if j_bool(root, "visible") is .Some(b) { b } else if is_create { true } else { old.visible != 0 }
+    let has_monitors: bool = root.get("monitor_ids") is .Some(_)
+    let monitor_ids: Vec<i64> = if root.get("monitor_ids") is .Some(n) { parse_id_array(n)? } else { Vec.new<i64>() }
+    PageInput {
+        slug,
+        title: title_raw,
+        description,
+        logo_url,
+        accent_color,
+        visible,
+        has_monitors,
+        monitor_ids,
+    }
+}
+
+// ---- JSON field writers ----
+
+priv fn write_stats(mut w: std.json.Writer, st: Stats) {
+    w.begin_object()
+    w.field_u64("up", st.up_count)
+    w.field_u64("down", st.down_count)
+    w.field_u64("pending", st.pending_count)
+    w.field_u64("samples", st.sample_count)
+    w.field_f64("uptime_pct", st.uptime_pct)
+    w.field_f64("avg_ms", st.avg_ms)
+    w.field_f64("min_ms", st.min_ms)
+    w.field_f64("max_ms", st.max_ms)
+    w.end_object()
+}
+
+priv fn stats_range_hours(range: str) -> i64 {
+    if range == "7d" { 168i64 }
+    else if range == "14d" { 336i64 }
+    else if range == "30d" { 720i64 }
+    else { 24i64 }
+}
+
+priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) {
+    w.field_i64("id", m.id)
+    w.field_str("name", m.name)
+    w.field_str("kind", m.kind)
+    w.field_str("target", m.target)
+    w.field_i64("port", m.port)
+    w.field_i64("interval_sec", m.interval_sec)
+    w.field_i64("timeout_ms", m.timeout_ms)
+    w.field_i64("retries", m.retries)
+    w.field_bool("enabled", m.enabled != 0)
+    w.field_str("method", m.method)
+    w.field_i64("expected_status", m.expected_status)
+    w.field_str("keyword", m.keyword)
+    w.field_str("notes", m.notes)
+    w.field_str("last_status", m.last_status)
+    w.field_f64("last_latency_ms", m.last_latency_ms)
+    w.field_i64("last_checked_at", m.last_checked_at)
+    w.field_i64("consecutive_failures", m.consecutive_failures)
+    w.field_i64("next_check_at", m.next_check_at)
+    w.field_i64("created_at", m.created_at)
+    w.field_i64("updated_at", m.updated_at)
+}
+
+priv fn write_heartbeat_fields(mut w: std.json.Writer, h: view HeartbeatRow) {
+    w.field_i64("id", h.id)
+    w.field_i64("ts", h.ts)
+    w.field_str("status", h.status)
+    w.field_f64("latency_ms", h.latency_ms)
+    w.field_i64("status_code", h.status_code)
+    w.field_str("message", h.message)
+}
+
+priv fn write_monitor_stats_nested(mut w: std.json.Writer, m: view MonitorRow, now: i64) needs { sql.Db } {
+    let s24: Stats = compute_stats(m.id, now - 86_400) ?? empty_stats()
+    let s7: Stats = compute_stats(m.id, now - 7 * 86_400) ?? empty_stats()
+    let s14: Stats = compute_stats(m.id, now - 14 * 86_400) ?? empty_stats()
+    w.begin_object()
+    w.key("24h")
+    write_stats(mut w, s24)
+    w.key("7d")
+    write_stats(mut w, s7)
+    w.key("14d")
+    write_stats(mut w, s14)
+    w.end_object()
+}
+
+priv fn empty_stats() -> Stats {
+    Stats { up_count: 0u64, down_count: 0u64, pending_count: 0u64, sample_count: 0u64, uptime_pct: 100.0, avg_ms: 0.0, min_ms: 0.0, max_ms: 0.0 }
+}
+
+priv fn write_channel_json(mut w: std.json.Writer, ch: view ChannelRow) {
+    w.begin_object()
+    w.field_i64("id", ch.id)
+    w.field_str("name", ch.name)
+    w.field_str("kind", ch.kind)
+    w.field_bool("enabled", ch.enabled != 0)
+    let red: str = redact_config(ch.kind, ch.config)
+    try {
+        w.field_raw("config", red)?
+    } catch {
+        _ => w.field_str("config", "{}"),
+    }
+    w.field_i64("created_at", ch.created_at)
+    w.field_i64("updated_at", ch.updated_at)
+    w.end_object()
+}
+
+priv fn write_event_json(mut w: std.json.Writer, e: view NotificationEventRow) {
+    w.begin_object()
+    w.field_i64("id", e.id)
+    w.field_i64("channel_id", e.channel_id)
+    w.field_i64("monitor_id", e.monitor_id)
+    w.field_str("event", e.event)
+    w.field_bool("ok", e.ok != 0)
+    w.field_str("error", e.error)
+    w.field_i64("created_at", e.created_at)
+    w.end_object()
+}
+
+priv fn write_page_json(mut w: std.json.Writer, p: view StatusPageRow, monitor_ids: Vec<i64>) {
+    w.begin_object()
+    w.field_i64("id", p.id)
+    w.field_str("slug", p.slug)
+    w.field_str("title", p.title)
+    w.field_str("description", p.description)
+    w.field_str("logo_url", p.logo_url)
+    w.field_str("accent_color", p.accent_color)
+    w.field_bool("visible", p.visible != 0)
+    w.field_i64("created_at", p.created_at)
+    w.field_i64("updated_at", p.updated_at)
+    w.key("monitor_ids")
+    w.begin_array()
+    for id in monitor_ids {
+        w.i64(id)
+    }
+    w.end_array()
+    w.field_str("public_path", "/status/${p.slug}")
+    w.end_object()
+}
+
+priv fn monitor_channel_list_json(monitor_id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MonitorChannelRow> = list_monitor_channels(monitor_id)?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        w.begin_object()
+        w.field_i64("channel_id", r.channel_id)
+        w.field_bool("on_down", r.on_down != 0)
+        w.field_bool("on_up", r.on_up != 0)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+// ---- authentication ----
+
+priv fn request_token(rx: [u8], head: http.RequestHead) -> Option<str> {
+    let cookie_hdr: Option<str> = header_value(rx, head, "cookie")
+    if cookie_hdr is .Some(h) {
+        cookie_token(h)
+    } else {
+        .None
+    }
+}
+
+priv fn is_authenticated(rx: [u8], head: http.RequestHead) -> bool needs { sql.Db, std.sys.Clock } {
+    let tok: Option<str> = request_token(rx, head)
+    if tok is .Some(t) {
+        try { session_ok(t, now_sec())? } catch { _ => false }
+    } else {
+        false
+    }
+}
+
+priv fn handle_auth_status(rx: [u8], head: http.RequestHead, env_pw: Option<str>, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let authed: bool = is_authenticated(rx, head)
+    let mode_s: str = try { auth_mode(env_pw)? } catch { _ => "setup" }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("authenticated", authed)
+    w.field_bool("needs_setup", mode_s == "setup")
+    w.field_str("auth_mode", mode_s)
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_login(rx: [u8], req: http.WireRequest, env_pw: Option<str>, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let password: str = if j_str(root, "password") is .Some(s) { s } else { respond_error(mut tx, 400u16, "password is required", date, close, mode); return }
+    let has_pw: bool = try { has_password(env_pw)? } catch { _ => false }
+    if !has_pw {
+        respond_error(mut tx, 409u16, "admin password is not configured; run setup first", date, close, mode)
+        return
+    }
+    let ok: bool = try { check_password(password, env_pw)? } catch { _ => false }
+    if !ok {
+        respond_error(mut tx, 401u16, "invalid password", date, close, mode)
+        return
+    }
+    let token: str = try { create_login_session(now_sec())? } catch { _ => { respond_error(mut tx, 500u16, "could not create session", date, close, mode); return } }
+    let extra: str = session_cookie(token, SESSION_TTL_SEC)
+    respond_json(mut tx, 200u16, "{\"ok\":true}", extra, date, close, mode)
+}
+
+priv fn handle_setup(rx: [u8], req: http.WireRequest, env_pw: Option<str>, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let mode_s: str = try { auth_mode(env_pw)? } catch { _ => "setup" }
+    if mode_s != "setup" {
+        respond_error(mut tx, 409u16, "admin password is already configured", date, close, mode)
+        return
+    }
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let password: str = if j_str(root, "password") is .Some(s) { s } else { respond_error(mut tx, 400u16, "password is required", date, close, mode); return }
+    if password.len() < 6 {
+        respond_error(mut tx, 400u16, "password must be at least 6 characters", date, close, mode)
+        return
+    }
+    let saved: bool = try { set_admin_password(password)? } catch { _ => false }
+    if !saved {
+        respond_error(mut tx, 500u16, "could not save password", date, close, mode)
+        return
+    }
+    let token: str = try { create_login_session(now_sec())? } catch { _ => "" }
+    if token.len() == 0 {
+        respond_json(mut tx, 200u16, "{\"ok\":true}", "", date, close, mode)
+        return
+    }
+    let extra: str = session_cookie(token, SESSION_TTL_SEC)
+    respond_json(mut tx, 200u16, "{\"ok\":true}", extra, date, close, mode)
+}
+
+priv fn handle_logout(rx: [u8], head: http.RequestHead, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    if request_token(rx, head) is .Some(t) {
+        let _ = try { destroy_session(t)? } catch { _ => () }
+    }
+    respond_json(mut tx, 200u16, "{\"ok\":true}", clear_session_cookie(), date, close, mode)
+}
+
+// ---- monitors API ----
+
+priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let rows: Vec<MonitorRow> = try { list_monitors()? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let now: i64 = now_sec()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("monitors")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(m) = rows.get_view(i) else { continue }
+        w.begin_object()
+        write_monitor_fields(mut w, m)
+        w.key("stats")
+        write_monitor_stats_nested(mut w, m, now)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_i64("generated_at", now)
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let found: Option<MonitorRow> = try { get_monitor(id)? } catch { _ => .None }
+    let .Some(m) = found else { respond_error(mut tx, 404u16, "monitor not found", date, close, mode); return }
+    let now: i64 = now_sec()
+    let links: str = try { monitor_channel_list_json(id)? } catch { _ => "[]" }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("monitor")
+    w.begin_object()
+    write_monitor_fields(mut w, m)
+    w.end_object()
+    w.key("stats")
+    write_monitor_stats_nested(mut w, m, now)
+    w.key("notifications")
+    try { w.raw(links)? } catch { _ => { w.begin_array(); w.end_array() } }
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let blank: MonitorRow = blank_monitor()
+    let input: MonitorInput = try { parse_monitor_input(root, blank, true)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let now: i64 = now_sec()
+    let next: i64 = initial_check_at(now, input.interval_sec, now)
+    let row: MonitorRow = try { insert_monitor(input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("monitor")
+    w.begin_object()
+    write_monitor_fields(mut w, row)
+    w.end_object()
+    w.end_object()
+    respond_json(mut tx, 201u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let existing: Option<MonitorRow> = try { get_monitor(id)? } catch { _ => .None }
+    let .Some(old) = existing else { respond_error(mut tx, 404u16, "monitor not found", date, close, mode); return }
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let input: MonitorInput = try { parse_monitor_input(root, old, false)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let now: i64 = now_sec()
+    let next: i64 = next_check_at(now, input.interval_sec, id)
+    let updated: Option<MonitorRow> = try { update_monitor(id, input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    if updated is .Some(row) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("monitor")
+        w.begin_object()
+        write_monitor_fields(mut w, row)
+        w.end_object()
+        w.end_object()
+        respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+    } else {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+    }
+}
+
+priv fn handle_monitor_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let n: i64 = try { delete_monitor(id)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    if n == 0 {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+    } else {
+        respond_empty(mut tx, 204u16, "", date, close)
+    }
+}
+
+priv fn handle_monitor_heartbeats(id: i64, q: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    if (try { get_monitor(id)? } catch { _ => .None }) is .None {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+        return
+    }
+    let range: str = query_get(q, "range") ?? "24h".clone()
+    let hours: i64 = stats_range_hours(range)
+    let limit: u64 = if query_get(q, "limit") is .Some(s) { parse_u64_text(s) ?? 500u64 } else { 500u64 }
+    let lim: u64 = if limit == 0 || limit > PAGE_LIMIT_MAX { if limit == 0 { 500u64 } else { PAGE_LIMIT_MAX } } else { limit }
+    let now: i64 = now_sec()
+    let rows: Vec<HeartbeatRow> = try { list_heartbeats(id, now - hours * 3600, lim)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("monitor_id", id)
+    w.field_str("range", range)
+    w.key("heartbeats")
+    w.begin_array()
+    let i: i64 = rows.len().to_i64() - 1
+    while i >= 0 {
+        let idx: u64 = i.to_u64()
+        if rows.get_view(idx) is .Some(h) {
+            w.begin_object()
+            write_heartbeat_fields(mut w, h)
+            w.end_object()
+        }
+        i -= 1
+    }
+    w.end_array()
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_stats(id: i64, q: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    if (try { get_monitor(id)? } catch { _ => .None }) is .None {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+        return
+    }
+    let range: str = query_get(q, "range") ?? "24h".clone()
+    let hours: i64 = stats_range_hours(range)
+    let now: i64 = now_sec()
+    let st: Stats = try { compute_stats(id, now - hours * 3600)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("stats")
+    write_stats(mut w, st)
+    w.field_str("range", range)
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_notifications_get(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    if (try { get_monitor(id)? } catch { _ => .None }) is .None {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+        return
+    }
+    let json: str = try { monitor_channel_list_json(id)? } catch { _ => "[]" }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("notifications")
+    try { w.raw(json)? } catch { _ => { w.begin_array(); w.end_array() } }
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_notifications_put(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    if (try { get_monitor(id)? } catch { _ => .None }) is .None {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+        return
+    }
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let arr_node: std.json.DocNode = if root.get("channels") is .Some(n) {
+        n
+    } else if root.get("notifications") is .Some(n) {
+        n
+    } else {
+        respond_error(mut tx, 400u16, "channels array is required", date, close, mode)
+        return
+    }
+    if !arr_node.is_array() {
+        respond_error(mut tx, 400u16, "channels must be an array", date, close, mode)
+        return
+    }
+    let rows: Vec<MonitorChannelRow> = Vec.new()
+    let it = arr_node.elems()
+    while it.next(arr_node) is .Some(el) {
+        let cid: i64 = j_i64(el, "channel_id") ?? j_i64(el, "id") ?? 0i64
+        if cid <= 0 || (try { get_channel(cid)? } catch { _ => .None }) is .None {
+            respond_error(mut tx, 400u16, "unknown channel_id", date, close, mode)
+            return
+        }
+        let on_down: bool = j_bool(el, "on_down") ?? true
+        let on_up: bool = j_bool(el, "on_up") ?? true
+        rows.push(MonitorChannelRow { monitor_id: id, channel_id: cid, on_down: if on_down { 1 } else { 0 }, on_up: if on_up { 1 } else { 0 } })
+    }
+    try { set_monitor_channels(id, rows)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let json: str = try { monitor_channel_list_json(id)? } catch { _ => "[]" }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("notifications")
+    try { w.raw(json)? } catch { _ => { w.begin_array(); w.end_array() } }
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_monitor_check_now(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let found: Option<MonitorRow> = try { get_monitor(id)? } catch { _ => .None }
+    if found is .None {
+        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+        return
+    }
+    let now: i64 = now_sec()
+    try { set_monitor_due(id, now)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    respond_json(mut tx, 200u16, "{\"scheduled\":true}", "", date, close, mode)
+}
+
+// ---- notifications API ----
+
+priv fn handle_channels_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let rows: Vec<ChannelRow> = try { list_channels()? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("channels")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(ch) = rows.get_view(i) else { continue }
+        write_channel_json(mut w, ch)
+    }
+    w.end_array()
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_channel_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let name: str = if j_str(root, "name") is .Some(s) { s.trim().clone() } else { respond_error(mut tx, 400u16, "name is required", date, close, mode); return }
+    if name.len() == 0 || name.len() > 100 || has_control(name) {
+        respond_error(mut tx, 400u16, "name must be 1..100 characters", date, close, mode)
+        return
+    }
+    let kind: str = if j_str(root, "kind") is .Some(s) { std.text.lower(s) } else { respond_error(mut tx, 400u16, "kind is required", date, close, mode); return }
+    if kind != "discord" && kind != "ntfy" && kind != "webhook" {
+        respond_error(mut tx, 400u16, "kind must be discord, ntfy or webhook", date, close, mode)
+        return
+    }
+    let enabled: bool = j_bool(root, "enabled") ?? true
+    let cfg_node: std.json.DocNode = if root.get("config") is .Some(n) && n.is_object() {
+        n
+    } else {
+        respond_error(mut tx, 400u16, "config object is required", date, close, mode)
+        return
+    }
+    let cfg_json: str = cfg_node.encode()
+    let normalized: str = try { normalize_channel_config(kind, cfg_json, .None)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let now: i64 = now_sec()
+    let row: ChannelRow = try { insert_channel(name, kind, normalized, enabled, now)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("channel")
+    write_channel_json(mut w, row)
+    w.end_object()
+    respond_json(mut tx, 201u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_channel_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let old_opt: Option<ChannelRow> = try { get_channel(id)? } catch { _ => .None }
+    let .Some(old) = old_opt else { respond_error(mut tx, 404u16, "channel not found", date, close, mode); return }
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let name: str = if j_str(root, "name") is .Some(s) { s.trim().clone() } else { old.name.clone() }
+    if name.len() == 0 || name.len() > 100 || has_control(name) {
+        respond_error(mut tx, 400u16, "name must be 1..100 characters", date, close, mode)
+        return
+    }
+    let kind: str = if j_str(root, "kind") is .Some(s) { std.text.lower(s) } else { old.kind.clone() }
+    if kind != "discord" && kind != "ntfy" && kind != "webhook" {
+        respond_error(mut tx, 400u16, "kind must be discord, ntfy or webhook", date, close, mode)
+        return
+    }
+    let enabled: bool = j_bool(root, "enabled") ?? (old.enabled != 0)
+    let cfg_json: str = if root.get("config") is .Some(n) && n.is_object() {
+        n.encode()
+    } else {
+        old.config.clone()
+    }
+    let normalized: str = try { normalize_channel_config(kind, cfg_json, .Some(old.config.clone()))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let now: i64 = now_sec()
+    let updated: Option<ChannelRow> = try { update_channel(id, name, kind, normalized, enabled, now)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    if updated is .Some(row) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("channel")
+        write_channel_json(mut w, row)
+        w.end_object()
+        respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+    } else {
+        respond_error(mut tx, 404u16, "channel not found", date, close, mode)
+    }
+}
+
+priv fn handle_channel_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let n: i64 = try { delete_channel(id)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    if n == 0 {
+        respond_error(mut tx, 404u16, "channel not found", date, close, mode)
+    } else {
+        respond_empty(mut tx, 204u16, "", date, close)
+    }
+}
+
+priv fn handle_channel_test(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
+    let old_opt: Option<ChannelRow> = try { get_channel(id)? } catch { _ => .None }
+    let .Some(ch) = old_opt else { respond_error(mut tx, 404u16, "channel not found", date, close, mode); return }
+    let now: i64 = now_sec()
+    let ev: NotifyEvent = NotifyEvent {
+        event: "test",
+        monitor_name: "buptime",
+        status: "test",
+        message: "Test notification from buptime",
+        latency_ms: 0.0,
+        timestamp: now,
+        monitor_id: 0i64,
+    }
+    let res: SendResult = send_with_retry(ch.kind, ch.config, ev)
+    let _ = try { insert_notification_event(id, 0i64, "test", res.ok, res.error, now)? } catch { _ => () }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", res.ok)
+    w.field_str("error", res.error)
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn handle_events_list(q: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let limit: u64 = if query_get(q, "limit") is .Some(s) { parse_u64_text(s) ?? 50u64 } else { 50u64 }
+    let lim: u64 = if limit == 0 { 50u64 } else if limit > 500u64 { 500u64 } else { limit }
+    let rows: Vec<NotificationEventRow> = try { list_notification_events(lim)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("events")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(e) = rows.get_view(i) else { continue }
+        write_event_json(mut w, e)
+    }
+    w.end_array()
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+// ---- status pages API ----
+
+priv fn handle_pages_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let rows: Vec<StatusPageRow> = try { list_status_pages()? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("status_pages")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(p) = rows.get_view(i) else { continue }
+        let ids: Vec<i64> = try { list_status_page_monitor_ids(p.id)? } catch { _ => Vec.new<i64>() }
+        write_page_json(mut w, p, ids)
+    }
+    w.end_array()
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+priv fn page_detail_json(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = get_status_page(id)? else { return "" }
+    let ids: Vec<i64> = list_status_page_monitor_ids(id)?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("status_page")
+    write_page_json(mut w, p, ids)
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_page_detail(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let found: Option<StatusPageRow> = try { get_status_page(id)? } catch { _ => .None }
+    if found is .None {
+        respond_error(mut tx, 404u16, "status page not found", date, close, mode)
+    } else {
+        let js: str = try { page_detail_json(id)? } catch { _ => "" }
+        if js.len() == 0 { respond_error(mut tx, 404u16, "status page not found", date, close, mode) }
+        else { respond_json(mut tx, 200u16, js, "", date, close, mode) }
+    }
+}
+
+priv fn handle_page_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let blank: StatusPageRow = StatusPageRow { id: 0i64, slug: "", title: "", description: "", logo_url: "", accent_color: "#c8102e", visible: 1i64, created_at: 0i64, updated_at: 0i64 }
+    let input: PageInput = try { parse_page_input(root, blank, true)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    if (try { get_status_page_by_slug(input.slug.clone())? } catch { _ => .None }) is .Some(_) {
+        respond_error(mut tx, 409u16, "slug is already in use", date, close, mode)
+        return
+    }
+    let now: i64 = now_sec()
+    let row: StatusPageRow = try { insert_status_page(input.slug, input.title, input.description, input.logo_url, input.accent_color, input.visible, now)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    if input.has_monitors {
+        let _ = try { set_status_page_monitors(row.id, input.monitor_ids)? } catch { _ => () }
+    }
+    let js: str = try { page_detail_json(row.id)? } catch { _ => "" }
+    respond_json(mut tx, 201u16, js, "", date, close, mode)
+}
+
+priv fn handle_page_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let old_opt: Option<StatusPageRow> = try { get_status_page(id)? } catch { _ => .None }
+    let .Some(old) = old_opt else { respond_error(mut tx, 404u16, "status page not found", date, close, mode); return }
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    let input: PageInput = try { parse_page_input(root, old, false)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    if (try { get_status_page_by_slug(input.slug.clone())? } catch { _ => .None }) is .Some(other) && other.id != id {
+        respond_error(mut tx, 409u16, "slug is already in use", date, close, mode)
+        return
+    }
+    let now: i64 = now_sec()
+    let updated: Option<StatusPageRow> = try { update_status_page(id, input.slug, input.title, input.description, input.logo_url, input.accent_color, input.visible, now)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    if updated is .None {
+        respond_error(mut tx, 404u16, "status page not found", date, close, mode)
+        return
+    }
+    if input.has_monitors {
+        let _ = try { set_status_page_monitors(id, input.monitor_ids)? } catch { _ => () }
+    }
+    let js: str = try { page_detail_json(id)? } catch { _ => "" }
+    respond_json(mut tx, 200u16, js, "", date, close, mode)
+}
+
+priv fn handle_page_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let n: i64 = try { delete_status_page(id)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    if n == 0 {
+        respond_error(mut tx, 404u16, "status page not found", date, close, mode)
+    } else {
+        respond_empty(mut tx, 204u16, "", date, close)
+    }
+}
+
+priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let slug: str = percent_decode(slug_raw.trim().clone())
+    let found: Option<StatusPageRow> = try { get_status_page_by_slug(slug)? } catch { _ => .None }
+    let .Some(page) = found else { respond_error(mut tx, 404u16, "status page not found", date, close, mode); return }
+    if page.visible == 0 {
+        respond_error(mut tx, 404u16, "status page not found", date, close, mode)
+        return
+    }
+    let ids: Vec<i64> = try { list_status_page_monitor_ids(page.id)? } catch { _ => Vec.new<i64>() }
+    let now: i64 = now_sec()
+    let any_down: bool = false
+    let any_pending: bool = false
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("page")
+    w.begin_object()
+    w.field_str("slug", page.slug)
+    w.field_str("title", page.title)
+    w.field_str("description", page.description)
+    w.field_str("logo_url", page.logo_url)
+    w.field_str("accent_color", page.accent_color)
+    w.field_i64("updated_at", page.updated_at)
+    w.end_object()
+    w.key("monitors")
+    w.begin_array()
+    for i in 0..ids.len() {
+        let mid: i64 = ids.get_cloned(i) ?? 0i64
+        let m_opt: Option<MonitorRow> = try { get_monitor(mid)? } catch { _ => .None }
+        let .Some(m) = m_opt else { continue }
+        if m.last_status == "down" { any_down = true }
+        else if m.last_status != "up" { any_pending = true }
+        let s24: Stats = compute_stats(mid, now - 86_400) ?? empty_stats()
+        let s7: Stats = compute_stats(mid, now - 7 * 86_400) ?? empty_stats()
+        let s14: Stats = compute_stats(mid, now - 14 * 86_400) ?? empty_stats()
+        let recent: Vec<HeartbeatRow> = try { list_heartbeats(mid, now - 7 * 86_400, 90u64)? } catch { _ => Vec.new<HeartbeatRow>() }
+        w.begin_object()
+        w.field_i64("id", m.id)
+        w.field_str("name", m.name)
+        w.field_str("kind", m.kind)
+        w.field_str("status", m.last_status)
+        w.field_f64("latency_ms", m.last_latency_ms)
+        w.field_i64("last_checked_at", m.last_checked_at)
+        w.key("stats")
+        w.begin_object()
+        w.key("24h")
+        write_stats(mut w, s24)
+        w.key("7d")
+        write_stats(mut w, s7)
+        w.key("14d")
+        write_stats(mut w, s14)
+        w.end_object()
+        w.key("bars")
+        w.begin_array()
+        let j: i64 = recent.len().to_i64() - 1
+        while j >= 0 {
+            let idx: u64 = j.to_u64()
+            if recent.get_view(idx) is .Some(h) {
+                w.begin_object()
+                w.field_i64("ts", h.ts)
+                w.field_str("status", h.status)
+                w.field_f64("latency_ms", h.latency_ms)
+                w.end_object()
+            }
+            j -= 1
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    let overall: str = if any_down { "down" } else if any_pending { "pending" } else { "up" }
+    w.field_str("overall_status", overall)
+    w.field_i64("generated_at", now)
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+// ---- settings & maintenance ----
+
+priv fn retention_setting(default_days: i64) -> i64 needs { sql.Db } {
+    let s: Option<str> = try { get_setting("retention_days")? } catch { _ => .None }
+    if s is .Some(txt) {
+        if parse_i64_text(txt) is .Some(n) && n >= 1 && n <= 3650 { return n }
+    }
+    default_days
+}
+
+priv fn settings_json(default_days: i64, env_pw: Option<str>) -> str needs { sql.Db } {
+    let days: i64 = retention_setting(default_days)
+    let amode: str = try { auth_mode(env_pw)? } catch { _ => "setup" }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("retention_days", days)
+    w.field_str("auth_mode", amode)
+    w.field_str("version", VERSION)
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_settings_get(default_days: i64, env_pw: Option<str>, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    respond_json(mut tx, 200u16, settings_json(default_days, env_pw), "", date, close, mode)
+}
+
+priv fn handle_settings_put(default_days: i64, env_pw: Option<str>, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+    let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    let root = doc.root()
+    if j_i64(root, "retention_days") is .Some(days) {
+        if days < 1 || days > 3650 {
+            respond_error(mut tx, 400u16, "retention_days must be 1..3650", date, close, mode)
+            return
+        }
+        let _ = try { set_setting("retention_days", "${days}")? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    }
+    respond_json(mut tx, 200u16, settings_json(default_days, env_pw), "", date, close, mode)
+}
+
+priv fn handle_prune(default_days: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let now: i64 = now_sec()
+    let days: i64 = retention_setting(default_days)
+    let cutoff: i64 = now - days * 86_400
+    let removed: i64 = try { prune_heartbeats(cutoff)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+    let _ = try { prune_sessions(now)? } catch { _ => 0i64 }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("deleted", removed)
+    w.field_i64("retention_days", days)
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+}
+
+// ---- static files ----
+
+priv fn content_type_for(name: str) -> str {
+    if name.ends_with(".html") { "text/html; charset=utf-8" }
+    else if name.ends_with(".js") { "application/javascript; charset=utf-8" }
+    else if name.ends_with(".css") { "text/css; charset=utf-8" }
+    else if name.ends_with(".json") { "application/json" }
+    else if name.ends_with(".webmanifest") { "application/manifest+json" }
+    else if name.ends_with(".svg") { "image/svg+xml" }
+    else if name.ends_with(".png") { "image/png" }
+    else if name.ends_with(".ico") { "image/x-icon" }
+    else if name.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+priv fn safe_static_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 200 { return false }
+    if name.starts_with("/") || std.text.contains(name, "..") || std.text.contains(name, "\\") { return false }
+    let bs: [u8] = name
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 47u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn handle_static(ui_dir: str, path: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { std.sys.Fs } {
+    let name: str = if path == "/" { "index.html".clone() } else if path == "/index.html" || path == "/sw.js" || path == "/manifest.webmanifest" {
+        path[1..path.len()].clone()
+    } else if path.starts_with("/status/") || path.starts_with("/s/") {
+        "index.html".clone()
+    } else {
+        path[1..path.len()].clone()
+    }
+    if !safe_static_name(name) {
+        respond_error(mut tx, 404u16, "not found", date, close, mode)
+        return
+    }
+    let full: str = std.path.join(ui_dir, name)
+    let bytes: Vec<u8> = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => { respond_error(mut tx, 404u16, "not found", date, close, mode); return } }
+    let headers: str = if name == "sw.js" { "Cache-Control: no-cache\r\nService-Worker-Allowed: /\r\n" } else if name == "index.html" { "Cache-Control: no-cache\r\n" } else { "Cache-Control: public, max-age=3600\r\n" }
+    let resp: http.Response = http.Response {
+        status: 200u16,
+        content_type: content_type_for(name),
+        headers,
+        body: http.Body.Bytes(bytes),
+    }
+    http.write_response(mut tx, resp, date, close, mode)
+}
+
+// ---- router layer ----
+
+priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.ConnHandler needs {
+    sql.Db,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    http.Client,
+} {
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let method: http.Method = req.head.method
+        let path: str = http.path(rx, req.head)
+        let q: str = http.query_text(rx, req.head)
+        let mode: http.BodyMode = if method is .Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+
+        if method is .Options {
+            respond_empty(mut tx, 204u16, "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n", date, close)
+            return
+        }
+
+        if (method is .Get || method is .Head) && path == "/api/health" {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("service", "buptime")
+            w.field_str("version", VERSION)
+            w.end_object()
+            respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+            return
+        }
+        if (method is .Get || method is .Head) && path == "/api/auth/status" {
+            handle_auth_status(rx, req.head, env_pw, date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/auth/login" {
+            handle_login(rx, req, env_pw, date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/auth/setup" {
+            handle_setup(rx, req, env_pw, date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/auth/logout" {
+            handle_logout(rx, req.head, date, close, mut tx, mode)
+            return
+        }
+        if (method is .Get || method is .Head) && path.starts_with("/api/public/status/") {
+            let prefix: str = "/api/public/status/"
+            let slug: str = path[prefix.len()..path.len()].clone()
+            handle_public_status(slug, date, close, mut tx, mode)
+            return
+        }
+        if !path.starts_with("/api/") {
+            if method is .Get || method is .Head {
+                handle_static(ui_dir, path, date, close, mut tx, mode)
+            } else {
+                respond_error(mut tx, 405u16, "method not allowed", date, close, mode)
+            }
+            return
+        }
+
+        if !is_authenticated(rx, req.head) {
+            respond_error(mut tx, 401u16, "unauthorized", date, close, mode)
+            return
+        }
+
+        if (method is .Get || method is .Head) && path == "/api/monitors" {
+            handle_monitors_list(date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/monitors" {
+            handle_monitor_create(rx, req, date, close, mut tx, mode)
+            return
+        }
+        if (method is .Get || method is .Head) && path == "/api/notifications" {
+            handle_channels_list(date, close, mut tx, mode)
+            return
+        }
+        if (method is .Get || method is .Head) && path == "/api/notifications/events" {
+            handle_events_list(q, date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/notifications" {
+            handle_channel_create(rx, req, date, close, mut tx, mode)
+            return
+        }
+        if (method is .Get || method is .Head) && path == "/api/status-pages" {
+            handle_pages_list(date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/status-pages" {
+            handle_page_create(rx, req, date, close, mut tx, mode)
+            return
+        }
+        if (method is .Get || method is .Head) && path == "/api/settings" {
+            handle_settings_get(retention_default, env_pw, date, close, mut tx, mode)
+            return
+        }
+        if (method is .Put || method is .Patch) && path == "/api/settings" {
+            handle_settings_put(retention_default, env_pw, rx, req, date, close, mut tx, mode)
+            return
+        }
+        if method is .Post && path == "/api/maintenance/prune" {
+            handle_prune(retention_default, date, close, mut tx, mode)
+            return
+        }
+
+        // parameterized monitor routes
+        if path.starts_with("/api/monitors/") {
+            let prefix: str = "/api/monitors/"
+            let rest: str = path[prefix.len()..path.len()].clone()
+            let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
+            let id_part: str = rest[0..slash].clone()
+            let tail: str = if slash < rest.len() { rest[slash + 1..rest.len()].clone() } else { "".clone() }
+            if parse_i64_text(id_part) is .Some(id) {
+                if tail.len() == 0 {
+                    if method is .Get || method is .Head { handle_monitor_detail(id, date, close, mut tx, mode); return }
+                    if method is .Put || method is .Patch { handle_monitor_update(id, rx, req, date, close, mut tx, mode); return }
+                    if method is .Delete { handle_monitor_delete(id, date, close, mut tx, mode); return }
+                } else if tail == "heartbeats" && (method is .Get || method is .Head) {
+                    handle_monitor_heartbeats(id, q, date, close, mut tx, mode)
+                    return
+                } else if tail == "stats" && (method is .Get || method is .Head) {
+                    handle_monitor_stats(id, q, date, close, mut tx, mode)
+                    return
+                } else if tail == "notifications" {
+                    if method is .Get || method is .Head { handle_monitor_notifications_get(id, date, close, mut tx, mode); return }
+                    if method is .Put || method is .Patch || method is .Post { handle_monitor_notifications_put(id, rx, req, date, close, mut tx, mode); return }
+                } else if tail == "check" && method is .Post {
+                    handle_monitor_check_now(id, date, close, mut tx, mode)
+                    return
+                }
+            }
+            respond_error(mut tx, 404u16, "not found", date, close, mode)
+            return
+        }
+
+        if path.starts_with("/api/notifications/") {
+            let prefix: str = "/api/notifications/"
+            let rest: str = path[prefix.len()..path.len()].clone()
+            let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
+            let id_part: str = rest[0..slash].clone()
+            let tail: str = if slash < rest.len() { rest[slash + 1..rest.len()].clone() } else { "".clone() }
+            if parse_i64_text(id_part) is .Some(id) {
+                if tail.len() == 0 {
+                    if method is .Get || method is .Head {
+                        let found: Option<ChannelRow> = try { get_channel(id)? } catch { _ => .None }
+                        if found is .Some(ch) {
+                            let w: std.json.Writer = std.json.Writer.new()
+                            w.begin_object()
+                            w.key("channel")
+                            write_channel_json(mut w, ch)
+                            w.end_object()
+                            respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+                        } else {
+                            respond_error(mut tx, 404u16, "channel not found", date, close, mode)
+                        }
+                        return
+                    }
+                    if method is .Put || method is .Patch { handle_channel_update(id, rx, req, date, close, mut tx, mode); return }
+                    if method is .Delete { handle_channel_delete(id, date, close, mut tx, mode); return }
+                } else if tail == "test" && method is .Post {
+                    handle_channel_test(id, date, close, mut tx, mode)
+                    return
+                }
+            }
+            respond_error(mut tx, 404u16, "not found", date, close, mode)
+            return
+        }
+
+        if path.starts_with("/api/status-pages/") {
+            let prefix: str = "/api/status-pages/"
+            let rest: str = path[prefix.len()..path.len()].clone()
+            if parse_i64_text(rest) is .Some(id) {
+                if method is .Get || method is .Head { handle_page_detail(id, date, close, mut tx, mode); return }
+                if method is .Put || method is .Patch { handle_page_update(id, rx, req, date, close, mut tx, mode); return }
+                if method is .Delete { handle_page_delete(id, date, close, mut tx, mode); return }
+            }
+            respond_error(mut tx, 404u16, "not found", date, close, mode)
+            return
+        }
+
+        respond_error(mut tx, 404u16, "not found", date, close, mode)
+    }
+}

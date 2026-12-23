@@ -1,0 +1,195 @@
+namespace buptime
+
+/// Version reported by the API and user agent.
+pub const VERSION: str = "0.1.0"
+
+/// Default heartbeat retention in days.
+pub const DEFAULT_RETENTION_DAYS: i64 = 14
+
+/// Duration of one admin session in seconds (30 days).
+pub const SESSION_TTL_SEC: i64 = 2_592_000
+
+/// A configured monitor.
+@derive(sql.Row)
+pub struct MonitorRow {
+    pub id: i64
+    pub name: str
+    pub kind: str
+    pub target: str
+    pub port: i64
+    pub interval_sec: i64
+    pub timeout_ms: i64
+    pub retries: i64
+    pub enabled: i64
+    pub method: str
+    pub expected_status: i64
+    pub keyword: str
+    pub notes: str
+    pub last_status: str
+    pub last_latency_ms: f64
+    pub last_checked_at: i64
+    pub consecutive_failures: i64
+    pub next_check_at: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// One probe result stored in the heartbeat history.
+@derive(sql.Row)
+pub struct HeartbeatRow {
+    pub id: i64
+    pub monitor_id: i64
+    pub ts: i64
+    pub status: str
+    pub latency_ms: f64
+    pub status_code: i64
+    pub message: str
+}
+
+/// Aggregated uptime/latency statistics for one monitor and time range.
+@derive(sql.Row)
+pub struct StatsRow {
+    pub up_count: i64
+    pub down_count: i64
+    pub pending_count: i64
+    pub avg_ms: f64
+    pub min_ms: f64
+    pub max_ms: f64
+}
+
+pub struct Stats {
+    pub up_count: u64
+    pub down_count: u64
+    pub pending_count: u64
+    pub sample_count: u64
+    pub uptime_pct: f64
+    pub avg_ms: f64
+    pub min_ms: f64
+    pub max_ms: f64
+}
+
+/// A notification channel (Discord webhook, ntfy, or generic webhook).
+@derive(sql.Row)
+pub struct ChannelRow {
+    pub id: i64
+    pub name: str
+    pub kind: str
+    pub config: str
+    pub enabled: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// One channel linked to a monitor with transition triggers.
+@derive(sql.Row)
+pub struct MonitorChannelRow {
+    pub monitor_id: i64
+    pub channel_id: i64
+    pub on_down: i64
+    pub on_up: i64
+}
+
+/// One logged notification attempt.
+@derive(sql.Row)
+pub struct NotificationEventRow {
+    pub id: i64
+    pub channel_id: i64
+    pub monitor_id: i64
+    pub event: str
+    pub ok: i64
+    pub error: str
+    pub created_at: i64
+}
+
+/// One public status page definition.
+@derive(sql.Row)
+pub struct StatusPageRow {
+    pub id: i64
+    pub slug: str
+    pub title: str
+    pub description: str
+    pub logo_url: str
+    pub accent_color: str
+    pub visible: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Ordered monitor membership on a status page.
+@derive(sql.Row)
+pub struct StatusPageMonitorRow {
+    pub page_id: i64
+    pub monitor_id: i64
+    pub position: i64
+}
+
+/// Result of one network probe.
+pub struct ProbeResult {
+    pub ok: bool
+    pub latency_ms: f64
+    pub status_code: i64
+    pub message: str
+}
+
+/// Input fields for creating or updating a monitor.
+pub struct MonitorInput {
+    pub name: str
+    pub kind: str
+    pub target: str
+    pub port: i64
+    pub interval_sec: i64
+    pub timeout_ms: i64
+    pub retries: i64
+    pub enabled: bool
+    pub method: str
+    pub expected_status: i64
+    pub keyword: str,
+    pub notes: str,
+}
+
+/// A simple API error with an HTTP status code.
+pub struct ApiError {
+    pub status: u16,
+    pub message: str,
+}
+
+/// Current unix time in seconds.
+pub fn now_sec() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+/// Unix seconds for the timestamp `hours` hours ago.
+pub fn now_minus_hours(hours: i64) -> i64 needs { std.sys.Clock } {
+    now_sec() - hours * 3600
+}
+
+/// Whether a monitor is configured to reach an HTTP(S) target.
+pub fn is_http_kind(kind: str) -> bool {
+    kind == "http" || kind == "https"
+}
+
+/// Blank monitor row used when parsing a create request.
+pub fn blank_monitor() -> MonitorRow {
+    MonitorRow {
+        id: 0i64,
+        name: "",
+        kind: "http",
+        target: "",
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 10_000i64,
+        retries: 0i64,
+        enabled: 1i64,
+        method: "GET",
+        expected_status: 0i64,
+        keyword: "",
+        notes: "",
+        last_status: "pending",
+        last_latency_ms: 0.0,
+        last_checked_at: 0i64,
+        consecutive_failures: 0i64,
+        next_check_at: 0i64,
+        created_at: 0i64,
+        updated_at: 0i64,
+    }
+}

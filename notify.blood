@@ -1,0 +1,611 @@
+namespace buptime
+
+pub const SECRET_MASK: str = "••••••••"
+
+pub struct SendResult {
+    pub ok: bool,
+    pub error: str,
+}
+
+pub struct NotifyEvent {
+    pub event: str
+    pub monitor_name: str
+    pub status: str
+    pub message: str
+    pub latency_ms: f64
+    pub timestamp: i64
+    pub monitor_id: i64
+}
+
+priv fn doc_str(n: std.json.DocNode, key: str, fallback: str) -> str {
+    let v = n.get(key)
+    if v is .Some(node) {
+        if node.as_str() is .Some(s) { s } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn doc_str_opt(n: std.json.DocNode, key: str) -> Option<str> {
+    let v = n.get(key)
+    match v {
+        .Some(node) => node.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn doc_i64(n: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    let v = n.get(key)
+    if v is .Some(node) {
+        if node.as_i64() is .Some(x) { x } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn doc_bool(n: std.json.DocNode, key: str, fallback: bool) -> bool {
+    let v = n.get(key)
+    if v is .Some(node) {
+        if node.as_bool() is .Some(x) { x } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn is_http_url(s: str) -> bool {
+    (s.starts_with("http://") && s.len() > 7) || (s.starts_with("https://") && s.len() > 8)
+}
+
+pub fn is_secret_key(name: str) -> bool {
+    let l: str = std.text.lower(name)
+    std.text.contains(l, "authorization")
+        || std.text.contains(l, "token")
+        || std.text.contains(l, "secret")
+        || std.text.contains(l, "password")
+        || std.text.contains(l, "cookie")
+        || std.text.contains(l, "api-key")
+        || std.text.contains(l, "apikey")
+        || std.text.contains(l, "auth")
+}
+
+priv fn single_line(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ")
+}
+
+priv fn valid_header_name(k: str) -> bool {
+    if k.len() == 0 || k.len() > 128 { return false }
+    let bs: [u8] = k
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == 58u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_header_value(v: str) -> bool {
+    if v.len() > 4096 { return false }
+    let bs: [u8] = v
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv struct OldCfg {
+    webhook_url: str
+    username: str
+    avatar_url: str
+    message: str
+    embed: bool
+    server_url: str
+    topic: str
+    token: str
+    password: str
+    priority: i64
+    tags: str
+    click: str
+    title: str
+    url: str
+    method: str
+    body_template: str
+    content_type: str
+    headers: Map<str, str>
+}
+
+priv fn default_old_cfg() -> OldCfg {
+    OldCfg {
+        webhook_url: "",
+        username: "",
+        avatar_url: "",
+        message: "",
+        embed: false,
+        server_url: "https://ntfy.sh",
+        topic: "",
+        token: "",
+        password: "",
+        priority: 3,
+        tags: "",
+        click: "",
+        title: "",
+        url: "",
+        method: "POST",
+        body_template: "",
+        content_type: "",
+        headers: Map.new<str, str>(),
+    }
+}
+
+priv fn load_old_cfg(kind: str, old_config: Option<str>) -> OldCfg {
+    let cfg: OldCfg = default_old_cfg()
+    let .Some(txt) = old_config else { return cfg }
+    let doc: std.json.Doc = try { std.json.Doc.parse(txt)? } catch { _ => return cfg }
+    let root = doc.root()
+    if !root.is_object() { return cfg }
+    cfg.webhook_url = doc_str(root, "webhook_url", "")
+    cfg.username = doc_str(root, "username", "")
+    cfg.avatar_url = doc_str(root, "avatar_url", "")
+    cfg.message = doc_str(root, "message", "")
+    cfg.embed = doc_bool(root, "embed", false)
+    cfg.server_url = doc_str(root, "server_url", "https://ntfy.sh")
+    cfg.topic = doc_str(root, "topic", "")
+    cfg.token = doc_str(root, "token", "")
+    cfg.password = doc_str(root, "password", "")
+    cfg.priority = doc_i64(root, "priority", 3)
+    cfg.tags = doc_str(root, "tags", "")
+    cfg.click = doc_str(root, "click", "")
+    cfg.title = doc_str(root, "title", "")
+    cfg.url = doc_str(root, "url", "")
+    cfg.method = doc_str(root, "method", "POST")
+    cfg.body_template = doc_str(root, "body_template", "")
+    cfg.content_type = doc_str(root, "content_type", "")
+    if root.get("headers") is .Some(hn) && hn.is_object() {
+        let it = hn.fields()
+        while it.next(hn) is .Some(f) {
+            let k: str = f.key_str()
+            let v: str = f.value.as_str() ?? ""
+            cfg.headers.insert(k, v)
+        }
+    }
+    cfg
+}
+
+priv fn incoming_str(root: std.json.DocNode, key: str, old: str) -> str {
+    if root.get(key) is .Some(n) {
+        if n.is_null() { return "" }
+        if n.as_str() is .Some(s) {
+            if s == SECRET_MASK { return old.clone() }
+            return s
+        }
+    }
+    old.clone()
+}
+
+priv fn incoming_secret(root: std.json.DocNode, key: str, old: str) -> str {
+    if root.get(key) is .Some(n) {
+        if n.is_null() { return "" }
+        if n.as_str() is .Some(s) {
+            if s == SECRET_MASK { return old.clone() }
+            return s
+        }
+    }
+    old.clone()
+}
+
+/// Validate and canonicalize channel config, preserving masked secrets from old_config.
+pub fn normalize_channel_config(kind: str, config_json: str, old_config: Option<str>) -> str fails { ApiError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(config_json)?
+    } catch {
+        _ => fail ApiError { status: 400u16, message: "config must be a JSON object" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ApiError { status: 400u16, message: "config must be a JSON object" }
+    }
+    let old: OldCfg = load_old_cfg(kind, old_config)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if kind == "discord" {
+        let webhook_url: str = incoming_secret(root, "webhook_url", old.webhook_url)
+        if !is_http_url(webhook_url) {
+            fail ApiError { status: 400u16, message: "discord config requires an http(s) webhook_url" }
+        }
+        let username: str = incoming_str(root, "username", old.username)
+        let avatar_url: str = incoming_str(root, "avatar_url", old.avatar_url)
+        let message: str = incoming_str(root, "message", old.message)
+        let embed: bool = if root.get("embed") is .Some(n) { n.as_bool() ?? old.embed } else { old.embed }
+        w.field_str("webhook_url", webhook_url)
+        w.field_str("username", username)
+        w.field_str("avatar_url", avatar_url)
+        w.field_str("message", message)
+        w.field_bool("embed", embed)
+    } else if kind == "ntfy" {
+        let server_url: str = incoming_str(root, "server_url", old.server_url)
+        if !is_http_url(server_url) {
+            fail ApiError { status: 400u16, message: "ntfy config requires an http(s) server_url" }
+        }
+        let topic: str = incoming_str(root, "topic", old.topic)
+        if topic.len() == 0 || std.text.contains(topic, "/") || std.text.contains(topic, " ") || std.text.contains(topic, "?") || std.text.contains(topic, "#") {
+            fail ApiError { status: 400u16, message: "ntfy config requires a valid topic" }
+        }
+        let token: str = incoming_secret(root, "token", old.token)
+        let username: str = incoming_str(root, "username", old.username)
+        let password: str = incoming_secret(root, "password", old.password)
+        let priority: i64 = if root.get("priority") is .Some(n) {
+            if n.is_null() { old.priority } else { n.as_i64() ?? old.priority }
+        } else { old.priority }
+        if priority < 1 || priority > 5 {
+            fail ApiError { status: 400u16, message: "ntfy priority must be 1..5" }
+        }
+        let tags: str = incoming_str(root, "tags", old.tags)
+        let click: str = incoming_str(root, "click", old.click)
+        let title: str = incoming_str(root, "title", old.title)
+        w.field_str("server_url", server_url)
+        w.field_str("topic", topic)
+        w.field_str("token", token)
+        w.field_str("username", username)
+        w.field_str("password", password)
+        w.field_i64("priority", priority)
+        w.field_str("tags", tags)
+        w.field_str("click", click)
+        w.field_str("title", title)
+    } else if kind == "webhook" {
+        let url: str = incoming_secret(root, "url", old.url)
+        if !is_http_url(url) {
+            fail ApiError { status: 400u16, message: "webhook config requires an http(s) url" }
+        }
+        let method: str = std.text.upper(incoming_str(root, "method", old.method))
+        if method != "POST" && method != "PUT" && method != "PATCH" && method != "GET" {
+            fail ApiError { status: 400u16, message: "webhook method must be POST, PUT, PATCH or GET" }
+        }
+        let body_template: str = incoming_str(root, "body_template", old.body_template)
+        if body_template.len() > 20000 {
+            fail ApiError { status: 400u16, message: "webhook body_template is too long" }
+        }
+        let content_type: str = incoming_str(root, "content_type", old.content_type)
+        let headers: Map<str, str> = Map.new()
+        if root.get("headers") is .Some(hn) {
+            if hn.is_null() {
+                // explicit clear
+            } else if hn.is_object() {
+                let it = hn.fields()
+                while it.next(hn) is .Some(f) {
+                    let k: str = f.key_str()
+                    if !valid_header_name(k) {
+                        fail ApiError { status: 400u16, message: "invalid webhook header name: ${k}" }
+                    }
+                    let raw_v: str = if f.value.is_null() { "" } else { f.value.as_str() ?? fail ApiError { status: 400u16, message: "webhook header values must be strings" } }
+                    let v: str = if raw_v == SECRET_MASK {
+                        old.headers.get_cloned(k) ?? ""
+                    } else {
+                        raw_v
+                    }
+                    if v.len() > 0 && !valid_header_value(v) {
+                        fail ApiError { status: 400u16, message: "invalid webhook header value for ${k}" }
+                    }
+                    if v.len() > 0 {
+                        headers.insert(k, v)
+                    }
+                }
+            } else {
+                fail ApiError { status: 400u16, message: "webhook headers must be an object" }
+            }
+        } else {
+            let keys = old.headers.keys_view()
+            for k in keys {
+                let v = old.headers.get_view(k) ?? ""
+                headers.insert(k.clone(), v.to_owned())
+            }
+        }
+        w.field_str("url", url)
+        w.field_str("method", method)
+        w.field_str("body_template", body_template)
+        w.field_str("content_type", content_type)
+        w.key("headers")
+        w.begin_object()
+        let hkeys = headers.keys_view()
+        for k in hkeys {
+            let v = headers.get_view(k) ?? ""
+            w.field_str(k, v)
+        }
+        w.end_object()
+    } else {
+        fail ApiError { status: 400u16, message: "unknown channel kind" }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Return config with secret values replaced by a fixed mask.
+pub fn redact_config(kind: str, config_json: str) -> str {
+    let old: OldCfg = load_old_cfg(kind, .Some(config_json.clone()))
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if kind == "discord" {
+        w.field_str("webhook_url", if old.webhook_url.len() > 0 { SECRET_MASK } else { "" })
+        w.field_str("username", old.username)
+        w.field_str("avatar_url", old.avatar_url)
+        w.field_str("message", old.message)
+        w.field_bool("embed", old.embed)
+    } else if kind == "ntfy" {
+        w.field_str("server_url", old.server_url)
+        w.field_str("topic", old.topic)
+        w.field_str("token", if old.token.len() > 0 { SECRET_MASK } else { "" })
+        w.field_str("username", old.username)
+        w.field_str("password", if old.password.len() > 0 { SECRET_MASK } else { "" })
+        w.field_i64("priority", old.priority)
+        w.field_str("tags", old.tags)
+        w.field_str("click", old.click)
+        w.field_str("title", old.title)
+    } else if kind == "webhook" {
+        w.field_str("url", if old.url.len() > 0 { SECRET_MASK } else { "" })
+        w.field_str("method", old.method)
+        w.field_str("body_template", old.body_template)
+        w.field_str("content_type", old.content_type)
+        w.key("headers")
+        w.begin_object()
+        let keys = old.headers.keys_view()
+        for k in keys {
+            let v = old.headers.get_view(k) ?? ""
+            let shown: str = if is_secret_key(k) && v.len() > 0 { SECRET_MASK } else { v.to_owned() }
+            w.field_str(k, shown)
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn event_headline(ev: NotifyEvent) -> str {
+    if ev.event == "down" { "DOWN" }
+    else if ev.event == "up" { "UP" }
+    else if ev.event == "test" { "TEST" }
+    else { "NOTICE" }
+}
+
+pub fn event_text(ev: NotifyEvent) -> str {
+    if ev.event == "test" {
+        return "buptime test notification: ${ev.message}"
+    }
+    let latency: str = "${ev.latency_ms}"
+    if ev.event == "down" {
+        "DOWN ${ev.monitor_name}: ${ev.message}"
+    } else if ev.event == "up" {
+        "UP ${ev.monitor_name}: recovered (${latency} ms)"
+    } else if ev.event == "degraded" {
+        "DEGRADED ${ev.monitor_name}: ${ev.message} (${latency} ms)"
+    } else {
+        "NOTICE ${ev.monitor_name}: ${ev.message}"
+    }
+}
+
+priv fn render_template(template: str, ev: NotifyEvent) -> str {
+    let lat: str = "${ev.latency_ms}"
+    let ts: str = "${ev.timestamp}"
+    let mid: str = "${ev.monitor_id}"
+    let out: str = template.clone()
+    out = out.replace("{{event}}", ev.event)
+    out = out.replace("{{monitor}}", ev.monitor_name)
+    out = out.replace("{{monitor_id}}", mid)
+    out = out.replace("{{status}}", ev.status)
+    out = out.replace("{{message}}", ev.message)
+    out = out.replace("{{latency_ms}}", lat)
+    out = out.replace("{{timestamp}}", ts)
+    out = out.replace("{{text}}", event_text(ev))
+    out
+}
+
+fn execute_request(req: http.ClientRequest) -> SendResult needs { http.Client } {
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return SendResult { ok: false, error: safe_client_error(err) },
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        SendResult { ok: true, error: "" }
+    } else {
+        SendResult { ok: false, error: "remote returned HTTP ${resp.status}" }
+    }
+}
+
+priv fn send_discord(root: std.json.DocNode, ev: NotifyEvent) -> SendResult needs { http.Client } {
+    let url: str = doc_str(root, "webhook_url", "")
+    if !is_http_url(url) {
+        return SendResult { ok: false, error: "discord webhook URL is missing" }
+    }
+    let username: str = doc_str(root, "username", "")
+    let avatar_url: str = doc_str(root, "avatar_url", "")
+    let message_tpl: str = doc_str(root, "message", "")
+    let embed: bool = doc_bool(root, "embed", false)
+    let text: str = if message_tpl.len() > 0 { render_template(message_tpl, ev) } else { event_text(ev) }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if username.len() > 0 {
+        w.field_str("username", single_line(username))
+    }
+    if avatar_url.len() > 0 {
+        w.field_str("avatar_url", avatar_url)
+    }
+    if embed {
+        w.key("embeds")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("title", "${event_headline(ev)} ${ev.monitor_name}")
+        w.field_str("description", text)
+        w.field_u64("color", if ev.event == "up" { 0x2f9e44u64 } else { 0xc8102eu64 })
+        w.field_i64("timestamp", ev.timestamp)
+        w.end_object()
+        w.end_array()
+    } else {
+        w.field_str("content", text)
+    }
+    w.end_object()
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 10_000u64, idle_ms: 5_000u64 })
+        .with_json_body(w.finish())
+    execute_request(req)
+}
+
+priv fn send_ntfy(root: std.json.DocNode, ev: NotifyEvent) -> SendResult needs { http.Client, std.sys.Clock } {
+    let server: str = doc_str(root, "server_url", "https://ntfy.sh")
+    let topic: str = doc_str(root, "topic", "")
+    if topic.len() == 0 {
+        return SendResult { ok: false, error: "ntfy topic is missing" }
+    }
+    let base: str = if server.ends_with("/") { server[0..server.len() - 1].clone() } else { server.clone() }
+    let url: str = "${base}/${topic}"
+    let token: str = doc_str(root, "token", "")
+    let username: str = doc_str(root, "username", "")
+    let password: str = doc_str(root, "password", "")
+    let priority: i64 = doc_i64(root, "priority", 3)
+    let tags: str = doc_str(root, "tags", "")
+    let click: str = doc_str(root, "click", "")
+    let title_tpl: str = doc_str(root, "title", "")
+    let title: str = if title_tpl.len() > 0 { render_template(title_tpl, ev) } else { "${event_headline(ev)} ${ev.monitor_name}" }
+    let body: str = event_text(ev)
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 10_000u64, idle_ms: 5_000u64 })
+        .with_text_body(body)
+    req = try { req.with_header("Title", single_line(title))? } catch { _ => return SendResult { ok: false, error: "invalid ntfy title header" } }
+    if tags.len() > 0 {
+        req = try { req.with_header("Tags", single_line(tags))? } catch { _ => return SendResult { ok: false, error: "invalid ntfy tags header" } }
+    }
+    if click.len() > 0 {
+        req = try { req.with_header("Click", single_line(click))? } catch { _ => return SendResult { ok: false, error: "invalid ntfy click header" } }
+    }
+    if token.len() > 0 {
+        req = try { req.with_header("Authorization", "Bearer ${single_line(token)}")? } catch { _ => return SendResult { ok: false, error: "invalid ntfy token header" } }
+    } else if username.len() > 0 {
+        let raw: str = "${username}:${password}"
+        let b: Vec<u8> = std.bytes.of_str(raw)
+        let enc: str = std.enc.base64_str(b.view_of(), std.enc.Base64.Standard)
+        req = try { req.with_header("Authorization", "Basic ${enc}")? } catch { _ => return SendResult { ok: false, error: "invalid ntfy auth header" } }
+    }
+    if priority != 3 {
+        let p: str = "${priority}"
+        req = try { req.with_header("Priority", p)? } catch { _ => return SendResult { ok: false, error: "invalid ntfy priority header" } }
+    }
+    execute_request(req)
+}
+
+priv fn webhook_method(name: str) -> http.Method {
+    if name == "PUT" { http.Method.Put }
+    else if name == "PATCH" { http.Method.Patch }
+    else if name == "GET" { http.Method.Get }
+    else { http.Method.Post }
+}
+
+priv fn default_webhook_payload(ev: NotifyEvent) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", ev.event)
+    w.field_str("monitor", ev.monitor_name)
+    w.field_i64("monitor_id", ev.monitor_id)
+    w.field_str("status", ev.status)
+    w.field_str("message", ev.message)
+    w.field_f64("latency_ms", ev.latency_ms)
+    w.field_i64("timestamp", ev.timestamp)
+    w.field_str("text", event_text(ev))
+    w.end_object()
+    w.finish()
+}
+
+priv fn send_webhook(root: std.json.DocNode, ev: NotifyEvent) -> SendResult needs { http.Client } {
+    let url: str = doc_str(root, "url", "")
+    if !is_http_url(url) {
+        return SendResult { ok: false, error: "webhook URL is missing" }
+    }
+    let method_s: str = std.text.upper(doc_str(root, "method", "POST"))
+    let tpl: str = doc_str(root, "body_template", "")
+    let content_type: str = doc_str(root, "content_type", "")
+    let body: str = if tpl.len() > 0 { render_template(tpl, ev) } else { default_webhook_payload(ev) }
+    let ct: str = if content_type.len() > 0 {
+        content_type
+    } else if tpl.len() > 0 {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/json"
+    }
+    let req: http.ClientRequest = http.ClientRequest.new(webhook_method(method_s), url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 5_000u64, total_ms: 10_000u64, idle_ms: 5_000u64 })
+        .with_max_response_bytes(65536u64)
+        .with_text_body(body)
+    let has_ct: bool = false
+    if root.get("headers") is .Some(hn) && hn.is_object() {
+        let it = hn.fields()
+        while it.next(hn) is .Some(f) {
+            let k: str = f.key_str()
+            let v: str = f.value.as_str() ?? ""
+            if std.text.lower(k) == "content-type" { has_ct = true }
+            req = try { req.with_header(k, v)? } catch { _ => return SendResult { ok: false, error: "invalid webhook header" } }
+        }
+    }
+    if !has_ct {
+        req = try { req.with_header("Content-Type", ct)? } catch { _ => return SendResult { ok: false, error: "invalid content type" } }
+    }
+    execute_request(req)
+}
+
+/// Send one event to a stored channel config (single attempt).
+pub fn send_once(kind: str, config_json: str, ev: NotifyEvent) -> SendResult needs { http.Client, std.sys.Clock } {
+    let doc: std.json.Doc = try { std.json.Doc.parse(config_json)? } catch { _ => return SendResult { ok: false, error: "channel config is invalid JSON" } }
+    let root = doc.root()
+    if kind == "discord" {
+        send_discord(root, ev)
+    } else if kind == "ntfy" {
+        send_ntfy(root, ev)
+    } else if kind == "webhook" {
+        send_webhook(root, ev)
+    } else {
+        SendResult { ok: false, error: "unsupported channel kind" }
+    }
+}
+
+/// Send with one retry after a short delay.
+pub fn send_with_retry(kind: str, config_json: str, ev: NotifyEvent) -> SendResult needs { http.Client, std.sys.Clock } {
+    let first: SendResult = send_once(kind, config_json, ev)
+    if first.ok { return first }
+    std.time.sleep(std.time.millis(250))
+    let second: SendResult = send_once(kind, config_json, ev)
+    if second.ok {
+        second
+    } else {
+        SendResult { ok: false, error: "${first.error}; retry: ${second.error}" }
+    }
+}
+
+/// Dispatch a state-transition alert to every channel linked to the monitor.
+pub fn dispatch_monitor_event(
+    monitor_id: i64,
+    monitor_name: str,
+    event: str,
+    status: str,
+    message: str,
+    latency_ms: f64,
+) needs { sql.Db, http.Client, std.sys.Clock } {
+    let now: i64 = now_sec()
+    let channels: Vec<LinkedChannelRow> = try { list_linked_channels(monitor_id, event)? } catch { _ => return }
+    for i in 0..channels.len() {
+        let .Some(ch) = channels.get_view(i) else { continue }
+        let ev: NotifyEvent = NotifyEvent {
+            event: event.clone(),
+            monitor_name: monitor_name.clone(),
+            status: status.clone(),
+            message: message.clone(),
+            latency_ms: latency_ms,
+            timestamp: now,
+            monitor_id: monitor_id,
+        }
+        let res: SendResult = send_with_retry(ch.kind, ch.config, ev)
+        let _ = try {
+            insert_notification_event(ch.id, monitor_id, event, res.ok, res.error, now)?
+        } catch {
+            _ => (),
+        }
+    }
+}

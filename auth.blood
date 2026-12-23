@@ -1,0 +1,115 @@
+namespace buptime
+
+/// SHA-256 of UTF-8 text as lowercase hex.
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    std.enc.hex_32(digest)
+}
+
+/// Hash a password with a hex salt.
+pub fn hash_password(password: str, salt: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(salt.len() + password.len() + 1)
+    b.push_str(salt)
+    b.push_byte(':')
+    b.push_str(password)
+    let digest = std.crypto.sha256(b.view_of())
+    std.enc.hex_32(digest)
+}
+
+/// Cryptographic random token as lowercase hex.
+pub fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(32)?
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// Constant-time equality for two hex strings.
+pub fn const_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+/// Authentication mode: env, stored, or setup.
+pub fn auth_mode(env_pw: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    if env_pw is .Some(p) && p.len() > 0 {
+        return "env"
+    }
+    if get_setting("admin_hash")? is .Some(_) {
+        "stored"
+    } else {
+        "setup"
+    }
+}
+
+/// Whether the admin password is already configured and a user can log in.
+pub fn has_password(env_pw: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    auth_mode(env_pw)? != "setup"
+}
+
+/// Store a new admin password (first-run setup or later change).
+pub fn set_admin_password(password: str) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if password.len() < 6 {
+        return false
+    }
+    let salt: str = random_token() ?? "buptime-salt"
+    let hash: str = hash_password(password, salt)
+    set_setting("admin_salt", salt)?
+    set_setting("admin_hash", hash)?
+    true
+}
+
+/// Verify a submitted password against env or stored credentials.
+pub fn check_password(password: str, env_pw: Option<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    if env_pw is .Some(ep) && ep.len() > 0 {
+        return const_eq(sha256_hex(password), sha256_hex(ep))
+    }
+    let salt_opt: Option<str> = get_setting("admin_salt")?
+    let hash_opt: Option<str> = get_setting("admin_hash")?
+    if salt_opt is .Some(salt) && hash_opt is .Some(hash) {
+        let got: str = hash_password(password, salt)
+        return const_eq(got, hash)
+    }
+    false
+}
+
+/// Extract the buptime_session cookie value from a Cookie header.
+pub fn cookie_token(cookie_header: str) -> Option<str> {
+    for part in cookie_header.split(";") {
+        let piece: str = part.trim()
+        if piece.starts_with("buptime_session=") {
+            return .Some(piece[16..piece.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Whether a session cookie token is valid at `now`.
+pub fn session_ok(token: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let h: str = sha256_hex(token)
+    session_valid(h, now)?
+}
+
+/// Create a new session and return its raw cookie token.
+pub fn create_login_session(now: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token: str = random_token()?
+    let h: str = sha256_hex(token)
+    create_session(h, now + SESSION_TTL_SEC)?
+    token
+}
+
+/// Delete the session belonging to a raw cookie token.
+pub fn destroy_session(token: str) needs { sql.Db } fails { sql.Error } {
+    let h: str = sha256_hex(token)
+    delete_session(h)?
+}
+
+/// Build the Set-Cookie header line for a session token.
+pub fn session_cookie(token: str, max_age_sec: i64) -> str {
+    "Set-Cookie: buptime_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${max_age_sec}\r\n"
+}
+
+/// Build an expired Set-Cookie header line for logout.
+pub fn clear_session_cookie() -> str {
+    "Set-Cookie: buptime_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0\r\n"
+}
