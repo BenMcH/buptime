@@ -1,0 +1,1047 @@
+(function () {
+  'use strict';
+
+  const app = document.getElementById('app');
+  const modalRoot = document.getElementById('modal-root');
+  const toastRoot = document.getElementById('toast-root');
+  const state = {
+    auth: null,
+    pollTimer: null,
+    poll: null,
+    detailRange: '24h',
+    publicTimer: null,
+    route: '',
+  };
+
+  // ---------- escaping & formatting ----------
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+  function attr(value) { return esc(value); }
+  function num(value, fallback) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : (fallback || 0);
+  }
+  function fmtMs(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    if (n < 1000) return (n < 10 ? n.toFixed(1) : Math.round(n)) + ' ms';
+    return (n / 1000).toFixed(2) + ' s';
+  }
+  function fmtPct(v, samples) {
+    if (samples === 0) return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    if (n === 100 || n === 0) return n.toFixed(0) + '%';
+    return n.toFixed(2) + '%';
+  }
+  function fmtTime(ts) {
+    if (!ts) return '—';
+    try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return String(ts); }
+  }
+  function fmtRelative(ts) {
+    if (!ts) return 'never';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+    if (diff < 5) return 'just now';
+    if (diff < 60) return diff + 's ago';
+    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+    return Math.floor(diff / 86400) + 'd ago';
+  }
+  function statusPill(status) {
+    const s = status === 'up' || status === 'down' ? status : 'pending';
+    const label = s === 'up' ? 'UP' : s === 'down' ? 'DOWN' : 'PENDING';
+    return '<span class="pill ' + s + '">' + label + '</span>';
+  }
+  function kindLabel(kind) {
+    if (kind === 'http' || kind === 'https') return 'HTTP' + (kind === 'https' ? 'S' : '');
+    return String(kind || '').toUpperCase();
+  }
+
+  // ---------- api ----------
+  async function api(path, options) {
+    const opts = Object.assign({ credentials: 'same-origin', headers: {} }, options || {});
+    if (opts.body && typeof opts.body !== 'string') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(path, opts);
+    if (res.status === 204) return null;
+    let data = null;
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch (_) { data = null; } }
+    if (!res.ok) {
+      const err = new Error((data && data.error) || ('request failed (' + res.status + ')'));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(message, isError) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (isError ? ' err' : '');
+    el.textContent = message;
+    toastRoot.appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateY(6px)'; }, 3200);
+    setTimeout(() => { el.remove(); }, 3600);
+  }
+
+  // ---------- modal ----------
+  function closeModal() { modalRoot.innerHTML = ''; }
+  function openModal(title, bodyHtml) {
+    modalRoot.innerHTML =
+      '<div class="modal-overlay" id="modal-overlay">' +
+        '<div class="modal" role="dialog" aria-modal="true" aria-label="' + attr(title) + '">' +
+          '<div class="modal-head"><h2>' + esc(title) + '</h2>' +
+          '<button type="button" class="modal-close" aria-label="Close">×</button></div>' +
+          '<div id="modal-body">' + bodyHtml + '</div>' +
+        '</div>' +
+      '</div>';
+    const overlay = document.getElementById('modal-overlay');
+    const closeBtn = overlay.querySelector('.modal-close');
+    closeBtn.addEventListener('click', closeModal);
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeModal(); });
+    const escHandler = (e) => { if (e.key === 'Escape') { document.removeEventListener('keydown', escHandler); closeModal(); } };
+    document.addEventListener('keydown', escHandler);
+    return document.getElementById('modal-body');
+  }
+
+  // ---------- routing ----------
+  function currentHash() {
+    let h = location.hash || '#/monitors';
+    if (!h.startsWith('#')) h = '#' + h;
+    return h;
+  }
+  function navigate(hash) {
+    if (location.hash === hash) { renderAdminRoute(); }
+    else { location.hash = hash; }
+  }
+  function parseRoute() {
+    const h = currentHash().slice(1); // e.g. /monitors/1
+    const parts = h.split('/').filter(Boolean).map(decodeURIComponent);
+    return parts;
+  }
+  function startPolling(fn, ms) {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    state.poll = fn;
+    if (fn) {
+      state.pollTimer = setInterval(() => {
+        if (document.visibilityState !== 'visible') return;
+        if (modalRoot.innerHTML.trim() !== '') return;
+        if (state.poll) { try { state.poll(); } catch (_) {} }
+      }, ms || 10000);
+    }
+  }
+
+  // ---------- shell ----------
+  function brandMarkup() {
+    return '<svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">' +
+      '<defs><linearGradient id="bm" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff5573"/><stop offset="1" stop-color="#8a0f28"/></linearGradient></defs>' +
+      '<path d="M32 5c-6.5 10.5-16 19-16 30.5a16 16 0 0 0 32 0C48 24 38.5 15.5 32 5z" fill="url(#bm)"/>' +
+      '<ellipse cx="26.5" cy="38" rx="4" ry="7.5" fill="#ffe1e6" opacity=".42" transform="rotate(-18 26.5 38)"/></svg>';
+  }
+  function shell(active) {
+    app.innerHTML =
+      '<header class="topbar">' +
+        '<a class="brand" href="#/monitors">' + brandMarkup() + '<span>bup<b>time</b></span></a>' +
+        '<nav class="topnav" aria-label="Main">' +
+          '<a class="navlink' + (active === 'monitors' ? ' active' : '') + '" href="#/monitors">Monitors</a>' +
+          '<a class="navlink' + (active === 'notifications' ? ' active' : '') + '" href="#/notifications">Notifications</a>' +
+          '<a class="navlink' + (active === 'status-pages' ? ' active' : '') + '" href="#/status-pages">Status pages</a>' +
+          '<a class="navlink' + (active === 'settings' ? ' active' : '') + '" href="#/settings">Settings</a>' +
+          '<button class="btn ghost sm" id="logout-btn" type="button">Log out</button>' +
+        '</nav>' +
+      '</header>' +
+      '<main id="view-root"></main>';
+    const logout = document.getElementById('logout-btn');
+    if (logout) logout.addEventListener('click', async () => {
+      try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) {}
+      state.auth = null;
+      startPolling(null);
+      location.hash = '#/monitors';
+      boot();
+    });
+  }
+  function viewRoot() { return document.getElementById('view-root'); }
+
+  // ---------- auth ----------
+  async function boot() {
+    if (state.publicTimer) { clearInterval(state.publicTimer); state.publicTimer = null; }
+    const path = location.pathname;
+    if (path.startsWith('/status/') || path.startsWith('/s/')) {
+      const slug = decodeURIComponent(path.replace(/^\/s(tatus)?\//, '').split('/')[0] || '');
+      renderPublicStatus(slug);
+      return;
+    }
+    try {
+      state.auth = await api('/api/auth/status');
+    } catch (err) {
+      app.innerHTML = '<div class="auth-wrap"><div class="auth-card glass"><h1 class="auth-title">buptime</h1><div class="form-error">Unable to reach server: ' + esc(err.message) + '</div></div></div>';
+      return;
+    }
+    if (!state.auth.authenticated) {
+      startPolling(null);
+      renderAuth(state.auth.needs_setup);
+      return;
+    }
+    await renderAdminRoute();
+  }
+
+  function renderAuth(needsSetup) {
+    const title = needsSetup ? 'Create admin password' : 'Welcome back';
+    const sub = needsSetup ? 'Set a password to protect your buptime dashboard.' : 'Sign in to manage your monitors.';
+    app.innerHTML =
+      '<div class="auth-wrap"><div class="auth-card glass">' +
+        '<div class="auth-brand">' + brandMarkup() + '</div>' +
+        '<h1 class="auth-title">' + title + '</h1>' +
+        '<p class="auth-sub">' + sub + '</p>' +
+        '<div id="auth-error"></div>' +
+        '<form id="auth-form" autocomplete="on">' +
+          '<div class="field"><label for="auth-password">Password</label>' +
+            '<div class="token-row"><input id="auth-password" type="password" required minlength="' + (needsSetup ? '6' : '1') + '" autocomplete="' + (needsSetup ? 'new-password' : 'current-password') + '" class="grow">' +
+            '<button type="button" class="pwd-toggle" id="pwd-toggle">Show</button></div>' +
+            (needsSetup ? '<span class="hint">At least 6 characters. Stored as a salted hash in the database.</span>' : '') +
+          '</div>' +
+          '<button class="btn primary" type="submit" style="width:100%">' + (needsSetup ? 'Set password & continue' : 'Sign in') + '</button>' +
+        '</form>' +
+        '<p class="muted small" style="margin:16px 0 0;text-align:center">Or set <span class="mono">BUPTIME_ADMIN_PASSWORD</span> in the environment.</p>' +
+      '</div></div>';
+    const pwd = document.getElementById('auth-password');
+    document.getElementById('pwd-toggle').addEventListener('click', () => {
+      pwd.type = pwd.type === 'password' ? 'text' : 'password';
+      document.getElementById('pwd-toggle').textContent = pwd.type === 'password' ? 'Show' : 'Hide';
+    });
+    document.getElementById('auth-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = document.getElementById('auth-error');
+      errBox.innerHTML = '';
+      const password = pwd.value;
+      try {
+        if (needsSetup) await api('/api/auth/setup', { method: 'POST', body: { password } });
+        else await api('/api/auth/login', { method: 'POST', body: { password } });
+        await boot();
+      } catch (err) {
+        errBox.innerHTML = '<div class="form-error">' + esc(err.message) + '</div>';
+      }
+    });
+    pwd.focus();
+  }
+
+  async function renderAdminRoute() {
+    const parts = parseRoute();
+    const section = parts[0] || 'monitors';
+    if (section === 'monitors') {
+      if (parts.length === 1) {
+        shell('monitors');
+        await loadDashboard();
+      } else if (parts[1] === 'new') {
+        shell('monitors');
+        renderDashboardShellPlaceholder();
+        await loadDashboard();
+        openMonitorForm(null);
+      } else {
+        const id = Number(parts[1]);
+        if (parts[2] === 'edit') {
+          shell('monitors');
+          await loadMonitorEditRedirect(id);
+        } else {
+          shell('monitors');
+          await loadMonitorDetail(id);
+        }
+      }
+    } else if (section === 'notifications') {
+      shell('notifications');
+      await loadNotifications();
+    } else if (section === 'status-pages') {
+      shell('status-pages');
+      await loadStatusPages();
+    } else if (section === 'settings') {
+      shell('settings');
+      await loadSettings();
+    } else {
+      navigate('#/monitors');
+    }
+  }
+  function renderDashboardShellPlaceholder() {
+    const root = viewRoot();
+    if (root) root.innerHTML = '<div class="muted">Loading…</div>';
+  }
+
+  // ---------- dashboard ----------
+  async function loadDashboard() {
+    const root = viewRoot();
+    if (!root) return;
+    let data;
+    try { data = await api('/api/monitors'); } catch (err) {
+      if (err.status === 401) { await boot(); return; }
+      root.innerHTML = '<div class="empty"><h3>Could not load monitors</h3><p>' + esc(err.message) + '</p><button class="btn" id="retry-btn">Retry</button></div>';
+      document.getElementById('retry-btn').addEventListener('click', loadDashboard);
+      return;
+    }
+    state.monitors = data.monitors || [];
+    const monitors = state.monitors;
+    const up = monitors.filter((m) => m.last_status === 'up').length;
+    const down = monitors.filter((m) => m.last_status === 'down').length;
+    const pending = monitors.length - up - down;
+    const active = monitors.filter((m) => m.enabled).length;
+    let html =
+      '<div class="page-head"><div><h1>Monitors</h1><p class="subtitle">Live health of your services, jittered so probes never stampede.</p></div>' +
+      '<div class="row"><button class="btn ghost" id="refresh-btn" type="button">Refresh</button><button class="btn primary" id="add-monitor-btn" type="button">+ Add monitor</button></div></div>' +
+      '<div class="summary-strip">' +
+        '<div class="stat-tile glass"><div class="k">Total</div><div class="v">' + monitors.length + '</div></div>' +
+        '<div class="stat-tile glass"><div class="k">Up</div><div class="v" style="color:var(--ok)">' + up + '</div></div>' +
+        '<div class="stat-tile glass"><div class="k">Down</div><div class="v" style="color:var(--down)">' + down + '</div></div>' +
+        '<div class="stat-tile glass"><div class="k">Pending / disabled</div><div class="v">' + pending + ' <span class="muted small">(' + (monitors.length - active) + ' off)</span></div></div>' +
+      '</div>';
+    if (monitors.length === 0) {
+      html += '<div class="empty"><h3>No monitors yet</h3><p>Add your first HTTP(S) or TCP monitor to start collecting heartbeats.</p><button class="btn primary" id="empty-add-btn" type="button">+ Add monitor</button></div>';
+    } else {
+      html += '<div class="monitor-grid">';
+      for (const m of monitors) {
+        const st = m.last_status || 'pending';
+        const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
+        const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
+        html +=
+          '<article class="monitor-card glass">' +
+            '<div class="mon-head"><div><h3 class="mon-name">' + esc(m.name) + '</h3>' +
+              '<div class="mon-target">' + esc(m.kind === 'tcp' ? (m.target + ':' + m.port) : m.target) + '</div></div>' +
+              statusPill(st) + '</div>' +
+            '<div class="mon-metrics">' +
+              '<div class="metric"><div class="k">Latency</div><div class="v">' + fmtMs(m.last_latency_ms) + '</div></div>' +
+              '<div class="metric"><div class="k">Uptime 24h</div><div class="v">' + fmtPct(s24.uptime_pct, s24.samples) + '</div></div>' +
+              '<div class="metric"><div class="k">Uptime 7d</div><div class="v">' + fmtPct(s7.uptime_pct, s7.samples) + '</div></div>' +
+            '</div>' +
+            '<div class="row" style="justify-content:space-between">' +
+              '<span class="muted small">Checked ' + esc(fmtRelative(m.last_checked_at)) + (m.enabled ? '' : ' · disabled') + '</span>' +
+              '<div class="mon-actions">' +
+                '<button class="btn sm" data-action="view" data-id="' + m.id + '">Details</button>' +
+                '<button class="btn sm ghost" data-action="edit" data-id="' + m.id + '">Edit</button>' +
+                '<button class="btn sm ghost" data-action="delete" data-id="' + m.id + '">Delete</button>' +
+              '</div>' +
+            '</div>' +
+          '</article>';
+      }
+      html += '</div>';
+    }
+    root.innerHTML = html;
+    document.getElementById('refresh-btn').addEventListener('click', loadDashboard);
+    document.getElementById('add-monitor-btn').addEventListener('click', () => openMonitorForm(null));
+    const emptyAdd = document.getElementById('empty-add-btn');
+    if (emptyAdd) emptyAdd.addEventListener('click', () => openMonitorForm(null));
+    root.querySelectorAll('[data-action="view"]').forEach((b) => b.addEventListener('click', () => navigate('#/monitors/' + b.dataset.id)));
+    root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
+      const m = state.monitors.find((x) => String(x.id) === b.dataset.id);
+      if (m) openMonitorForm(m);
+    }));
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', () => deleteMonitor(Number(b.dataset.id), loadDashboard)));
+    state.poll = loadDashboard;
+    startPolling(loadDashboard, 10000);
+  }
+
+  async function deleteMonitor(id, after) {
+    if (!confirm('Delete this monitor and all of its heartbeats?')) return;
+    try {
+      await api('/api/monitors/' + id, { method: 'DELETE' });
+      toast('Monitor deleted');
+      await after();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function probeNow(id) {
+    try {
+      await api('/api/monitors/' + id + '/check', { method: 'POST' });
+      toast('Check scheduled — results appear in a moment');
+      setTimeout(() => { if (state.poll) state.poll(); }, 1800);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  // ---------- monitor form ----------
+  function openMonitorForm(monitor) {
+    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', notes: '' };
+    const isEdit = !!monitor;
+    const body = openModal(isEdit ? 'Edit monitor' : 'Add monitor',
+      '<form id="monitor-form">' +
+        '<div class="field"><label for="mf-name">Name</label><input id="mf-name" type="text" required maxlength="200" value="' + attr(m.name) + '"></div>' +
+        '<div class="grid-2">' +
+          '<div class="field"><label for="mf-kind">Type</label><select id="mf-kind">' +
+            ['http', 'https', 'tcp'].map((k) => '<option value="' + k + '"' + (m.kind === k ? ' selected' : '') + '>' + (k === 'tcp' ? 'TCP port' : k.toUpperCase()) + '</option>').join('') +
+          '</select></div>' +
+          '<div class="field" id="mf-port-wrap"' + (m.kind === 'tcp' ? '' : ' style="display:none"') + '><label for="mf-port">TCP port</label><input id="mf-port" type="number" min="1" max="65535" value="' + (m.port ? m.port : '') + '"></div>' +
+        '</div>' +
+        '<div class="field"><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" placeholder="https://example.com/health" value="' + attr(m.target) + '">' +
+          '<span class="hint" id="mf-target-hint">Full URL for HTTP(S), hostname or IP for TCP.</span></div>' +
+        '<div class="grid-3">' +
+          '<div class="field"><label for="mf-interval">Interval (s)</label><input id="mf-interval" type="number" min="5" max="86400" required value="' + attr(m.interval_sec) + '"></div>' +
+          '<div class="field"><label for="mf-timeout">Timeout (ms)</label><input id="mf-timeout" type="number" min="200" max="60000" required value="' + attr(m.timeout_ms) + '"></div>' +
+          '<div class="field"><label for="mf-retries">Retries before down</label><input id="mf-retries" type="number" min="0" max="10" required value="' + attr(m.retries) + '"></div>' +
+        '</div>' +
+        '<div class="grid-2">' +
+          '<div class="field"><label for="mf-method">HTTP method</label><select id="mf-method">' +
+            ['GET', 'HEAD', 'POST'].map((x) => '<option value="' + x + '"' + (String(m.method || 'GET').toUpperCase() === x ? ' selected' : '') + '>' + x + '</option>').join('') +
+          '</select></div>' +
+          '<div class="field"><label for="mf-status">Expected status (0 = any 2xx/3xx)</label><input id="mf-status" type="number" min="0" max="599" value="' + attr(m.expected_status || 0) + '"></div>' +
+        '</div>' +
+        '<div class="field"><label for="mf-keyword">Keyword in body (optional)</label><input id="mf-keyword" type="text" maxlength="500" value="' + attr(m.keyword || '') + '"></div>' +
+        '<div class="field"><label for="mf-notes">Notes (optional)</label><textarea id="mf-notes" maxlength="4000">' + esc(m.notes || '') + '</textarea></div>' +
+        '<label class="checkbox-line"><input id="mf-enabled" type="checkbox"' + (m.enabled ? ' checked' : '') + '> Enabled</label>' +
+        '<div class="modal-actions"><button type="button" class="btn ghost" id="mf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save changes' : 'Create monitor') + '</button></div>' +
+      '</form>');
+    const kindEl = body.querySelector('#mf-kind');
+    const portWrap = body.querySelector('#mf-port-wrap');
+    const targetEl = body.querySelector('#mf-target');
+    const hintEl = body.querySelector('#mf-target-hint');
+    function syncKind() {
+      const tcp = kindEl.value === 'tcp';
+      portWrap.style.display = tcp ? '' : 'none';
+      targetEl.placeholder = tcp ? '127.0.0.1 or hostname' : 'https://example.com/health';
+      hintEl.textContent = tcp ? 'Hostname or IP address to open a TCP connection to.' : 'Full URL for HTTP(S); https is supported via the HTTP client.';
+      if (tcp) {
+        const method = body.querySelector('#mf-method'); if (method) method.disabled = true;
+      } else {
+        const method = body.querySelector('#mf-method'); if (method) method.disabled = false;
+      }
+    }
+    kindEl.addEventListener('change', syncKind);
+    syncKind();
+    body.querySelector('#mf-cancel').addEventListener('click', closeModal);
+    body.querySelector('#monitor-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const kind = kindEl.value;
+      const payload = {
+        name: body.querySelector('#mf-name').value.trim(),
+        kind,
+        target: targetEl.value.trim(),
+        port: kind === 'tcp' ? Number(body.querySelector('#mf-port').value || 0) : 0,
+        interval_sec: Number(body.querySelector('#mf-interval').value || 60),
+        timeout_ms: Number(body.querySelector('#mf-timeout').value || 10000),
+        retries: Number(body.querySelector('#mf-retries').value || 0),
+        enabled: body.querySelector('#mf-enabled').checked,
+        method: kind === 'tcp' ? 'GET' : body.querySelector('#mf-method').value,
+        expected_status: kind === 'tcp' ? 0 : Number(body.querySelector('#mf-status').value || 0),
+        keyword: kind === 'tcp' ? '' : body.querySelector('#mf-keyword').value,
+        notes: body.querySelector('#mf-notes').value,
+      };
+      try {
+        if (isEdit) await api('/api/monitors/' + monitor.id, { method: 'PUT', body: payload });
+        else await api('/api/monitors', { method: 'POST', body: payload });
+        closeModal();
+        toast(isEdit ? 'Monitor updated' : 'Monitor created');
+        if (location.hash.indexOf('/new') !== -1) navigate('#/monitors');
+        else if (state.poll) state.poll();
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- monitor detail ----------
+  async function loadMonitorEditRedirect(id) {
+    try {
+      const data = await api('/api/monitors/' + id);
+      navigate('#/monitors/' + id);
+      openMonitorForm(data.monitor);
+    } catch (err) { toast(err.message, true); navigate('#/monitors'); }
+  }
+
+  function chartSvg(heartbeats) {
+    if (!heartbeats || heartbeats.length === 0) return '';
+    const W = 800, H = 190, padL = 44, padR = 14, padT = 14, padB = 24;
+    const pts = [];
+    let maxLat = 0;
+    for (const h of heartbeats) {
+      if (h.status !== 'pending') {
+        const l = Math.max(0, Number(h.latency_ms) || 0);
+        if (l > maxLat) maxLat = l;
+        pts.push({ x: h.ts, y: l, s: h.status });
+      }
+    }
+    if (pts.length === 0) return '<div class="muted small" style="padding:16px">No completed checks in this range.</div>';
+    const minX = pts[0].x, maxX = pts[pts.length - 1].x;
+    const spanX = Math.max(1, maxX - minX);
+    const scaleY = Math.max(maxLat, 1);
+    const xOf = (x) => padL + ((x - minX) / spanX) * (W - padL - padR);
+    const yOf = (y) => H - padB - (y / scaleY) * (H - padT - padB);
+    let linePts = [];
+    for (const p of pts) linePts.push(xOf(p.x).toFixed(1) + ',' + yOf(p.y).toFixed(1));
+    let grid = '';
+    for (let i = 0; i <= 3; i++) {
+      const val = (scaleY * i) / 3;
+      const y = yOf(val);
+      grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="rgba(255,110,130,.12)" stroke-width="1"/>';
+      grid += '<text x="' + (padL - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end" fill="#bb9aa0" font-size="10">' + esc(Math.round(val)) + '</text>';
+    }
+    let dots = '';
+    for (const p of pts) {
+      const cx = xOf(p.x).toFixed(1), cy = yOf(p.y).toFixed(1);
+      const color = p.s === 'down' ? '#ff4d6d' : '#ff7a90';
+      dots += '<circle cx="' + cx + '" cy="' + cy + '" r="' + (p.s === 'down' ? '3' : '2') + '" fill="' + color + '"/>';
+    }
+    const minLabel = new Date(minX * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const maxLabel = new Date(maxX * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="Latency history">' +
+      '<defs><linearGradient id="lg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="rgba(255,77,109,.35)"/><stop offset="1" stop-color="rgba(255,77,109,0)"/></linearGradient></defs>' +
+      grid +
+      '<polyline fill="none" stroke="#ff5573" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' + linePts.join(' ') + '"/>' +
+      '<polygon fill="url(#lg)" points="' + padL + ',' + (H - padB) + ' ' + linePts.join(' ') + ' ' + (W - padR) + ',' + (H - padB) + '"/>' +
+      dots +
+      '<text x="' + padL + '" y="' + (H - 6) + '" fill="#bb9aa0" font-size="10">' + esc(minLabel) + '</text>' +
+      '<text x="' + (W - padR) + '" y="' + (H - 6) + '" text-anchor="end" fill="#bb9aa0" font-size="10">' + esc(maxLabel) + '</text>' +
+      '</svg>';
+  }
+
+  async function loadMonitorDetail(id, keepRange) {
+    const root = viewRoot();
+    if (!root) return;
+    if (!Number.isFinite(id) || id <= 0) { navigate('#/monitors'); return; }
+    if (!keepRange) state.detailRange = state.detailRange || '24h';
+    let detail, hbData, chanData;
+    try {
+      const results = await Promise.all([
+        api('/api/monitors/' + id),
+        api('/api/monitors/' + id + '/heartbeats?range=' + encodeURIComponent(state.detailRange) + '&limit=500'),
+        api('/api/notifications')
+      ]);
+      detail = results[0]; hbData = results[1]; chanData = results[2];
+    } catch (err) {
+      if (err.status === 401) { await boot(); return; }
+      root.innerHTML = '<div class="empty"><h3>Monitor not found</h3><p>' + esc(err.message) + '</p><a class="btn" href="#/monitors">Back to monitors</a></div>';
+      return;
+    }
+    const m = detail.monitor;
+    const stats = detail.stats || {};
+    const links = detail.notifications || [];
+    const channels = chanData.channels || [];
+    const heartbeats = hbData.heartbeats || [];
+    const linkMap = {};
+    for (const l of links) linkMap[l.channel_id] = l;
+    let html =
+      '<div class="row" style="margin-bottom:12px"><a class="navlink" href="#/monitors">← All monitors</a></div>' +
+      '<div class="detail-head">' +
+        '<div><h1 style="margin:0 0 4px">' + esc(m.name) + ' ' + statusPill(m.last_status) + '</h1>' +
+          '<div class="muted small mono">' + esc(m.kind === 'tcp' ? (m.target + ':' + m.port) : m.target) + '</div>' +
+          '<div class="muted small" style="margin-top:4px">Every ' + esc(m.interval_sec) + 's · timeout ' + esc(m.timeout_ms) + 'ms · retries ' + esc(m.retries) +
+            (m.keyword ? ' · keyword "' + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '') +
+            ' · last checked ' + esc(fmtRelative(m.last_checked_at)) + '</div>' +
+          (m.notes ? '<p class="muted small" style="white-space:pre-wrap;margin:8px 0 0">' + esc(m.notes) + '</p>' : '') +
+        '</div>' +
+        '<div class="row">' +
+          '<button class="btn ghost" id="md-check">Check now</button>' +
+          '<button class="btn" id="md-edit">Edit</button>' +
+          '<button class="btn danger" id="md-delete">Delete</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="stat-grid">';
+    for (const range of ['24h', '7d', '14d']) {
+      const s = stats[range] || { uptime_pct: 100, samples: 0, avg_ms: 0, min_ms: 0, max_ms: 0, up: 0, down: 0, pending: 0 };
+      html += '<div class="stat-box"><h4>Last ' + range + '</h4>' +
+        '<div class="big">' + fmtPct(s.uptime_pct, s.samples) + ' <span class="muted small" style="font-weight:500">uptime</span></div>' +
+        '<div class="sub">' + s.up + ' up · ' + s.down + ' down' + (s.pending ? ' · ' + s.pending + ' pending' : '') + '</div>' +
+        '<div class="sub">avg ' + fmtMs(s.avg_ms) + ' · min ' + fmtMs(s.min_ms) + ' · max ' + fmtMs(s.max_ms) + '</div></div>';
+    }
+    html += '</div>' +
+      '<section class="card glass">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
+          '<h2 class="section-title" style="margin:0">Latency</h2>' +
+          '<div class="seg" role="group" aria-label="Time range">' +
+            ['24h', '7d', '14d'].map((r) => '<button type="button" data-range="' + r + '" class="' + (state.detailRange === r ? 'active' : '') + '">' + r + '</button>').join('') +
+          '</div>' +
+        '</div>' +
+        '<div class="chart-wrap">' + chartSvg(heartbeats) + '</div>' +
+        '<div class="chart-legend"><span><span class="legend-dot" style="background:#ff5573"></span>latency (ms)</span><span><span class="legend-dot" style="background:#ff4d6d"></span>down check</span><span>' + heartbeats.length + ' probes</span></div>' +
+      '</section>' +
+      '<section class="card glass">' +
+        '<h2 class="section-title">Notifications for this monitor</h2>' +
+        (channels.length === 0
+          ? '<p class="muted small">No notification channels configured yet. Create one in <a href="#/notifications">Notifications</a>.</p>'
+          : '<div class="notify-assoc" id="md-notify">' + channels.map((ch) => {
+              const link = linkMap[ch.id] || { on_down: false, on_up: false };
+              return '<div class="notify-assoc-row" data-ch="' + ch.id + '">' +
+                '<label class="checkbox-line"><input type="checkbox" class="nc-enabled"' + (link.on_down || link.on_up ? ' checked' : '') + '> <span class="name">' + esc(ch.name) + '</span></label>' +
+                '<span class="kind-badge">' + esc(ch.kind) + '</span>' +
+                '<label class="checkbox-line small"><input type="checkbox" class="nc-down"' + (link.on_down ? ' checked' : '') + '> on down</label>' +
+                '<label class="checkbox-line small"><input type="checkbox" class="nc-up"' + (link.on_up ? ' checked' : '') + '> on up</label>' +
+              '</div>';
+            }).join('') + '</div>' +
+            '<div class="row" style="margin-top:12px"><button class="btn primary sm" id="md-notify-save" type="button">Save associations</button></div>') +
+      '</section>' +
+      '<section class="card glass">' +
+        '<h2 class="section-title">Recent heartbeats</h2>' +
+        '<div class="table-wrap"><table><thead><tr><th>Time</th><th>Status</th><th>Latency</th><th>Code</th><th>Message</th></tr></thead><tbody>' +
+        (heartbeats.length === 0 ? '<tr><td colspan="5" class="muted">No heartbeats yet. Click “Check now” or wait for the scheduler.</td></tr>' :
+          heartbeats.slice().reverse().slice(0, 60).map((h) =>
+            '<tr><td class="muted small">' + esc(fmtTime(h.ts)) + '</td><td>' + statusPill(h.status) + '</td><td>' + esc(fmtMs(h.latency_ms)) + '</td><td class="mono">' + (h.status_code ? esc(h.status_code) : '—') + '</td><td class="small">' + esc(h.message || '') + '</td></tr>'
+          ).join('')) +
+        '</tbody></table></div>' +
+      '</section>';
+    root.innerHTML = html;
+    document.getElementById('md-check').addEventListener('click', () => probeNow(id));
+    document.getElementById('md-edit').addEventListener('click', () => openMonitorForm(m));
+    document.getElementById('md-delete').addEventListener('click', () => deleteMonitor(id, async () => { navigate('#/monitors'); }));
+    root.querySelectorAll('[data-range]').forEach((b) => b.addEventListener('click', () => {
+      state.detailRange = b.dataset.range;
+      loadMonitorDetail(id, true);
+    }));
+    const saveBtn = document.getElementById('md-notify-save');
+    if (saveBtn) saveBtn.addEventListener('click', async () => {
+      const rows = [];
+      root.querySelectorAll('#md-notify .notify-assoc-row').forEach((row) => {
+        const enabled = row.querySelector('.nc-enabled').checked;
+        const onDown = enabled && row.querySelector('.nc-down').checked;
+        const onUp = enabled && row.querySelector('.nc-up').checked;
+        if (onDown || onUp) rows.push({ channel_id: Number(row.dataset.ch), on_down: onDown, on_up: onUp });
+      });
+      try {
+        await api('/api/monitors/' + id + '/notifications', { method: 'PUT', body: { channels: rows } });
+        toast('Associations saved');
+        loadMonitorDetail(id, true);
+      } catch (err) { toast(err.message, true); }
+    });
+    state.poll = () => loadMonitorDetail(id, true);
+    startPolling(state.poll, 10000);
+  }
+
+  // ---------- notifications ----------
+  async function loadNotifications() {
+    const root = viewRoot();
+    if (!root) return;
+    let chData, evData, monData;
+    try {
+      const results = await Promise.all([
+        api('/api/notifications'),
+        api('/api/notifications/events?limit=50'),
+        api('/api/monitors')
+      ]);
+      chData = results[0]; evData = results[1]; monData = results[2];
+    } catch (err) {
+      if (err.status === 401) { await boot(); return; }
+      root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
+      return;
+    }
+    state.channels = chData.channels || [];
+    state.events = evData.events || [];
+    state.monitors = monData.monitors || [];
+    const chNames = {}; state.channels.forEach((c) => { chNames[c.id] = c.name; });
+    const monNames = {}; state.monitors.forEach((m) => { monNames[m.id] = m.name; });
+    let html =
+      '<div class="page-head"><div><h1>Notifications</h1><p class="subtitle">Alert on state transitions through Discord, ntfy or a generic webhook.</p></div>' +
+      '<button class="btn primary" id="add-channel-btn" type="button">+ Add channel</button></div>';
+    if (state.channels.length === 0) {
+      html += '<div class="empty"><h3>No notification channels</h3><p>Connect Discord, ntfy (first-class for homelab) or any webhook endpoint.</p><button class="btn primary" id="empty-channel-btn" type="button">+ Add channel</button></div>';
+    } else {
+      for (const ch of state.channels) {
+        const cfg = ch.config || {};
+        let summary = '';
+        if (ch.kind === 'discord') summary = 'Webhook ' + (cfg.webhook_url || '') + (cfg.username ? ' · as ' + cfg.username : '') + (cfg.embed ? ' · embed' : '');
+        else if (ch.kind === 'ntfy') summary = (cfg.server_url || '') + '/' + (cfg.topic || '') + ' · priority ' + (cfg.priority || 3);
+        else if (ch.kind === 'webhook') summary = (cfg.method || 'POST') + ' ' + (cfg.url || '');
+        html += '<div class="channel-row">' +
+          '<div style="min-width:0"><div class="row" style="gap:8px"><strong>' + esc(ch.name) + '</strong><span class="kind-badge">' + esc(ch.kind) + '</span>' + (ch.enabled ? '<span class="pill up">enabled</span>' : '<span class="pill pending">disabled</span>') + '</div>' +
+          '<div class="muted small mono" style="margin-top:4px;word-break:break-all">' + esc(summary) + '</div></div>' +
+          '<div class="row">' +
+            '<button class="btn sm" data-action="test" data-id="' + ch.id + '">Test</button>' +
+            '<button class="btn sm ghost" data-action="edit" data-id="' + ch.id + '">Edit</button>' +
+            '<button class="btn sm ghost" data-action="delete" data-id="' + ch.id + '">Delete</button>' +
+          '</div></div>';
+      }
+    }
+    html += '<section class="card glass" style="margin-top:20px"><h2 class="section-title">Recent delivery attempts</h2>' +
+      '<div class="table-wrap"><table><thead><tr><th>Time</th><th>Channel</th><th>Monitor</th><th>Event</th><th>Result</th><th>Error</th></tr></thead><tbody>' +
+      (state.events.length === 0 ? '<tr><td colspan="6" class="muted">No notification attempts logged yet.</td></tr>' :
+        state.events.map((ev) =>
+          '<tr><td class="muted small">' + esc(fmtTime(ev.created_at)) + '</td>' +
+          '<td class="small">' + esc(chNames[ev.channel_id] || ('#' + ev.channel_id)) + '</td>' +
+          '<td class="small">' + (ev.monitor_id ? esc(monNames[ev.monitor_id] || ('#' + ev.monitor_id)) : '—') + '</td>' +
+          '<td><span class="pill badge">' + esc(ev.event) + '</span></td>' +
+          '<td>' + (ev.ok ? '<span class="pill up">sent</span>' : '<span class="pill down">failed</span>') + '</td>' +
+          '<td class="small">' + esc(ev.error || '') + '</td></tr>'
+        ).join('')) +
+      '</tbody></table></div></section>';
+    root.innerHTML = html;
+    document.getElementById('add-channel-btn').addEventListener('click', () => openChannelForm(null));
+    const emptyBtn = document.getElementById('empty-channel-btn');
+    if (emptyBtn) emptyBtn.addEventListener('click', () => openChannelForm(null));
+    root.querySelectorAll('[data-action="test"]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const res = await api('/api/notifications/' + b.dataset.id + '/test', { method: 'POST' });
+        if (res.ok) toast('Test notification sent');
+        else toast('Test failed: ' + (res.error || 'unknown error'), true);
+        await loadNotifications();
+      } catch (err) { toast(err.message, true); b.disabled = false; }
+    }));
+    root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
+      const ch = state.channels.find((c) => String(c.id) === b.dataset.id);
+      if (ch) openChannelForm(ch);
+    }));
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm('Delete this notification channel?')) return;
+      try { await api('/api/notifications/' + b.dataset.id, { method: 'DELETE' }); toast('Channel deleted'); await loadNotifications(); }
+      catch (err) { toast(err.message, true); }
+    }));
+    state.poll = loadNotifications;
+    startPolling(loadNotifications, 15000);
+  }
+
+  function channelConfigFields(kind, cfg) {
+    const c = cfg || {};
+    if (kind === 'discord') {
+      return '<div class="field"><label for="cf-webhook">Discord webhook URL</label><input id="cf-webhook" type="text" required placeholder="https://discord.com/api/webhooks/..." value="' + attr(c.webhook_url || '') + '">' +
+        '<span class="hint">Use the webhook URL from Discord channel settings → Integrations.</span></div>' +
+        '<div class="grid-2"><div class="field"><label for="cf-username">Username override</label><input id="cf-username" type="text" value="' + attr(c.username || '') + '"></div>' +
+        '<div class="field"><label for="cf-avatar">Avatar URL</label><input id="cf-avatar" type="text" value="' + attr(c.avatar_url || '') + '"></div></div>' +
+        '<div class="field"><label for="cf-message">Message template (optional)</label><input id="cf-message" type="text" placeholder="{{text}}" value="' + attr(c.message || '') + '"><span class="hint">Placeholders: {{event}} {{monitor}} {{status}} {{message}} {{latency_ms}} {{timestamp}} {{text}}</span></div>' +
+        '<label class="checkbox-line"><input id="cf-embed" type="checkbox"' + (c.embed ? ' checked' : '') + '> Send as rich embed</label>';
+    }
+    if (kind === 'ntfy') {
+      return '<div class="grid-2"><div class="field"><label for="cf-server">Server URL</label><input id="cf-server" type="text" required value="' + attr(c.server_url || 'https://ntfy.sh') + '"></div>' +
+        '<div class="field"><label for="cf-topic">Topic</label><input id="cf-topic" type="text" required placeholder="buptime-alerts" value="' + attr(c.topic || '') + '"></div></div>' +
+        '<div class="field"><label for="cf-token">Access token (optional)</label><input id="cf-token" type="password" autocomplete="off" value="' + attr(c.token || '') + '"></div>' +
+        '<div class="grid-2"><div class="field"><label for="cf-nt-user">Basic auth username (optional)</label><input id="cf-nt-user" type="text" value="' + attr(c.username || '') + '"></div>' +
+        '<div class="field"><label for="cf-nt-pass">Basic auth password (optional)</label><input id="cf-nt-pass" type="password" autocomplete="off" value="' + attr(c.password || '') + '"></div></div>' +
+        '<div class="grid-3"><div class="field"><label for="cf-priority">Priority (1–5)</label><input id="cf-priority" type="number" min="1" max="5" value="' + attr(c.priority || 3) + '"></div>' +
+        '<div class="field"><label for="cf-tags">Tags</label><input id="cf-tags" type="text" placeholder="rotating_light" value="' + attr(c.tags || '') + '"></div>' +
+        '<div class="field"><label for="cf-click">Click URL</label><input id="cf-click" type="text" value="' + attr(c.click || '') + '"></div></div>' +
+        '<div class="field"><label for="cf-title">Title template (optional)</label><input id="cf-title" type="text" placeholder="{{event}} {{monitor}}" value="' + attr(c.title || '') + '"></div>';
+    }
+    let headersText = '';
+    if (c.headers && typeof c.headers === 'object') {
+      headersText = Object.keys(c.headers).map((k) => k + ': ' + c.headers[k]).join('\n');
+    }
+    return '<div class="field"><label for="cf-url">Webhook URL</label><input id="cf-url" type="text" required placeholder="https://example.com/hook" value="' + attr(c.url || '') + '"></div>' +
+      '<div class="grid-2"><div class="field"><label for="cf-method">Method</label><select id="cf-method">' +
+        ['POST', 'PUT', 'PATCH', 'GET'].map((m) => '<option value="' + m + '"' + (String(c.method || 'POST').toUpperCase() === m ? ' selected' : '') + '>' + m + '</option>').join('') +
+      '</select></div><div class="field"><label for="cf-content-type">Content-Type (optional)</label><input id="cf-content-type" type="text" placeholder="application/json" value="' + attr(c.content_type || '') + '"></div></div>' +
+      '<div class="field"><label for="cf-headers">Headers (one per line, Name: value)</label><textarea id="cf-headers" placeholder="Authorization: Bearer ...">' + esc(headersText) + '</textarea></div>' +
+      '<div class="field"><label for="cf-template">JSON/text body template (optional)</label><textarea id="cf-template" placeholder=\'{"event":"{{event}}","monitor":"{{monitor}}"}\'>' + esc(c.body_template || '') + '</textarea>' +
+        '<span class="hint">Leave empty for the default JSON payload. Placeholders: {{event}} {{monitor}} {{monitor_id}} {{status}} {{message}} {{latency_ms}} {{timestamp}} {{text}}</span></div>';
+  }
+
+  function readChannelConfig(kind, body) {
+    if (kind === 'discord') {
+      return {
+        webhook_url: body.querySelector('#cf-webhook').value.trim(),
+        username: body.querySelector('#cf-username').value.trim(),
+        avatar_url: body.querySelector('#cf-avatar').value.trim(),
+        message: body.querySelector('#cf-message').value,
+        embed: body.querySelector('#cf-embed').checked,
+      };
+    }
+    if (kind === 'ntfy') {
+      return {
+        server_url: body.querySelector('#cf-server').value.trim(),
+        topic: body.querySelector('#cf-topic').value.trim(),
+        token: body.querySelector('#cf-token').value,
+        username: body.querySelector('#cf-nt-user').value,
+        password: body.querySelector('#cf-nt-pass').value,
+        priority: Number(body.querySelector('#cf-priority').value || 3),
+        tags: body.querySelector('#cf-tags').value.trim(),
+        click: body.querySelector('#cf-click').value.trim(),
+        title: body.querySelector('#cf-title').value,
+      };
+    }
+    const headers = {};
+    const rawHeaders = body.querySelector('#cf-headers').value || '';
+    for (const line of rawHeaders.split('\n')) {
+      const idx = line.indexOf(':');
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) headers[k] = v;
+      }
+    }
+    return {
+      url: body.querySelector('#cf-url').value.trim(),
+      method: body.querySelector('#cf-method').value,
+      content_type: body.querySelector('#cf-content-type').value.trim(),
+      headers,
+      body_template: body.querySelector('#cf-template').value,
+    };
+  }
+
+  function openChannelForm(channel) {
+    const ch = channel || { name: '', kind: 'ntfy', enabled: true, config: {} };
+    const isEdit = !!channel;
+    const body = openModal(isEdit ? 'Edit channel' : 'Add notification channel',
+      '<form id="channel-form">' +
+        '<div class="grid-2">' +
+          '<div class="field"><label for="cf-name">Name</label><input id="cf-name" type="text" required maxlength="100" value="' + attr(ch.name) + '"></div>' +
+          '<div class="field"><label for="cf-kind">Provider</label><select id="cf-kind">' +
+            ['ntfy', 'discord', 'webhook'].map((k) => '<option value="' + k + '"' + (ch.kind === k ? ' selected' : '') + '>' + (k === 'webhook' ? 'Generic webhook' : k === 'ntfy' ? 'ntfy' : 'Discord') + '</option>').join('') +
+          '</select></div>' +
+        '</div>' +
+        '<div id="cf-fields">' + channelConfigFields(ch.kind, ch.config) + '</div>' +
+        '<label class="checkbox-line" style="margin-top:6px"><input id="cf-enabled" type="checkbox"' + (ch.enabled ? ' checked' : '') + '> Enabled</label>' +
+        '<div class="modal-actions"><button type="button" class="btn ghost" id="cf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save channel' : 'Create channel') + '</button></div>' +
+      '</form>');
+    const kindEl = body.querySelector('#cf-kind');
+    const fieldsEl = body.querySelector('#cf-fields');
+    let currentCfg = ch.config || {};
+    kindEl.addEventListener('change', () => {
+      // capture currently entered config if kind unchanged? simplest reset with empty cfg
+      currentCfg = {};
+      fieldsEl.innerHTML = channelConfigFields(kindEl.value, currentCfg);
+    });
+    body.querySelector('#cf-cancel').addEventListener('click', closeModal);
+    body.querySelector('#channel-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const kind = kindEl.value;
+      const payload = {
+        name: body.querySelector('#cf-name').value.trim(),
+        kind,
+        enabled: body.querySelector('#cf-enabled').checked,
+        config: readChannelConfig(kind, body),
+      };
+      try {
+        if (isEdit) await api('/api/notifications/' + channel.id, { method: 'PUT', body: payload });
+        else await api('/api/notifications', { method: 'POST', body: payload });
+        closeModal();
+        toast(isEdit ? 'Channel updated' : 'Channel created');
+        await loadNotifications();
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- status pages ----------
+  async function loadStatusPages() {
+    const root = viewRoot();
+    if (!root) return;
+    let pgData, monData;
+    try {
+      const results = await Promise.all([api('/api/status-pages'), api('/api/monitors')]);
+      pgData = results[0]; monData = results[1];
+    } catch (err) {
+      if (err.status === 401) { await boot(); return; }
+      root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
+      return;
+    }
+    state.pages = pgData.status_pages || [];
+    state.monitors = monData.monitors || [];
+    let html =
+      '<div class="page-head"><div><h1>Status pages</h1><p class="subtitle">Public read-only pages served without authentication.</p></div>' +
+      '<button class="btn primary" id="add-page-btn" type="button">+ New status page</button></div>';
+    if (state.pages.length === 0) {
+      html += '<div class="empty"><h3>No status pages</h3><p>Publish a responsive public page showing selected monitors and uptime bars.</p><button class="btn primary" id="empty-page-btn" type="button">+ New status page</button></div>';
+    } else {
+      for (const p of state.pages) {
+        html += '<div class="page-row">' +
+          '<div style="min-width:0"><div class="row" style="gap:8px"><strong>' + esc(p.title) + '</strong>' +
+            (p.visible ? '<span class="pill up">visible</span>' : '<span class="pill pending">hidden</span>') +
+            '<span class="kind-badge">' + esc(p.slug) + '</span></div>' +
+            (p.description ? '<div class="muted small" style="margin-top:3px">' + esc(p.description) + '</div>' : '') +
+            '<div class="muted small mono" style="margin-top:3px">/status/' + esc(p.slug) + ' · ' + (p.monitor_ids || []).length + ' monitor(s)</div></div>' +
+          '<div class="row">' +
+            '<a class="btn sm" href="/status/' + encodeURIComponent(p.slug) + '" target="_blank" rel="noopener">View</a>' +
+            '<button class="btn sm ghost" data-action="edit" data-id="' + p.id + '">Edit</button>' +
+            '<button class="btn sm ghost" data-action="delete" data-id="' + p.id + '">Delete</button>' +
+          '</div></div>';
+      }
+    }
+    root.innerHTML = html;
+    document.getElementById('add-page-btn').addEventListener('click', () => openStatusPageForm(null));
+    const emptyBtn = document.getElementById('empty-page-btn');
+    if (emptyBtn) emptyBtn.addEventListener('click', () => openStatusPageForm(null));
+    root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
+      const p = state.pages.find((x) => String(x.id) === b.dataset.id);
+      if (p) openStatusPageForm(p);
+    }));
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm('Delete this status page?')) return;
+      try { await api('/api/status-pages/' + b.dataset.id, { method: 'DELETE' }); toast('Status page deleted'); await loadStatusPages(); }
+      catch (err) { toast(err.message, true); }
+    }));
+    state.poll = loadStatusPages;
+    startPolling(loadStatusPages, 20000);
+  }
+
+  function openStatusPageForm(page) {
+    const p = page || { title: '', slug: '', description: '', logo_url: '', accent_color: '#c8102e', visible: true, monitor_ids: [] };
+    const isEdit = !!page;
+    const selected = new Set((p.monitor_ids || []).map(Number));
+    const monitorsHtml = state.monitors.length === 0
+      ? '<p class="muted small">No monitors yet — create monitors first.</p>'
+      : state.monitors.map((m, idx) => {
+          const on = selected.has(Number(m.id));
+          return '<div class="notify-assoc-row" data-mid="' + m.id + '">' +
+            '<label class="checkbox-line grow"><input type="checkbox" class="sp-mon"' + (on ? ' checked' : '') + '> ' + esc(m.name) + ' <span class="muted small">(' + esc(m.kind) + ')</span></label>' +
+            '<label class="muted small">order <input type="number" class="sp-order" min="0" max="999" value="' + idx + '" style="width:74px;display:inline-block;margin-left:4px"></label>' +
+          '</div>';
+        }).join('');
+    const body = openModal(isEdit ? 'Edit status page' : 'New status page',
+      '<form id="page-form">' +
+        '<div class="grid-2">' +
+          '<div class="field"><label for="pf-title">Title</label><input id="pf-title" type="text" required maxlength="200" value="' + attr(p.title) + '"></div>' +
+          '<div class="field"><label for="pf-slug">Slug (optional)</label><input id="pf-slug" type="text" maxlength="64" placeholder="homelab" value="' + attr(p.slug) + '"><span class="hint">Public URL: /status/&lt;slug&gt;</span></div>' +
+        '</div>' +
+        '<div class="field"><label for="pf-desc">Description</label><textarea id="pf-desc" maxlength="2000">' + esc(p.description || '') + '</textarea></div>' +
+        '<div class="grid-2">' +
+          '<div class="field"><label for="pf-logo">Logo URL (optional)</label><input id="pf-logo" type="text" maxlength="500" placeholder="https://… or /logo.png" value="' + attr(p.logo_url || '') + '"></div>' +
+          '<div class="field"><label for="pf-accent">Accent color</label><input id="pf-accent" type="color" value="' + attr(p.accent_color || '#c8102e') + '"></div>' +
+        '</div>' +
+        '<label class="checkbox-line"><input id="pf-visible" type="checkbox"' + (p.visible ? ' checked' : '') + '> Visible publicly</label>' +
+        '<div class="field" style="margin-top:14px"><span class="field-label">Monitors shown (edit order numbers to sort)</span>' +
+          '<div class="notify-assoc" id="pf-monitors">' + monitorsHtml + '</div></div>' +
+        '<div class="modal-actions"><button type="button" class="btn ghost" id="pf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save page' : 'Create page') + '</button></div>' +
+      '</form>');
+    body.querySelector('#pf-cancel').addEventListener('click', closeModal);
+    body.querySelector('#page-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const picked = [];
+      body.querySelectorAll('#pf-monitors .notify-assoc-row').forEach((row) => {
+        const cb = row.querySelector('.sp-mon');
+        if (cb && cb.checked) {
+          picked.push({ id: Number(row.dataset.mid), order: Number(row.querySelector('.sp-order').value || 0), idx: picked.length });
+        }
+      });
+      picked.sort((a, b) => (a.order - b.order) || (a.idx - b.idx));
+      const payload = {
+        title: body.querySelector('#pf-title').value.trim(),
+        slug: body.querySelector('#pf-slug').value.trim(),
+        description: body.querySelector('#pf-desc').value,
+        logo_url: body.querySelector('#pf-logo').value.trim(),
+        accent_color: body.querySelector('#pf-accent').value,
+        visible: body.querySelector('#pf-visible').checked,
+        monitor_ids: picked.map((x) => x.id),
+      };
+      try {
+        if (isEdit) await api('/api/status-pages/' + page.id, { method: 'PUT', body: payload });
+        else await api('/api/status-pages', { method: 'POST', body: payload });
+        closeModal();
+        toast(isEdit ? 'Status page updated' : 'Status page created');
+        await loadStatusPages();
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- settings ----------
+  async function loadSettings() {
+    const root = viewRoot();
+    if (!root) return;
+    let s;
+    try { s = await api('/api/settings'); } catch (err) {
+      if (err.status === 401) { await boot(); return; }
+      root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
+      return;
+    }
+    root.innerHTML =
+      '<div class="page-head"><div><h1>Settings</h1><p class="subtitle">Retention, authentication and maintenance.</p></div></div>' +
+      '<section class="card glass">' +
+        '<h2 class="section-title">Heartbeat retention</h2>' +
+        '<p class="muted small">Raw heartbeats older than this are pruned automatically by the scheduler and during maintenance. Default is 14 days.</p>' +
+        '<form id="settings-form" class="row" style="align-items:flex-end">' +
+          '<div class="field" style="margin-bottom:0"><label for="st-days">Retention days</label><input id="st-days" type="number" min="1" max="3650" required value="' + attr(s.retention_days) + '"></div>' +
+          '<button class="btn primary" type="submit">Save</button>' +
+        '</form>' +
+      '</section>' +
+      '<section class="card glass">' +
+        '<h2 class="section-title">Maintenance</h2>' +
+        '<p class="muted small">Run retention pruning immediately. The scheduler also prunes on startup and every few minutes.</p>' +
+        '<button class="btn" id="prune-btn" type="button">Prune old data now</button>' +
+      '</section>' +
+      '<section class="card glass">' +
+        '<h2 class="section-title">About</h2>' +
+        '<div class="row" style="justify-content:space-between"><span class="muted">Version</span><span class="mono">' + esc(s.version) + '</span></div>' +
+        '<div class="row" style="justify-content:space-between;margin-top:6px"><span class="muted">Authentication mode</span><span class="mono">' + esc(s.auth_mode) + '</span></div>' +
+        (s.auth_mode === 'env' ? '<p class="muted small" style="margin:10px 0 0">Password is supplied by <span class="mono">BUPTIME_ADMIN_PASSWORD</span>.</p>' : '') +
+        '<p class="muted small" style="margin:10px 0 0">buptime is a single-binary Blood application with an embedded-style PWA UI and SQLite (WAL) storage.</p>' +
+      '</section>';
+    document.getElementById('settings-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/settings', { method: 'PUT', body: { retention_days: Number(document.getElementById('st-days').value) } });
+        toast('Retention updated');
+        await loadSettings();
+      } catch (err) { toast(err.message, true); }
+    });
+    document.getElementById('prune-btn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/maintenance/prune', { method: 'POST' });
+        toast('Pruned ' + res.deleted + ' heartbeats (keeping ' + res.retention_days + ' days)');
+      } catch (err) { toast(err.message, true); }
+    });
+    state.poll = loadSettings;
+    startPolling(loadSettings, 30000);
+  }
+
+  // ---------- public status page ----------
+  async function renderPublicStatus(slug) {
+    if (state.publicTimer) { clearInterval(state.publicTimer); state.publicTimer = null; }
+    startPolling(null);
+    document.title = 'Status — buptime';
+    const draw = async () => {
+      let data;
+      try {
+        const res = await fetch('/api/public/status/' + encodeURIComponent(slug), { headers: { 'Accept': 'application/json' } });
+        if (res.status === 404) {
+          app.innerHTML = '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Status page not found</h3><p>This status page does not exist or is hidden.</p></div></div>';
+          return;
+        }
+        if (!res.ok) throw new Error('request failed (' + res.status + ')');
+        data = await res.json();
+      } catch (err) {
+        app.innerHTML = '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Unable to load status</h3><p>' + esc(err.message) + '</p></div></div>';
+        return;
+      }
+      const page = data.page || {};
+      const monitors = data.monitors || [];
+      const overall = data.overall_status || 'pending';
+      document.title = (page.title || 'Status') + ' — buptime';
+      const accent = /^#[0-9a-fA-F]{6}$/.test(page.accent_color || '') ? page.accent_color : '#c8102e';
+      const overallText = overall === 'up' ? 'All systems operational' : overall === 'down' ? 'Some systems are down' : 'Checking systems…';
+      let html = '<div class="status-shell" style="--page-accent:' + attr(accent) + '">';
+      html += '<header class="status-header">';
+      if (page.logo_url) html += '<img class="status-logo" src="' + attr(page.logo_url) + '" alt="">';
+      else html += '<div class="auth-brand" style="margin-bottom:8px">' + brandMarkup() + '</div>';
+      html += '<h1 class="status-title">' + esc(page.title) + '</h1>';
+      if (page.description) html += '<p class="status-desc">' + esc(page.description) + '</p>';
+      html += '</header>';
+      html += '<div class="overall ' + (overall === 'up' ? 'up' : overall === 'down' ? 'down' : 'pending') + '"><span>' + esc(overallText) + '</span></div>';
+      if (monitors.length === 0) {
+        html += '<div class="empty"><h3>No services listed</h3><p>This status page has no monitors assigned yet.</p></div>';
+      }
+      for (const m of monitors) {
+        const st = m.status || 'pending';
+        const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
+        const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
+        const s14 = (m.stats && m.stats['14d']) || { uptime_pct: 100, samples: 0 };
+        const bars = (m.bars || []).map((b) => {
+          const cls = b.status === 'up' ? 'up' : b.status === 'down' ? 'down' : 'pending';
+          const title = new Date(b.ts * 1000).toLocaleString() + ' · ' + b.status + ' · ' + fmtMs(b.latency_ms);
+          return '<span class="bar ' + cls + '" title="' + attr(title) + '"></span>';
+        }).join('');
+        html += '<article class="pub-monitor glass">' +
+          '<div class="pub-mon-head"><div class="pub-mon-name">' + esc(m.name) + '</div>' +
+            '<div class="row">' + (m.latency_ms ? '<span class="muted small">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') + statusPill(st) + '</div></div>' +
+          '<div class="pub-stats">' +
+            '<span>24h <b>' + fmtPct(s24.uptime_pct, s24.samples) + '</b></span>' +
+            '<span>7d <b>' + fmtPct(s7.uptime_pct, s7.samples) + '</b></span>' +
+            '<span>14d <b>' + fmtPct(s14.uptime_pct, s14.samples) + '</b></span>' +
+            '<span>last checked <b>' + esc(fmtRelative(m.last_checked_at)) + '</b></span>' +
+          '</div>' +
+          (bars ? '<div class="bars" aria-label="Recent heartbeat history">' + bars + '</div>' : '') +
+        '</article>';
+      }
+      html += '<div class="status-footer">Powered by <a href="/">buptime</a> · updated ' + esc(new Date().toLocaleTimeString()) + '</div></div>';
+      app.innerHTML = html;
+    };
+    await draw();
+    state.publicTimer = setInterval(() => { if (document.visibilityState === 'visible') draw(); }, 30000);
+  }
+
+  // ---------- startup ----------
+  window.addEventListener('hashchange', () => {
+    if (location.pathname.startsWith('/status/') || location.pathname.startsWith('/s/')) return;
+    renderAdminRoute();
+  });
+  window.addEventListener('beforeunload', () => { if (state.pollTimer) clearInterval(state.pollTimer); if (state.publicTimer) clearInterval(state.publicTimer); });
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    });
+  }
+  boot();
+})();
