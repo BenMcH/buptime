@@ -2,11 +2,11 @@
 
 Lightweight, self-hosted uptime monitoring in [Blood](https://github.com/anomalyco/blood) 0.0.19 — a small homelab-friendly alternative to Uptime Kuma.
 
-One native binary serves a JSON API, a dark blood-themed installable PWA dashboard, public status pages, notification dispatch, and SQLite (WAL) storage. The scheduler runs alongside the HTTP server in structured tasks and probes HTTP(S)/TCP targets with jittered offsets so monitors do not all fire at once.
+One native binary serves a JSON API, a dark blood-themed installable PWA dashboard, public status pages, notification dispatch, and SQLite (WAL) storage. The scheduler runs alongside the HTTP server in structured tasks and probes HTTP(S), TCP, ICMP ping and DNS targets with jittered offsets so monitors do not all fire at once.
 
 ## Features
 
-- **Monitors**: CRUD for HTTP/HTTPS and TCP monitors with interval, timeout, retries, enable/disable, notes, HTTP method, expected status code, and optional response-body keyword matching.
+- **Monitors**: CRUD for HTTP/HTTPS, TCP, ICMP `ping`, and `dns` monitors with interval, timeout, retries, enable/disable, notes, HTTP method/expected status/keyword, DNS record type/resolver/expected answer, and ping targets.
 - **History & uptime**: every probe persists status, latency, HTTP status code, message, and timestamp. Uptime % and latency stats are available for 24h / 7d / 14d ranges. Raw heartbeats are pruned automatically after 14 days by default (configurable).
 - **Scheduler**: jittered per-monitor scheduling (up to 20% of the interval, capped at 30s), state machine with retries (`up` → `pending` → `down`, recovery `down` → `up`), and transition alerts.
 - **Notifications**: Discord webhooks (with optional embed), ntfy (server URL, topic, access token or basic auth, priority/tags/click/title), and generic JSON/text webhooks (method, headers, body template or default payload). Test-send button, delivery retry, and persisted delivery attempt log. Secrets are masked in API responses and preserved on update.
@@ -14,6 +14,34 @@ One native binary serves a JSON API, a dark blood-themed installable PWA dashboa
 - **Auth**: single admin password from `BUPTIME_ADMIN_PASSWORD`, or first-run setup stored as a salted SHA-256 hash in SQLite. HttpOnly SameSite=Lax cookie sessions. Public status pages and health endpoints need no auth.
 - **PWA**: installable manifest, service worker app-shell cache (never caches API responses), icons, apple-touch-icon, standalone display, reduced-motion-aware liquid background.
 - **Uptime Kuma import**: CLI imports monitors and up to the last N days of heartbeats (default 14) from a Kuma SQLite database without needing Kuma to be running.
+
+## Screenshots
+
+Captured from a local demo instance with synthetic monitors, heartbeats, and placeholder notification endpoints (no real tokens or secrets).
+
+### Dashboard
+
+![buptime dashboard with HTTP, HTTPS, TCP, ping and DNS monitors](docs/screenshots/dashboard-desktop.png)
+
+### Monitor detail
+
+![DNS monitor detail with latency chart, stats and heartbeat table](docs/screenshots/monitor-detail.png)
+
+### Notifications
+
+![Notification channels and recent delivery attempts](docs/screenshots/notifications.png)
+
+### Status pages editor
+
+![Status pages list and editor](docs/screenshots/status-pages.png)
+
+### Public status page
+
+![Public status page with overall status and heartbeat bars](docs/screenshots/public-status.png)
+
+### Mobile dashboard
+
+![Responsive mobile dashboard](docs/screenshots/dashboard-mobile.png)
 
 ## Quickstart
 
@@ -55,8 +83,12 @@ Environment variables:
 
 ## How it works
 
-- **Probe types**: `http` / `https` (same HTTP client; URL scheme decides TLS) and `tcp`. `http` checks by default that the status is in `200..399`; set `expected_status` to require one code, and `keyword` to require a response-body substring. TLS is provided by Blood's `http` client; note that Blood's TLS/crypto stack is marked pre-alpha/unaudited upstream.
-- **Not implemented probe types**: ICMP ping and DNS monitors are not implemented. Unsupported Kuma monitor types are skipped during import.
+- **Probe types**:
+  - `http` / `https`: same HTTP client; URL scheme decides TLS. `http` checks by default that the status is in `200..399`; set `expected_status` to require one code, and `keyword` to require a response-body substring. TLS is provided by Blood's `http` client; note that Blood's TLS/crypto stack is marked pre-alpha/unaudited upstream.
+  - `tcp`: opens a TCP connection to `target:port`.
+  - `ping`: sends one ICMP echo request to `target` (hostname or IPv4/IPv6 literal) and records round-trip latency. It first tries a native raw IPv4 ICMP socket (requires `CAP_NET_RAW` or a permitted ICMP socket); when the raw socket is denied, the target is IPv6, or native setup fails, it falls back to `/bin/ping` (`iputils`). Ping output parsing handles `time=0.119 ms` and `time<1ms`; failures persist safe messages such as `request timed out`, `host unreachable`, `permission denied`, `could not resolve target`, or `ping unavailable`.
+  - `dns`: builds a DNS wire query and sends it over UDP to a resolver, then parses the response header and answers in Blood. Supported `dns_type` values are `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `PTR` (default `A`). `dns_server` may be `IP`, `hostname`, `IP:port`, or `[IPv6]:port`; when blank, the first `nameserver` in `/etc/resolv.conf` is used (port 53). A probe is `up` when `rcode == 0` and at least one answer is decoded; optional `keyword` is matched as a case-insensitive substring against the decoded answers. Safe errors include `request timed out`, `NXDOMAIN (domain not found)`, `SERVFAIL (server failure)`, `REFUSED (query refused)`, `no DNS answers`, `invalid DNS server`, and `malformed DNS response`.
+- **Unsupported Kuma monitor types**: types such as `docker` and `push` are skipped and counted during import.
 - **Retries / state machine**: each failed probe increments `consecutive_failures`. While failures are within `retries`, the monitor enters `pending` and the heartbeat is recorded as `pending`. Once failures exceed retries, the monitor becomes `down` and a down alert fires. A successful probe sets `up`; recovery from `down` fires an up alert. Uptime % counts `up` / (`up` + `down`); `pending` probes are shown separately and excluded from the denominator.
 - **Jitter**: monitors are scheduled at `interval + jitter`, with deterministic jitter of 0..20% of the interval capped at 30s; new/imported monitors get an initial jittered offset too. Due probes run sequentially in the scheduler task, while the HTTP server runs in another structured task.
 - **Storage**: SQLite in WAL mode with `synchronous=NORMAL` and foreign keys enabled via Blood's `sql.sqlite.Open`. Indexes cover monitor due times, heartbeat `(monitor_id, ts DESC)`, and heartbeat `ts`. The scheduler prunes heartbeats older than the retention window on startup and every 5 minutes; `POST /api/maintenance/prune` and Settings offer an immediate prune. Uptime Kuma imports are batched in transactions of 500 heartbeats.
@@ -98,7 +130,7 @@ All responses are JSON except static UI routes. Admin endpoints require the `bup
 
 ### Monitor fields
 
-`name`, `kind` (`http` | `https` | `tcp`), `target` (URL for HTTP(S), hostname/IP for TCP), `port` (TCP), `interval_sec` (5..86400), `timeout_ms` (200..60000), `retries` (0..10), `enabled`, `method` (`GET` | `HEAD` | `POST`), `expected_status` (0 = any 2xx/3xx, or 100..599), `keyword`, `notes`. Response objects add `last_status`, `last_latency_ms`, `last_checked_at`, `consecutive_failures`, `next_check_at`, timestamps, and nested stats.
+`name`, `kind` (`http` | `https` | `tcp` | `ping` | `dns`), `target` (URL for HTTP(S), hostname/IP for TCP and ping, hostname for DNS), `port` (TCP), `dns_type` (`A` | `AAAA` | `CNAME` | `MX` | `TXT` | `NS` | `PTR`, default `A`), `dns_server` (optional DNS resolver `IP`/`hostname`/`IP:port`; blank uses `/etc/resolv.conf`), `interval_sec` (5..86400), `timeout_ms` (200..60000), `retries` (0..10), `enabled`, `method` (`GET` | `HEAD` | `POST`), `expected_status` (0 = any 2xx/3xx, or 100..599), `keyword` (response body substring for HTTP(S), case-insensitive expected answer substring for DNS), `notes`. Existing databases are migrated automatically on startup with `ALTER TABLE` additions for `dns_type` and `dns_server`. Response objects add `last_status`, `last_latency_ms`, `last_checked_at`, `consecutive_failures`, `next_check_at`, timestamps, and nested stats.
 
 ### Notification channel configs
 
@@ -120,7 +152,7 @@ Stop Uptime Kuma (or point at a copy of its database) and run:
 
 - `<kuma.db>` is required; `--days` defaults to `14`; `--db` defaults to `buptime.db`.
 - The importer opens the Kuma database with SQLite, inspects `monitor` and `heartbeat` tables via `PRAGMA table_info`, and projects only the columns that exist (missing columns become empty strings), so it tolerates schema variations and newer/older Kuma column sets.
-- **Monitor mapping**: Kuma `http`, `https`, `keyword` and `json-query` map to buptime `http`; Kuma `tcp`/`port` map to `tcp`. Other types (`ping`, `dns`, `docker`, `push`, etc.) are skipped and counted. Name, URL/host+port, interval, maxretries, active state, method, accepted status code (single code or default 2xx/3xx), keyword (non-JSON), timeout (heuristic seconds→ms), notes/description are best-effort mapped. Notes get an `[Imported from Uptime Kuma]` suffix.
+- **Monitor mapping**: Kuma `http`, `https`, `keyword` and `json-query` map to buptime `http`; Kuma `tcp`/`port` map to `tcp`; Kuma `ping` maps to `ping` (using `hostname`, falling back to a plain `url`); Kuma `dns` maps to `dns` (using `hostname`/`url`, `dns_resolve_type` record type or numeric DNS type code with fallback `A`, `dns_resolve_server` resolver, and `keyword` as the optional expected-answer substring). Other types (`docker`, `push`, etc.) are skipped and counted. Name, interval, maxretries, active state, method, accepted status code (single code or default 2xx/3xx), keyword (non-JSON), timeout (heuristic seconds→ms), notes/description are best-effort mapped. Notes get an `[Imported from Uptime Kuma]` suffix. Missing columns in older/newer Kuma schemas project as empty strings.
 - **Heartbeat mapping**: status `1` → `up`, `0` → `down`, `2`/`3` → `pending`; `ping` → latency ms; `msg` → message; `time` accepts unix seconds, unix milliseconds, or Kuma UTC text (`YYYY-MM-DD HH:MM:SS[.sss]`). Only heartbeats in the last `--days` window are imported. Destination heartbeats older than that window are pruned.
 - Existing monitors with the same `(name, kind, target)` are reused instead of duplicated. Destination monitors get their state/last-checked timestamp from the latest imported heartbeat.
 - **Not imported**: Kuma notifications, users, tags, maintenance windows, status pages, or unsupported monitor types. Re-running the importer reuses monitors but will insert duplicate heartbeats, so prefer a fresh destination database or run it once.
@@ -169,6 +201,12 @@ http:
 
 The service binds `127.0.0.1` in the sample unit so only Traefik reaches it. The public status pages are at `https://status.example.com/status/<slug>`.
 
+### ICMP ping permissions and DNS resolver access
+
+- `ping` monitors try a native raw IPv4 ICMP socket first and fall back to `/bin/ping`. Raw ICMP sockets need `CAP_NET_RAW` (or `net.ipv4.ping_group_range` for ping sockets, though the native path uses raw IPv4 sockets). The sample unit grants it with `AmbientCapabilities=CAP_NET_RAW` and `CapabilityBoundingSet=CAP_NET_RAW`.
+- The fallback needs an `iputils`-compatible `/bin/ping` (or `/usr/bin/ping`). `NoNewPrivileges=true` blocks gaining the `cap_net_raw` file capability from `/bin/ping` on exec, so keep the sample unit's ambient `CAP_NET_RAW` (or remove `NoNewPrivileges=true`/run with the capability) when relying on the fallback. Without `CAP_NET_RAW` or a usable `/bin/ping`, ping monitors fail with `permission denied` or `ping unavailable`.
+- DNS monitors read `/etc/resolv.conf` only when `dns_server` is blank; with `ProtectSystem=strict` the file remains readable, but the service still needs network access to the configured resolver on UDP port 53. Set `dns_server` per monitor to use a different resolver.
+
 ## Development
 
 Layout:
@@ -178,12 +216,12 @@ main.blood            CLI, root wiring, HTTP server task, scheduler task
 types.blood           structs and small pure helpers
 store.blood           SQLite schema and queries (WAL, heartbeats, channels, pages)
 auth.blood            password hashing, sessions, cookies
-probe.blood           HTTP(S) and TCP probes with safe error formatting
+probe.blood           HTTP(S), TCP, ICMP ping (raw socket + /bin/ping fallback) and DNS wire probes
 notify.blood          channel config validation/redaction and Discord/ntfy/webhook delivery
 scheduler.blood       jittered scheduler, retry/state transitions, retention pruning
 api.blood             API router, auth enforcement, static file serving
 import_kuma.blood     Uptime Kuma schema-tolerant importer
-tests.blood           8 Blood unit tests (mapping, import, stats/pruning, masking, jitter)
+tests.blood           12 Blood unit tests (mapping, import, migration/stats/pruning, masking, jitter, ping/DNS/ICMP parsing, local probes)
 ui/                   PWA HTML/CSS/JS, manifest, service worker, icons
 deploy/               sample systemd unit
 ```
@@ -200,18 +238,19 @@ blood build --release -o buptime
 
 ### End-to-end smoke checklist
 
-Automated verification during development used a local mock HTTP receiver:
+Verification during development used local mock HTTP services, loopback ping, the host resolver and synthetic databases:
 
-1. `curl` login, wrong-password 401, unauthenticated admin 401, authenticated `/api/monitors`.
-2. Create an HTTP monitor targeting a local mock server; wait for the scheduler; verify `/api/monitors/1`, `/api/monitors/1/heartbeats`, and `/api/monitors/1/stats`.
-3. Create Discord/ntfy/webhook channels pointing at the local mock; verify redacted configs, test sends, delivery log events, and secret preservation on update.
-4. Stop the mock to transition `up → pending → down` and restart it for `down → up`; verify alert events and `ok: true` deliveries for recovery.
-5. Create a status page and fetch `/api/public/status/<slug>` without cookies; verify public HTML shell at `/status/<slug>`.
-6. Test `import-kuma` against a synthetic Kuma SQLite database and inspect imported monitors/heartbeats/old-pruning.
+1. `curl` login, wrong-password 401, authenticated `/api/monitors`; verify monitor validation rejects bad kinds, bad `dns_type` values and invalid ping targets.
+2. Create HTTP, TCP, `ping` (`127.0.0.1` plus a failing host) and DNS (`localhost` A with resolver `127.0.0.53`, wrong-keyword and NXDOMAIN failures) monitors; trigger `check` and verify `/api/monitors/:id`, `/api/monitors/:id/heartbeats`, and `/api/monitors/:id/stats` show up/down states, safe error messages, latency and stats.
+3. Create Discord/ntfy/webhook channels with placeholder endpoints; verify redacted configs, test sends, delivery log events, and secret preservation on update.
+4. Create a status page and fetch `/api/public/status/<slug>` without cookies; verify the public HTML shell at `/status/<slug>`.
+5. Create an old-schema SQLite database (without `dns_type`/`dns_server`); start buptime and verify startup migration preserves rows and exposes default `dns_type = "A"`, empty `dns_server`.
+6. Test `import-kuma` against a synthetic Kuma SQLite database containing HTTP, TCP, ping, DNS and unsupported Docker monitors; verify ping/DNS mapping, heartbeat import and skipped count.
+7. Capture demo screenshots from a synthetic demo database with representative monitors, heartbeats and placeholder channels.
 
 ## Known limitations & next steps
 
-- No ICMP ping or DNS probe types yet; HTTP(S) and TCP only.
+- Native raw ICMP is IPv4-only; IPv6 targets, raw-socket permission failures, and resolution-to-non-IPv4 fall back to `/bin/ping`. The fallback expects an iputils-compatible ping binary. DNS probes use UDP only (no TCP fallback for truncated responses, no EDNS0/DNSSEC validation); `AAAA` answers are rendered as full 8-group hex, and `PTR` expects an already-reversed `in-addr.arpa`/`ip6.arpa` name.
 - Scheduler probes run sequentially per tick; a very slow probe delays other due probes in that tick (jitter still prevents thundering herds). A bounded parallel per-probe task pool would be a straightforward next step.
 - TLS uses Blood's pre-alpha/unaudited `pkg/http` client and system trust roots; HTTP is supported reliably. No custom CA/insecure-skip-verify option per monitor yet.
 - Single admin user and in-DB sessions; no multi-user RBAC or password change endpoint (set a new password via `BUPTIME_ADMIN_PASSWORD` or remove the DB hash).
