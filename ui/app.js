@@ -60,7 +60,20 @@
   }
   function kindLabel(kind) {
     if (kind === 'http' || kind === 'https') return 'HTTP' + (kind === 'https' ? 'S' : '');
+    if (kind === 'ping') return 'PING';
+    if (kind === 'dns') return 'DNS';
     return String(kind || '').toUpperCase();
+  }
+  function monitorTarget(m) {
+    if (!m) return '';
+    if (m.kind === 'tcp') return (m.target || '') + ':' + (m.port || '');
+    if (m.kind === 'ping') return 'PING ' + (m.target || '');
+    if (m.kind === 'dns') {
+      const type = (m.dns_type || 'A').toUpperCase();
+      const server = m.dns_server ? ' @ ' + m.dns_server : '';
+      return 'DNS ' + type + ' ' + (m.target || '') + server;
+    }
+    return m.target || '';
   }
 
   // ---------- api ----------
@@ -300,7 +313,7 @@
         '<div class="stat-tile glass"><div class="k">Pending / disabled</div><div class="v">' + pending + ' <span class="muted small">(' + (monitors.length - active) + ' off)</span></div></div>' +
       '</div>';
     if (monitors.length === 0) {
-      html += '<div class="empty"><h3>No monitors yet</h3><p>Add your first HTTP(S) or TCP monitor to start collecting heartbeats.</p><button class="btn primary" id="empty-add-btn" type="button">+ Add monitor</button></div>';
+      html += '<div class="empty"><h3>No monitors yet</h3><p>Add your first HTTP(S), TCP, ICMP ping or DNS monitor to start collecting heartbeats.</p><button class="btn primary" id="empty-add-btn" type="button">+ Add monitor</button></div>';
     } else {
       html += '<div class="monitor-grid">';
       for (const m of monitors) {
@@ -309,8 +322,8 @@
         const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
         html +=
           '<article class="monitor-card glass">' +
-            '<div class="mon-head"><div><h3 class="mon-name">' + esc(m.name) + '</h3>' +
-              '<div class="mon-target">' + esc(m.kind === 'tcp' ? (m.target + ':' + m.port) : m.target) + '</div></div>' +
+            '<div class="mon-head"><div><h3 class="mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h3>' +
+              '<div class="mon-target">' + esc(monitorTarget(m)) + '</div></div>' +
               statusPill(st) + '</div>' +
             '<div class="mon-metrics">' +
               '<div class="metric"><div class="k">Latency</div><div class="v">' + fmtMs(m.last_latency_ms) + '</div></div>' +
@@ -363,31 +376,46 @@
 
   // ---------- monitor form ----------
   function openMonitorForm(monitor) {
-    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', notes: '' };
+    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', notes: '' };
     const isEdit = !!monitor;
+    const kinds = [
+      ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query']
+    ];
+    const dnsTypes = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'PTR'];
     const body = openModal(isEdit ? 'Edit monitor' : 'Add monitor',
       '<form id="monitor-form">' +
         '<div class="field"><label for="mf-name">Name</label><input id="mf-name" type="text" required maxlength="200" value="' + attr(m.name) + '"></div>' +
         '<div class="grid-2">' +
           '<div class="field"><label for="mf-kind">Type</label><select id="mf-kind">' +
-            ['http', 'https', 'tcp'].map((k) => '<option value="' + k + '"' + (m.kind === k ? ' selected' : '') + '>' + (k === 'tcp' ? 'TCP port' : k.toUpperCase()) + '</option>').join('') +
+            kinds.map((k) => '<option value="' + k[0] + '"' + (m.kind === k[0] ? ' selected' : '') + '>' + k[1] + '</option>').join('') +
           '</select></div>' +
           '<div class="field" id="mf-port-wrap"' + (m.kind === 'tcp' ? '' : ' style="display:none"') + '><label for="mf-port">TCP port</label><input id="mf-port" type="number" min="1" max="65535" value="' + (m.port ? m.port : '') + '"></div>' +
         '</div>' +
-        '<div class="field"><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" placeholder="https://example.com/health" value="' + attr(m.target) + '">' +
-          '<span class="hint" id="mf-target-hint">Full URL for HTTP(S), hostname or IP for TCP.</span></div>' +
+        '<div class="field"><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" value="' + attr(m.target) + '">' +
+          '<span class="hint" id="mf-target-hint">Full URL for HTTP(S).</span></div>' +
+        '<div id="mf-dns-wrap"' + (m.kind === 'dns' ? '' : ' style="display:none"') + '>' +
+          '<div class="grid-2">' +
+            '<div class="field"><label for="mf-dns-type">DNS record type</label><select id="mf-dns-type">' +
+              dnsTypes.map((t) => '<option value="' + t + '"' + (String(m.dns_type || 'A').toUpperCase() === t ? ' selected' : '') + '>' + t + '</option>').join('') +
+            '</select></div>' +
+            '<div class="field"><label for="mf-dns-server">Resolver (optional)</label><input id="mf-dns-server" type="text" maxlength="255" placeholder="default from /etc/resolv.conf" value="' + attr(m.dns_server || '') + '">' +
+              '<span class="hint">IP or hostname, optionally with :port (e.g. 1.1.1.1 or 127.0.0.53:53).</span></div>' +
+          '</div>' +
+        '</div>' +
         '<div class="grid-3">' +
           '<div class="field"><label for="mf-interval">Interval (s)</label><input id="mf-interval" type="number" min="5" max="86400" required value="' + attr(m.interval_sec) + '"></div>' +
           '<div class="field"><label for="mf-timeout">Timeout (ms)</label><input id="mf-timeout" type="number" min="200" max="60000" required value="' + attr(m.timeout_ms) + '"></div>' +
           '<div class="field"><label for="mf-retries">Retries before down</label><input id="mf-retries" type="number" min="0" max="10" required value="' + attr(m.retries) + '"></div>' +
         '</div>' +
-        '<div class="grid-2">' +
-          '<div class="field"><label for="mf-method">HTTP method</label><select id="mf-method">' +
-            ['GET', 'HEAD', 'POST'].map((x) => '<option value="' + x + '"' + (String(m.method || 'GET').toUpperCase() === x ? ' selected' : '') + '>' + x + '</option>').join('') +
-          '</select></div>' +
-          '<div class="field"><label for="mf-status">Expected status (0 = any 2xx/3xx)</label><input id="mf-status" type="number" min="0" max="599" value="' + attr(m.expected_status || 0) + '"></div>' +
+        '<div id="mf-http-wrap">' +
+          '<div class="grid-2">' +
+            '<div class="field"><label for="mf-method">HTTP method</label><select id="mf-method">' +
+              ['GET', 'HEAD', 'POST'].map((x) => '<option value="' + x + '"' + (String(m.method || 'GET').toUpperCase() === x ? ' selected' : '') + '>' + x + '</option>').join('') +
+            '</select></div>' +
+            '<div class="field"><label for="mf-status">Expected status (0 = any 2xx/3xx)</label><input id="mf-status" type="number" min="0" max="599" value="' + attr(m.expected_status || 0) + '"></div>' +
+          '</div>' +
         '</div>' +
-        '<div class="field"><label for="mf-keyword">Keyword in body (optional)</label><input id="mf-keyword" type="text" maxlength="500" value="' + attr(m.keyword || '') + '"></div>' +
+        '<div class="field" id="mf-keyword-wrap"><label for="mf-keyword" id="mf-keyword-label">Keyword in body (optional)</label><input id="mf-keyword" type="text" maxlength="500" value="' + attr(m.keyword || '') + '"></div>' +
         '<div class="field"><label for="mf-notes">Notes (optional)</label><textarea id="mf-notes" maxlength="4000">' + esc(m.notes || '') + '</textarea></div>' +
         '<label class="checkbox-line"><input id="mf-enabled" type="checkbox"' + (m.enabled ? ' checked' : '') + '> Enabled</label>' +
         '<div class="modal-actions"><button type="button" class="btn ghost" id="mf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save changes' : 'Create monitor') + '</button></div>' +
@@ -396,15 +424,33 @@
     const portWrap = body.querySelector('#mf-port-wrap');
     const targetEl = body.querySelector('#mf-target');
     const hintEl = body.querySelector('#mf-target-hint');
+    const dnsWrap = body.querySelector('#mf-dns-wrap');
+    const httpWrap = body.querySelector('#mf-http-wrap');
+    const keywordWrap = body.querySelector('#mf-keyword-wrap');
+    const keywordLabel = body.querySelector('#mf-keyword-label');
     function syncKind() {
-      const tcp = kindEl.value === 'tcp';
+      const kind = kindEl.value;
+      const tcp = kind === 'tcp';
+      const isHttp = kind === 'http' || kind === 'https';
+      const isDns = kind === 'dns';
+      const isPing = kind === 'ping';
       portWrap.style.display = tcp ? '' : 'none';
-      targetEl.placeholder = tcp ? '127.0.0.1 or hostname' : 'https://example.com/health';
-      hintEl.textContent = tcp ? 'Hostname or IP address to open a TCP connection to.' : 'Full URL for HTTP(S); https is supported via the HTTP client.';
-      if (tcp) {
-        const method = body.querySelector('#mf-method'); if (method) method.disabled = true;
-      } else {
-        const method = body.querySelector('#mf-method'); if (method) method.disabled = false;
+      dnsWrap.style.display = isDns ? '' : 'none';
+      httpWrap.style.display = isHttp ? '' : 'none';
+      keywordWrap.style.display = isPing ? 'none' : '';
+      keywordLabel.textContent = isDns ? 'Expected answer substring (optional)' : 'Keyword in body (optional)';
+      if (isHttp) {
+        targetEl.placeholder = kind === 'https' ? 'https://example.com/health' : 'http://example.com/health';
+        hintEl.textContent = 'Full URL for HTTP(S); https is supported via the HTTP client.';
+      } else if (tcp) {
+        targetEl.placeholder = '127.0.0.1 or hostname';
+        hintEl.textContent = 'Hostname or IP address to open a TCP connection to.';
+      } else if (isPing) {
+        targetEl.placeholder = 'example.com or 127.0.0.1';
+        hintEl.textContent = 'Hostname or IP address to send one ICMP echo request to.';
+      } else if (isDns) {
+        targetEl.placeholder = 'example.com';
+        hintEl.textContent = 'Hostname to resolve with the DNS query.';
       }
     }
     kindEl.addEventListener('change', syncKind);
@@ -413,6 +459,8 @@
     body.querySelector('#monitor-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const kind = kindEl.value;
+      const isHttp = kind === 'http' || kind === 'https';
+      const isDns = kind === 'dns';
       const payload = {
         name: body.querySelector('#mf-name').value.trim(),
         kind,
@@ -422,9 +470,11 @@
         timeout_ms: Number(body.querySelector('#mf-timeout').value || 10000),
         retries: Number(body.querySelector('#mf-retries').value || 0),
         enabled: body.querySelector('#mf-enabled').checked,
-        method: kind === 'tcp' ? 'GET' : body.querySelector('#mf-method').value,
-        expected_status: kind === 'tcp' ? 0 : Number(body.querySelector('#mf-status').value || 0),
-        keyword: kind === 'tcp' ? '' : body.querySelector('#mf-keyword').value,
+        method: isHttp ? body.querySelector('#mf-method').value : 'GET',
+        expected_status: isHttp ? Number(body.querySelector('#mf-status').value || 0) : 0,
+        keyword: (isHttp || isDns) ? body.querySelector('#mf-keyword').value : '',
+        dns_type: isDns ? body.querySelector('#mf-dns-type').value : 'A',
+        dns_server: isDns ? body.querySelector('#mf-dns-server').value.trim() : '',
         notes: body.querySelector('#mf-notes').value,
       };
       try {
@@ -521,10 +571,11 @@
     let html =
       '<div class="row" style="margin-bottom:12px"><a class="navlink" href="#/monitors">← All monitors</a></div>' +
       '<div class="detail-head">' +
-        '<div><h1 style="margin:0 0 4px">' + esc(m.name) + ' ' + statusPill(m.last_status) + '</h1>' +
-          '<div class="muted small mono">' + esc(m.kind === 'tcp' ? (m.target + ':' + m.port) : m.target) + '</div>' +
+        '<div><h1 style="margin:0 0 4px">' + esc(m.name) + ' ' + statusPill(m.last_status) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h1>' +
+          '<div class="muted small mono">' + esc(monitorTarget(m)) + '</div>' +
           '<div class="muted small" style="margin-top:4px">Every ' + esc(m.interval_sec) + 's · timeout ' + esc(m.timeout_ms) + 'ms · retries ' + esc(m.retries) +
-            (m.keyword ? ' · keyword "' + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '') +
+            (m.kind === 'dns' ? ' · record ' + esc((m.dns_type || 'A').toUpperCase()) + (m.dns_server ? ' · resolver ' + esc(m.dns_server) : ' · system resolver') : '') +
+            (m.keyword ? (m.kind === 'dns' ? ' · expected answer "' : ' · keyword "') + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '') +
             ' · last checked ' + esc(fmtRelative(m.last_checked_at)) + '</div>' +
           (m.notes ? '<p class="muted small" style="white-space:pre-wrap;margin:8px 0 0">' + esc(m.notes) + '</p>' : '') +
         '</div>' +
@@ -866,7 +917,7 @@
       : state.monitors.map((m, idx) => {
           const on = selected.has(Number(m.id));
           return '<div class="notify-assoc-row" data-mid="' + m.id + '">' +
-            '<label class="checkbox-line grow"><input type="checkbox" class="sp-mon"' + (on ? ' checked' : '') + '> ' + esc(m.name) + ' <span class="muted small">(' + esc(m.kind) + ')</span></label>' +
+            '<label class="checkbox-line grow"><input type="checkbox" class="sp-mon"' + (on ? ' checked' : '') + '> ' + esc(m.name) + ' <span class="muted small">(' + esc(kindLabel(m.kind)) + ')</span></label>' +
             '<label class="muted small">order <input type="number" class="sp-order" min="0" max="999" value="' + idx + '" style="width:74px;display:inline-block;margin-left:4px"></label>' +
           '</div>';
         }).join('');
@@ -1013,7 +1064,8 @@
           return '<span class="bar ' + cls + '" title="' + attr(title) + '"></span>';
         }).join('');
         html += '<article class="pub-monitor glass">' +
-          '<div class="pub-mon-head"><div class="pub-mon-name">' + esc(m.name) + '</div>' +
+          '<div class="pub-mon-head"><div><div class="pub-mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></div>' +
+            '<div class="muted small mono" style="margin-top:2px">' + esc(monitorTarget(m)) + '</div></div>' +
             '<div class="row">' + (m.latency_ms ? '<span class="muted small">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') + statusPill(st) + '</div></div>' +
           '<div class="pub-stats">' +
             '<span>24h <b>' + fmtPct(s24.uptime_pct, s24.samples) + '</b></span>' +
