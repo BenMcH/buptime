@@ -1,0 +1,24 @@
+# Blood build workspace and dependency store
+.blood/
+
+# Compiled binaries
+/buptime
+/buptime-debug
+*.exe
+*.dll
+*.o
+*.obj
+
+# Runtime data (SQLite WAL database and sidecars)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Local editor/OS noise
+.DS_Store
+*.swp
+*~

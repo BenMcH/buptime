@@ -1,0 +1,24 @@
+[Unit]
+Description=buptime uptime monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=buptime
+Group=buptime
+WorkingDirectory=/opt/buptime
+ExecStart=/opt/buptime/buptime --host 127.0.0.1 --port 8080 --db /var/lib/buptime/buptime.db --ui-dir /opt/buptime/ui
+Environment=BUPTIME_ADMIN_PASSWORD=replace-with-a-long-password
+Environment=BUPTIME_RETENTION_DAYS=14
+Restart=on-failure
+RestartSec=3
+# Basic hardening; buptime only needs its data directory and outbound probes.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/buptime
+
+[Install]
+WantedBy=multi-user.target
