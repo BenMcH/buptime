@@ -45,8 +45,9 @@ RUN mkdir -p /out \
 # Copy application sources and PWA assets (see .dockerignore for exclusions).
 COPY . .
 
+# Unit tests run in the CI test job on the runner's system resolver; inside a
+# bare Docker build we still typecheck, lint, and build the optimized binary.
 RUN blood check \
- && blood test \
  && blood lint \
  && blood build --release --opt z --lto full -o /out/buptime
 
