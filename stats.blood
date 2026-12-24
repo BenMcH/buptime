@@ -1,0 +1,525 @@
+namespace buptime
+
+// Hourly heartbeat rollups keep dashboard and public-status stats fast without
+// scanning the full 14-day heartbeat table for every monitor on every request.
+const ROLLUP_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS heartbeat_rollups (
+  monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  hour_start INTEGER NOT NULL,
+  up_count INTEGER NOT NULL DEFAULT 0,
+  down_count INTEGER NOT NULL DEFAULT 0,
+  pending_count INTEGER NOT NULL DEFAULT 0,
+  latency_sum REAL NOT NULL DEFAULT 0,
+  latency_count INTEGER NOT NULL DEFAULT 0,
+  min_latency REAL NOT NULL DEFAULT 0,
+  max_latency REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (monitor_id, hour_start)
+);
+CREATE INDEX IF NOT EXISTS idx_heartbeat_rollups_hour ON heartbeat_rollups(hour_start);
+"""
+
+@derive(sql.Row)
+struct StatsCountRow {
+    priv n: i64,
+}
+
+@derive(sql.Row)
+struct RollupRow {
+    priv monitor_id: i64,
+    priv hour_start: i64,
+    priv up_count: i64,
+    priv down_count: i64,
+    priv pending_count: i64,
+    priv latency_sum: f64,
+    priv latency_count: i64,
+    priv min_latency: f64,
+    priv max_latency: f64,
+}
+
+@derive(sql.Row)
+struct RawStatRow {
+    priv monitor_id: i64,
+    priv status: str,
+    priv latency_ms: f64,
+}
+
+priv struct StatAcc {
+    priv up_count: i64,
+    priv down_count: i64,
+    priv pending_count: i64,
+    priv latency_sum: f64,
+    priv latency_count: i64,
+    priv min_latency: f64,
+    priv max_latency: f64,
+}
+
+pub struct StatsBundle {
+    pub s24: Stats,
+    pub s7: Stats,
+    pub s14: Stats,
+}
+
+priv struct RollupAcc {
+    priv monitor_id: i64,
+    priv up_count: i64,
+    priv down_count: i64,
+    priv pending_count: i64,
+    priv latency_sum: f64,
+    priv latency_count: i64,
+    priv min_latency: f64,
+    priv max_latency: f64,
+}
+
+priv fn empty_acc() -> StatAcc {
+    StatAcc {
+        up_count: 0i64,
+        down_count: 0i64,
+        pending_count: 0i64,
+        latency_sum: 0.0,
+        latency_count: 0i64,
+        min_latency: 0.0,
+        max_latency: 0.0,
+    }
+}
+
+priv fn empty_rollup_acc(monitor_id: i64) -> RollupAcc {
+    RollupAcc {
+        monitor_id,
+        up_count: 0i64,
+        down_count: 0i64,
+        pending_count: 0i64,
+        latency_sum: 0.0,
+        latency_count: 0i64,
+        min_latency: 0.0,
+        max_latency: 0.0,
+    }
+}
+
+pub fn zero_stats() -> Stats {
+    Stats {
+        up_count: 0u64,
+        down_count: 0u64,
+        pending_count: 0u64,
+        sample_count: 0u64,
+        uptime_pct: 100.0,
+        avg_ms: 0.0,
+        min_ms: 0.0,
+        max_ms: 0.0,
+    }
+}
+
+pub fn empty_stats_bundle() -> StatsBundle {
+    StatsBundle { s24: zero_stats(), s7: zero_stats(), s14: zero_stats() }
+}
+
+priv fn acc_add_sample(mut a: StatAcc, status: str, latency_ms: f64) {
+    if status == "up" {
+        a.up_count += 1i64
+    } else if status == "down" {
+        a.down_count += 1i64
+    } else if status == "pending" {
+        a.pending_count += 1i64
+    }
+    if status != "pending" {
+        let had: bool = a.latency_count > 0i64
+        let was_min: f64 = a.min_latency
+        let was_max: f64 = a.max_latency
+        a.latency_sum += latency_ms
+        a.latency_count += 1i64
+        if !had || latency_ms < was_min {
+            a.min_latency = latency_ms
+        }
+        if !had || latency_ms > was_max {
+            a.max_latency = latency_ms
+        }
+    }
+}
+
+priv fn acc_add_bucket(
+    mut a: StatAcc,
+    up_count: i64,
+    down_count: i64,
+    pending_count: i64,
+    latency_sum: f64,
+    latency_count: i64,
+    min_latency: f64,
+    max_latency: f64,
+) {
+    a.up_count += up_count
+    a.down_count += down_count
+    a.pending_count += pending_count
+    if latency_count > 0i64 {
+        let had: bool = a.latency_count > 0i64
+        let was_min: f64 = a.min_latency
+        let was_max: f64 = a.max_latency
+        a.latency_sum += latency_sum
+        a.latency_count += latency_count
+        if !had || min_latency < was_min {
+            a.min_latency = min_latency
+        }
+        if !had || max_latency > was_max {
+            a.max_latency = max_latency
+        }
+    }
+}
+
+priv fn rollup_add_sample(mut a: RollupAcc, status: str, latency_ms: f64) {
+    if status == "up" {
+        a.up_count += 1i64
+    } else if status == "down" {
+        a.down_count += 1i64
+    } else if status == "pending" {
+        a.pending_count += 1i64
+    }
+    if status != "pending" {
+        let had: bool = a.latency_count > 0i64
+        let was_min: f64 = a.min_latency
+        let was_max: f64 = a.max_latency
+        a.latency_sum += latency_ms
+        a.latency_count += 1i64
+        if !had || latency_ms < was_min {
+            a.min_latency = latency_ms
+        }
+        if !had || latency_ms > was_max {
+            a.max_latency = latency_ms
+        }
+    }
+}
+
+priv fn finish_acc(a: view StatAcc) -> Stats {
+    let up: u64 = if a.up_count > 0i64 { a.up_count.to_u64() } else { 0u64 }
+    let down: u64 = if a.down_count > 0i64 { a.down_count.to_u64() } else { 0u64 }
+    let pending: u64 = if a.pending_count > 0i64 { a.pending_count.to_u64() } else { 0u64 }
+    let total: u64 = up + down
+    let pct: f64 = if total == 0u64 { 100.0 } else { (up.to_f64() * 100.0) / total.to_f64() }
+    let avg: f64 = if a.latency_count > 0i64 { a.latency_sum / a.latency_count.to_f64() } else { 0.0 }
+    let mn: f64 = if a.latency_count > 0i64 { a.min_latency } else { 0.0 }
+    let mx: f64 = if a.latency_count > 0i64 { a.max_latency } else { 0.0 }
+    Stats {
+        up_count: up,
+        down_count: down,
+        pending_count: pending,
+        sample_count: up + down + pending,
+        uptime_pct: pct,
+        avg_ms: avg,
+        min_ms: mn,
+        max_ms: mx,
+    }
+}
+
+fn upsert_rollup_bucket(
+    monitor_id: i64,
+    hour_start: i64,
+    up_count: i64,
+    down_count: i64,
+    pending_count: i64,
+    latency_sum: f64,
+    latency_count: i64,
+    min_latency: f64,
+    max_latency: f64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO heartbeat_rollups(monitor_id, hour_start, up_count, down_count, pending_count, latency_sum, latency_count, min_latency, max_latency) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(monitor_id, hour_start) DO UPDATE SET up_count = up_count + excluded.up_count, down_count = down_count + excluded.down_count, pending_count = pending_count + excluded.pending_count, latency_sum = latency_sum + excluded.latency_sum, latency_count = latency_count + excluded.latency_count, min_latency = CASE WHEN latency_count = 0 THEN excluded.min_latency WHEN excluded.latency_count = 0 THEN min_latency WHEN excluded.min_latency < min_latency THEN excluded.min_latency ELSE min_latency END, max_latency = CASE WHEN latency_count = 0 THEN excluded.max_latency WHEN excluded.latency_count = 0 THEN max_latency WHEN excluded.max_latency > max_latency THEN excluded.max_latency ELSE max_latency END",
+        [
+            sql.int(monitor_id),
+            sql.int(hour_start),
+            sql.int(up_count),
+            sql.int(down_count),
+            sql.int(pending_count),
+            sql.real(latency_sum),
+            sql.int(latency_count),
+            sql.real(min_latency),
+            sql.real(max_latency),
+        ],
+    )?
+}
+
+pub fn rollup_record_heartbeat(monitor_id: i64, ts: i64, status: str, latency_ms: f64) needs { sql.Db } fails { sql.Error } {
+    let hour_start: i64 = (ts / 3600i64) * 3600i64
+    let up: i64 = if status == "up" { 1i64 } else { 0i64 }
+    let down: i64 = if status == "down" { 1i64 } else { 0i64 }
+    let pending: i64 = if status == "pending" { 1i64 } else { 0i64 }
+    let lat_n: i64 = if status == "pending" { 0i64 } else { 1i64 }
+    let lat_sum: f64 = if lat_n > 0i64 { latency_ms } else { 0.0 }
+    let lat_min: f64 = if lat_n > 0i64 { latency_ms } else { 0.0 }
+    let lat_max: f64 = if lat_n > 0i64 { latency_ms } else { 0.0 }
+    upsert_rollup_bucket(monitor_id, hour_start, up, down, pending, lat_sum, lat_n, lat_min, lat_max)?
+}
+
+priv fn backfill_rollups_in_tx() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM heartbeat_rollups", [])?
+    let _ = sql.exec(
+        "INSERT INTO heartbeat_rollups(monitor_id, hour_start, up_count, down_count, pending_count, latency_sum, latency_count, min_latency, max_latency) SELECT monitor_id, (ts / 3600) * 3600 AS hour_start, SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END), SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END), SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), COALESCE(SUM(CASE WHEN status != 'pending' THEN latency_ms ELSE 0.0 END), 0.0), SUM(CASE WHEN status != 'pending' THEN 1 ELSE 0 END), COALESCE(MIN(CASE WHEN status != 'pending' THEN latency_ms END), 0.0), COALESCE(MAX(CASE WHEN status != 'pending' THEN latency_ms END), 0.0) FROM heartbeats GROUP BY monitor_id, (ts / 3600) * 3600",
+        [],
+    )?
+}
+
+pub fn rebuild_stats_rollups() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(ROLLUP_SCHEMA)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            backfill_rollups_in_tx()?
+        }
+    })?
+}
+
+pub fn init_stats_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(ROLLUP_SCHEMA)?
+    let r: StatsCountRow = sql.query_one<StatsCountRow>("SELECT COUNT(*) AS n FROM heartbeat_rollups", [])?
+    if r.n == 0i64 {
+        let h: StatsCountRow = sql.query_one<StatsCountRow>("SELECT COUNT(*) AS n FROM heartbeats", [])?
+        if h.n > 0i64 {
+            rebuild_stats_rollups()?
+        }
+    }
+}
+
+pub fn prune_heartbeat_rollups_in_tx(cutoff_ts: i64) needs { sql.Db } fails { sql.Error } {
+    let full_old_limit: i64 = cutoff_ts - 3600i64
+    let _ = sql.exec("DELETE FROM heartbeat_rollups WHERE hour_start <= ?", [sql.int(full_old_limit)])?
+    let h0: i64 = (cutoff_ts / 3600i64) * 3600i64
+    if cutoff_ts > h0 {
+        let _ = sql.exec("DELETE FROM heartbeat_rollups WHERE hour_start = ?", [sql.int(h0)])?
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE ts >= ? AND ts < ? ORDER BY monitor_id ASC",
+            [sql.int(cutoff_ts), sql.int(h0 + 3600i64)],
+        )?
+        let accs: Vec<RollupAcc> = Vec.new()
+        let cur_id: i64 = -1i64
+        let cur: RollupAcc = empty_rollup_acc(-1i64)
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            if row.monitor_id != cur_id {
+                if cur_id > 0i64 {
+                    accs.push(RollupAcc {
+                        monitor_id: cur_id,
+                        up_count: cur.up_count,
+                        down_count: cur.down_count,
+                        pending_count: cur.pending_count,
+                        latency_sum: cur.latency_sum,
+                        latency_count: cur.latency_count,
+                        min_latency: cur.min_latency,
+                        max_latency: cur.max_latency,
+                    })
+                }
+                cur_id = row.monitor_id
+                cur.up_count = 0i64
+                cur.down_count = 0i64
+                cur.pending_count = 0i64
+                cur.latency_sum = 0.0
+                cur.latency_count = 0i64
+                cur.min_latency = 0.0
+                cur.max_latency = 0.0
+            }
+            rollup_add_sample(mut cur, row.status, row.latency_ms)
+        }
+        if cur_id > 0i64 {
+            accs.push(RollupAcc {
+                monitor_id: cur_id,
+                up_count: cur.up_count,
+                down_count: cur.down_count,
+                pending_count: cur.pending_count,
+                latency_sum: cur.latency_sum,
+                latency_count: cur.latency_count,
+                min_latency: cur.min_latency,
+                max_latency: cur.max_latency,
+            })
+        }
+        for i in 0..accs.len() {
+            let .Some(a) = accs.get_view(i) else { continue }
+            upsert_rollup_bucket(
+                a.monitor_id,
+                h0,
+                a.up_count,
+                a.down_count,
+                a.pending_count,
+                a.latency_sum,
+                a.latency_count,
+                a.min_latency,
+                a.max_latency,
+            )?
+        }
+    }
+}
+
+priv fn full_hour_start(since_ts: i64) -> i64 {
+    let h0: i64 = (since_ts / 3600i64) * 3600i64
+    if since_ts == h0 { since_ts } else { h0 + 3600i64 }
+}
+
+pub fn stats_bundle_for_monitors(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<StatsBundle> = Vec.with_capacity(ids.len())
+    if ids.len() == 0u64 {
+        return out
+    }
+    let id_map: Map<i64, u64> = Map.new()
+    let accs24: Vec<StatAcc> = Vec.with_capacity(ids.len())
+    let accs7: Vec<StatAcc> = Vec.with_capacity(ids.len())
+    let accs14: Vec<StatAcc> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let id: i64 = ids.get_cloned(i) ?? 0i64
+        id_map.insert(id, i)
+        accs24.push(empty_acc())
+        accs7.push(empty_acc())
+        accs14.push(empty_acc())
+    }
+    let c24: i64 = now - 86_400i64
+    let c7: i64 = now - 7i64 * 86_400i64
+    let c14: i64 = now - 14i64 * 86_400i64
+    let f24: i64 = full_hour_start(c24)
+    let f7: i64 = full_hour_start(c7)
+    let f14: i64 = full_hour_start(c14)
+    let rollups: Vec<RollupRow> = sql.query_as<RollupRow>(
+        "SELECT monitor_id, hour_start, up_count, down_count, pending_count, latency_sum, latency_count, min_latency, max_latency FROM heartbeat_rollups WHERE hour_start >= ? ORDER BY monitor_id ASC, hour_start ASC",
+        [sql.int(f14)],
+    )?
+    for i in 0..rollups.len() {
+        let .Some(r) = rollups.get_view(i) else { continue }
+        let idx_opt: Option<u64> = id_map.lookup(r.monitor_id)
+        if idx_opt is .Some(idx) {
+            if r.hour_start >= f14 {
+                acc_add_bucket(mut accs14[idx], r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+            }
+            if r.hour_start >= f7 {
+                acc_add_bucket(mut accs7[idx], r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+            }
+            if r.hour_start >= f24 {
+                acc_add_bucket(mut accs24[idx], r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+            }
+        }
+    }
+    if c24 < f24 {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE ts >= ? AND ts < ?",
+            [sql.int(c24), sql.int(f24)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            let idx_opt: Option<u64> = id_map.lookup(row.monitor_id)
+            if idx_opt is .Some(idx) {
+                acc_add_sample(mut accs24[idx], row.status, row.latency_ms)
+            }
+        }
+    }
+    if c7 < f7 {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE ts >= ? AND ts < ?",
+            [sql.int(c7), sql.int(f7)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            let idx_opt: Option<u64> = id_map.lookup(row.monitor_id)
+            if idx_opt is .Some(idx) {
+                acc_add_sample(mut accs7[idx], row.status, row.latency_ms)
+            }
+        }
+    }
+    if c14 < f14 {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE ts >= ? AND ts < ?",
+            [sql.int(c14), sql.int(f14)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            let idx_opt: Option<u64> = id_map.lookup(row.monitor_id)
+            if idx_opt is .Some(idx) {
+                acc_add_sample(mut accs14[idx], row.status, row.latency_ms)
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let .Some(a24) = accs24.get_view(i) else { continue }
+        let .Some(a7) = accs7.get_view(i) else { continue }
+        let .Some(a14) = accs14.get_view(i) else { continue }
+        out.push(StatsBundle {
+            s24: finish_acc(a24),
+            s7: finish_acc(a7),
+            s14: finish_acc(a14),
+        })
+    }
+    out
+}
+
+pub fn stats_bundle_for_monitor(id: i64, now: i64) -> StatsBundle needs { sql.Db } fails { sql.Error } {
+    let acc24: StatAcc = empty_acc()
+    let acc7: StatAcc = empty_acc()
+    let acc14: StatAcc = empty_acc()
+    let c24: i64 = now - 86_400i64
+    let c7: i64 = now - 7i64 * 86_400i64
+    let c14: i64 = now - 14i64 * 86_400i64
+    let f24: i64 = full_hour_start(c24)
+    let f7: i64 = full_hour_start(c7)
+    let f14: i64 = full_hour_start(c14)
+    let rollups: Vec<RollupRow> = sql.query_as<RollupRow>(
+        "SELECT monitor_id, hour_start, up_count, down_count, pending_count, latency_sum, latency_count, min_latency, max_latency FROM heartbeat_rollups WHERE monitor_id = ? AND hour_start >= ? ORDER BY hour_start ASC",
+        [sql.int(id), sql.int(f14)],
+    )?
+    for i in 0..rollups.len() {
+        let .Some(r) = rollups.get_view(i) else { continue }
+        if r.hour_start >= f14 {
+            acc_add_bucket(mut acc14, r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+        }
+        if r.hour_start >= f7 {
+            acc_add_bucket(mut acc7, r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+        }
+        if r.hour_start >= f24 {
+            acc_add_bucket(mut acc24, r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+        }
+    }
+    if c24 < f24 {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts < ?",
+            [sql.int(id), sql.int(c24), sql.int(f24)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            acc_add_sample(mut acc24, row.status, row.latency_ms)
+        }
+    }
+    if c7 < f7 {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts < ?",
+            [sql.int(id), sql.int(c7), sql.int(f7)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            acc_add_sample(mut acc7, row.status, row.latency_ms)
+        }
+    }
+    if c14 < f14 {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts < ?",
+            [sql.int(id), sql.int(c14), sql.int(f14)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            acc_add_sample(mut acc14, row.status, row.latency_ms)
+        }
+    }
+    StatsBundle { s24: finish_acc(acc24), s7: finish_acc(acc7), s14: finish_acc(acc14) }
+}
+
+pub fn compute_stats(monitor_id: i64, since_ts: i64) -> Stats needs { sql.Db } fails { sql.Error } {
+    let h0: i64 = (since_ts / 3600i64) * 3600i64
+    let full_start: i64 = if since_ts == h0 { since_ts } else { h0 + 3600i64 }
+    let acc: StatAcc = empty_acc()
+    let rollups: Vec<RollupRow> = sql.query_as<RollupRow>(
+        "SELECT monitor_id, hour_start, up_count, down_count, pending_count, latency_sum, latency_count, min_latency, max_latency FROM heartbeat_rollups WHERE monitor_id = ? AND hour_start >= ? ORDER BY hour_start ASC",
+        [sql.int(monitor_id), sql.int(full_start)],
+    )?
+    for i in 0..rollups.len() {
+        let .Some(r) = rollups.get_view(i) else { continue }
+        acc_add_bucket(mut acc, r.up_count, r.down_count, r.pending_count, r.latency_sum, r.latency_count, r.min_latency, r.max_latency)
+    }
+    if since_ts < full_start {
+        let rows: Vec<RawStatRow> = sql.query_as<RawStatRow>(
+            "SELECT monitor_id, status, latency_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts < ?",
+            [sql.int(monitor_id), sql.int(since_ts), sql.int(full_start)],
+        )?
+        for i in 0..rows.len() {
+            let .Some(row) = rows.get_view(i) else { continue }
+            acc_add_sample(mut acc, row.status, row.latency_ms)
+        }
+    }
+    finish_acc(acc)
+}

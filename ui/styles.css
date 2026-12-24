@@ -775,6 +775,20 @@ td .mono { color: #e9cdd2; }
 .notify-assoc-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 9px 11px; border-radius: 12px; background: rgba(10,3,5,.38); border: 1px solid var(--border); }
 .notify-assoc-row .name { font-weight: 650; min-width: 140px; }
 
+/* request header rows in the monitor form */
+.header-rows { display: grid; gap: 8px; }
+.header-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; align-items: center; }
+.header-row input { min-width: 0; }
+.header-actions { margin-top: 8px; }
+@media (max-width: 640px) {
+  .header-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .header-row .mf-header-name { grid-column: 1; grid-row: 1; }
+  .header-row .mf-header-remove { grid-column: 2; grid-row: 1; }
+  .header-row .mf-header-value { grid-column: 1 / -1; grid-row: 2; }
+  .header-row .mf-header-remove { min-height: 44px; }
+  .header-actions .btn { width: 100%; }
+}
+
 /* group member pickers and detail list: full-row touch targets */
 .picker-list, .group-members { display: grid; gap: 8px; }
 .picker-list { max-height: 270px; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 2px; }

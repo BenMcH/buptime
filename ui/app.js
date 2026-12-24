@@ -647,13 +647,24 @@
     openModalRoute(modalPath, base, () => openMonitorForm(monitor, { fallback: base }));
   }
   function openMonitorForm(monitor, modalOpts) {
-    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', notes: '', member_ids: [] };
+    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', headers: [], notes: '', member_ids: [] };
     const isEdit = !!monitor;
     const opts = modalOpts || {};
     const kinds = [
       ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query'], ['group', 'Group']
     ];
     const dnsTypes = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'PTR'];
+    const initialHeaders = Array.isArray(m.headers) ? m.headers.filter((h) => h && typeof h.name === 'string') : [];
+    function headerRowHtml(h) {
+      const name = h && typeof h.name === 'string' ? h.name : '';
+      const value = h && typeof h.value === 'string' ? h.value : '';
+      return '<div class="header-row">' +
+        '<input type="text" class="mf-header-name" maxlength="128" placeholder="Header name (e.g. Host)" aria-label="Header name" value="' + attr(name) + '">' +
+        '<input type="text" class="mf-header-value" maxlength="4096" placeholder="Value" aria-label="Header value" value="' + attr(value) + '">' +
+        '<button type="button" class="btn ghost sm mf-header-remove" aria-label="Remove header">Remove</button>' +
+      '</div>';
+    }
+    const headerRowsHtml = initialHeaders.map(headerRowHtml).join('');
     const selectedMembers = new Set(memberIds(m));
     const candidates = (state.monitors || []).filter((x) => !monitor || Number(x.id) !== Number(monitor.id));
     const memberRows = candidates.length === 0
@@ -704,6 +715,12 @@
             '</select></div>' +
             '<div class="field"><label for="mf-status">Expected status (0 = any 2xx/3xx)</label><input id="mf-status" type="number" min="0" max="599" value="' + attr(m.expected_status || 0) + '"></div>' +
           '</div>' +
+          '<div class="field" id="mf-headers-wrap">' +
+            '<span class="field-label">Request headers (optional)</span>' +
+            '<span class="hint">Sent with each HTTP(S) probe. Use Host to override the Host header while still connecting and validating TLS against the URL host. Authorization, Cookie and other secrets are never shown on public status pages.</span>' +
+            '<div class="header-rows" id="mf-headers">' + headerRowsHtml + '</div>' +
+            '<div class="header-actions"><button type="button" class="btn ghost sm" id="mf-add-header">+ Add header</button></div>' +
+          '</div>' +
         '</div>' +
         '<div class="field" id="mf-keyword-wrap"><label for="mf-keyword" id="mf-keyword-label">Keyword in body (optional)</label><input id="mf-keyword" type="text" maxlength="500" value="' + attr(m.keyword || '') + '"></div>' +
         '<div class="field"><label for="mf-notes">Notes (optional)</label><textarea id="mf-notes" maxlength="4000">' + esc(m.notes || '') + '</textarea></div>' +
@@ -723,6 +740,19 @@
     const keywordWrap = body.querySelector('#mf-keyword-wrap');
     const keywordLabel = body.querySelector('#mf-keyword-label');
     const groupWrap = body.querySelector('#mf-group-wrap');
+    const headersList = body.querySelector('#mf-headers');
+    body.querySelector('#mf-add-header').addEventListener('click', () => {
+      headersList.insertAdjacentHTML('beforeend', headerRowHtml({ name: '', value: '' }));
+      const rows = headersList.querySelectorAll('.header-row');
+      const last = rows[rows.length - 1];
+      if (last) last.querySelector('.mf-header-name').focus();
+    });
+    headersList.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('.mf-header-remove') : null;
+      if (!btn) return;
+      const row = btn.closest('.header-row');
+      if (row) row.remove();
+    });
     function syncKind() {
       const kind = kindEl.value;
       const tcp = kind === 'tcp';
@@ -766,6 +796,14 @@
       body.querySelectorAll('.mf-member').forEach((cb) => {
         if (cb.checked) pickedMembers.push(Number(cb.value));
       });
+      const headers = [];
+      if (isHttp) {
+        headersList.querySelectorAll('.header-row').forEach((row) => {
+          const name = row.querySelector('.mf-header-name').value.trim();
+          const value = row.querySelector('.mf-header-value').value;
+          if (name) headers.push({ name, value });
+        });
+      }
       const payload = {
         name: body.querySelector('#mf-name').value.trim(),
         kind,
@@ -780,6 +818,7 @@
         keyword: (isHttp || isDns) ? body.querySelector('#mf-keyword').value : '',
         dns_type: isDns ? body.querySelector('#mf-dns-type').value : 'A',
         dns_server: isDns ? body.querySelector('#mf-dns-server').value.trim() : '',
+        headers,
         notes: body.querySelector('#mf-notes').value,
         member_ids: isGroup ? pickedMembers : [],
       };

@@ -34,10 +34,70 @@ pub fn safe_client_error(err: http.ClientError) -> str {
     }
 }
 
-pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock } {
+pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     let start: i64 = std.time.wall_ns()
-    let timeout_ms: u64 = if m.timeout_ms > 0 { m.timeout_ms.to_u64() } else { 10_000u64 }
-    let req: http.ClientRequest = http.ClientRequest.new(http_method_of(m.method), m.target.clone())
+    let timeout_i: i64 = if m.timeout_ms > 0 { m.timeout_ms } else { 10_000 }
+    let timeout_ms: u64 = timeout_i.to_u64()
+    let headers: Vec<RequestHeader> = parse_request_headers_stored(m.headers.clone())
+    if !stored_request_headers_valid(headers.clone()) {
+        return ProbeResult {
+            ok: false,
+            latency_ms: elapsed_ms(start),
+            status_code: 0,
+            message: "invalid request header",
+        }
+    }
+    let host_override: Option<str> = .None
+    for i in 0..headers.len() {
+        let .Some(h) = headers.get_view(i) else { continue }
+        if is_host_header_name(h.name.clone()) {
+            host_override = .Some(h.value.clone())
+        }
+    }
+    if host_override is .Some(host) {
+        let raw: RawHttpResponse = raw_http_probe(m.target.clone(), host, headers, m.method.clone(), timeout_i)
+        let raw_latency: f64 = elapsed_ms(start)
+        if !raw.ok {
+            return ProbeResult {
+                ok: false,
+                latency_ms: raw_latency,
+                status_code: 0,
+                message: raw.message,
+            }
+        }
+        let code: i64 = raw.status_code
+        let status_ok: bool = if m.expected_status > 0 {
+            code == m.expected_status
+        } else {
+            code >= 200 && code < 400
+        }
+        if !status_ok {
+            return ProbeResult {
+                ok: false,
+                latency_ms: raw_latency,
+                status_code: code,
+                message: "unexpected HTTP status ${code}",
+            }
+        }
+        if m.keyword.len() > 0 {
+            let body_text: str = std.text.from_utf8_lossy(raw.body.view_of())
+            if !std.text.contains(body_text, m.keyword) {
+                return ProbeResult {
+                    ok: false,
+                    latency_ms: raw_latency,
+                    status_code: code,
+                    message: "keyword not found in response body",
+                }
+            }
+        }
+        return ProbeResult {
+            ok: true,
+            latency_ms: raw_latency,
+            status_code: code,
+            message: "",
+        }
+    }
+    let req0: http.ClientRequest = http.ClientRequest.new(http_method_of(m.method), m.target.clone())
         .with_timeout(http.ClientTimeout {
             connect_ms: timeout_ms,
             headers_ms: timeout_ms,
@@ -45,6 +105,21 @@ pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sy
             idle_ms: timeout_ms,
         })
         .with_max_response_bytes(1_048_576u64)
+    let req: http.ClientRequest = try {
+        let current: http.ClientRequest = req0
+        for h in headers {
+            if is_host_header_name(h.name.clone()) { continue }
+            current = current.with_added_header(h.name, h.value)?
+        }
+        current
+    } catch {
+        _ => return ProbeResult {
+            ok: false,
+            latency_ms: elapsed_ms(start),
+            status_code: 0,
+            message: "invalid request header",
+        },
+    }
     let resp: http.ClientResponse = try {
         http.Client.execute(req)?
     } catch {
@@ -749,7 +824,7 @@ pub fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Clock, std.s
     ProbeResult { ok: true, latency_ms: latency, status_code: 0, message: "" }
 }
 
-pub fn probe_monitor(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn probe_monitor(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if is_http_kind(m.kind) {
         probe_http(m)
     } else if m.kind == "tcp" {

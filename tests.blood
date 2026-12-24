@@ -20,6 +20,7 @@ priv fn test_monitor_input(name: str, kind: str, target: str, member_ids: Vec<i6
         keyword: "".clone(),
         dns_type: "A".clone(),
         dns_server: "".clone(),
+        headers: "[]".clone(),
         notes: "".clone(),
         member_ids: member_ids.clone(),
     }
@@ -235,6 +236,7 @@ test "store aggregates uptime stats and prunes old heartbeats" {
             keyword: "",
             dns_type: "A".clone(),
             dns_server: "".clone(),
+            headers: "[]".clone(),
             notes: "",
             member_ids: Vec.new<i64>(),
         }
@@ -542,6 +544,7 @@ test "group monitors persist members, aggregate state and cascade deletion" {
             keyword: "",
             dns_type: "A".clone(),
             dns_server: "".clone(),
+            headers: "[]".clone(),
             notes: "",
             member_ids: Vec.new<i64>(),
         }
@@ -560,6 +563,7 @@ test "group monitors persist members, aggregate state and cascade deletion" {
             keyword: "",
             dns_type: "A".clone(),
             dns_server: "".clone(),
+            headers: "[]".clone(),
             notes: "",
             member_ids: Vec.new<i64>(),
         }
@@ -583,6 +587,7 @@ test "group monitors persist members, aggregate state and cascade deletion" {
             keyword: "",
             dns_type: "A".clone(),
             dns_server: "".clone(),
+            headers: "[]".clone(),
             notes: "",
             member_ids,
         }
@@ -648,6 +653,7 @@ test "group cycles are detected and deleting a member clears parent membership" 
             keyword: "",
             dns_type: "A".clone(),
             dns_server: "".clone(),
+            headers: "[]".clone(),
             notes: "",
             member_ids: empty_ids,
         }
@@ -667,6 +673,7 @@ test "group cycles are detected and deleting a member clears parent membership" 
             keyword: "",
             dns_type: "A".clone(),
             dns_server: "".clone(),
+            headers: "[]".clone(),
             notes: "",
             member_ids: b_members,
         }
@@ -818,5 +825,183 @@ test "group failure marker suppresses repeated down alerts until recovery" {
         let .Some(e5) = evaluate_group_monitor(g.id, 104i64)? else { assert false; return }
         assert e5.monitor.last_status == "down"
         assert e5.event == "down"
+    }
+}
+
+priv fn test_has_header_end(bs: [u8]) -> bool {
+    if bs.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 < bs.len() {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn test_header_echo_server(listener: std.os.Fd, expected_host: str) needs { std.sys.Net } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    let .Some(conn) = conn_opt else { return }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    while !test_has_header_end(rx.view_of()) {
+        chunk.clear()
+        let n: u64 = try { std.sys.Net.recv_upto(conn, mut chunk, 4096u64)? } catch {
+            _ => {
+                std.sys.Net.close_quiet(move conn)
+                return
+            },
+        }
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        if rx.len() > 65536u64 { break }
+    }
+    let req: str = std.text.from_utf8_lossy(rx.view_of())
+    let host_count: i64 = 0i64
+    let host_val: str = "".clone()
+    let has_x: bool = false
+    for line in req.lines() {
+        let trimmed: str = line.trim().clone()
+        let l: str = std.text.lower(trimmed.clone())
+        if l.starts_with("host:") {
+            host_count += 1i64
+            host_val = trimmed[5u64..trimmed.len()].trim().clone()
+        } else if l.starts_with("x-test:") {
+            has_x = std.text.contains(l, "yes")
+        }
+    }
+    let ok: bool = host_count == 1i64 && host_val == expected_host.clone() && has_x
+        && req.starts_with("GET /echo?x=1 HTTP/1.1\r\n")
+    let body: str = if ok { "wire-ok".clone() } else { "wire-bad".clone() }
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.len)
+    tx.push_str(resp)
+    try { std.sys.Net.send(conn, tx.view_of())? } catch { _ => () }
+    std.sys.Net.close_quiet(move conn)
+}
+
+test "request headers validate, reject framing/injection and round-trip JSON" {
+    assert valid_request_header_name("X-Test")
+    assert valid_request_header_name("Host")
+    assert !valid_request_header_name("")
+    assert !valid_request_header_name("Bad Name")
+    assert !valid_request_header_name("X:Y")
+    assert !valid_request_header_name("X\r\nInjected")
+    assert valid_request_header_value("Bearer abc")
+    assert valid_request_header_value("value\twith\ttab")
+    assert !valid_request_header_value("bad\r\nX-Injected: 1")
+    assert !valid_request_header_value("bad\nvalue")
+    assert !valid_request_header_value("bad\rvalue")
+    assert is_forbidden_request_header_name("Content-Length")
+    assert is_forbidden_request_header_name("transfer-encoding")
+    assert is_forbidden_request_header_name("Connection")
+    assert is_forbidden_request_header_name("TE")
+    assert valid_host_header_value("example.com")
+    assert valid_host_header_value("example.com:8443")
+    assert valid_host_header_value("127.0.0.1:8080")
+    assert valid_host_header_value("[::1]:8080")
+    assert !valid_host_header_value("")
+    assert !valid_host_header_value("bad host")
+    assert !valid_host_header_value("evil.example/path")
+    assert !valid_host_header_value("user@evil.example")
+    assert !valid_host_header_value("example.com:0")
+    let doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"Host\",\"value\":\"virtual.example.test\"},{\"name\":\"Authorization\",\"value\":\"Bearer secret\"}]")?
+    let hs: Vec<RequestHeader> = parse_request_headers_node(doc.root())?
+    assert hs.len() == 2u64
+    let stored: str = serialize_request_headers(hs)
+    let round: Vec<RequestHeader> = parse_request_headers_stored(stored)
+    assert round.len() == 2u64
+    assert (round.get_cloned(0) ?? RequestHeader { name: "", value: "" }).name == "Host"
+    assert (round.get_cloned(0) ?? RequestHeader { name: "", value: "" }).value == "virtual.example.test"
+    assert stored_request_headers_valid(round)
+    let redacted_public: Vec<RequestHeader> = request_headers_for_redirect(round, false)
+    assert redacted_public.len() == 0u64
+    let framing_doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"Content-Length\",\"value\":\"10\"}]")?
+    let framing_bad: bool = try {
+        let _ = parse_request_headers_node(framing_doc.root())?
+        false
+    } catch {
+        _ => true,
+    }
+    assert framing_bad
+    let injection_doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"X-Test\",\"value\":\"ok\\r\\nX-Evil: 1\"}]")?
+    let injection_bad: bool = try {
+        let _ = parse_request_headers_node(injection_doc.root())?
+        false
+    } catch {
+        _ => true,
+    }
+    assert injection_bad
+    let host_dup_doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"Host\",\"value\":\"a.test\"},{\"name\":\"host\",\"value\":\"b.test\"}]")?
+    let host_dup_bad: bool = try {
+        let _ = parse_request_headers_node(host_dup_doc.root())?
+        false
+    } catch {
+        _ => true,
+    }
+    assert host_dup_bad
+}
+
+test "monitor request headers persist through create and update" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let input: MonitorInput = test_monitor_input("Headers Monitor", "http", "http://example.test/", Vec.new<i64>())
+        let doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"Host\",\"value\":\"virtual.test\"},{\"name\":\"X-Api-Key\",\"value\":\"secret-value\"}]")?
+        input.headers = serialize_request_headers(parse_request_headers_node(doc.root())?)
+        let m: MonitorRow = insert_monitor(input, 100i64, 160i64)?
+        assert std.text.contains(m.headers, "virtual.test")
+        let .Some(loaded) = get_monitor(m.id)? else { assert false; return }
+        assert std.text.contains(loaded.headers, "secret-value")
+        let headers: Vec<RequestHeader> = parse_request_headers_stored(loaded.headers.clone())
+        assert headers.len() == 2u64
+        assert (headers.get_cloned(0) ?? RequestHeader { name: "", value: "" }).name == "Host"
+
+        let update: MonitorInput = test_monitor_input("Headers Monitor", "http", "http://example.test/", Vec.new<i64>())
+        let changed_doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"X-Only\",\"value\":\"two\"}]")?
+        update.headers = serialize_request_headers(parse_request_headers_node(changed_doc.root())?)
+        let updated: Option<MonitorRow> = update_monitor(m.id, update, 200i64, 260i64)?
+        let .Some(row) = updated else { assert false; return }
+        assert std.text.contains(row.headers, "X-Only")
+        assert !std.text.contains(row.headers, "virtual.test")
+        assert row.last_status == "pending"
+    }
+}
+
+test "probe_http sends Host override on the wire without duplicating default Host" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let expected_host: str = "virtual.example.test:${port}"
+        let m: MonitorRow = blank_monitor()
+        m.kind = "http".clone()
+        m.target = "http://127.0.0.1:${port}/echo?x=1"
+        m.timeout_ms = 3000i64
+        m.keyword = "wire-ok".clone()
+        let hdrs: Vec<RequestHeader> = Vec.new()
+        hdrs.push(RequestHeader { name: "Host".clone(), value: expected_host.clone() })
+        hdrs.push(RequestHeader { name: "X-Test".clone(), value: "yes".clone() })
+        m.headers = serialize_request_headers(hdrs)
+        let res: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                test_header_echo_server(listener, expected_host.clone())
+            }
+            let r: ProbeResult = probe_http(m)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert res.ok
+        assert res.status_code == 200i64
+        assert res.message == ""
     }
 }

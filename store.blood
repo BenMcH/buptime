@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS monitors (
   keyword TEXT NOT NULL DEFAULT '',
   dns_type TEXT NOT NULL DEFAULT 'A',
   dns_server TEXT NOT NULL DEFAULT '',
+  headers TEXT NOT NULL DEFAULT '[]',
   notes TEXT NOT NULL DEFAULT '',
   last_status TEXT NOT NULL DEFAULT 'pending',
   last_latency_ms REAL NOT NULL DEFAULT 0,
@@ -126,7 +127,7 @@ priv struct IdPosRow {
     priv monitor_id: i64,
 }
 
-const MONITOR_COLS: str = "id, name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at"
+const MONITOR_COLS: str = "id, name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at"
 const HEARTBEAT_COLS: str = "id, monitor_id, ts, status, latency_ms, status_code, message"
 const CHANNEL_COLS: str = "id, name, kind, config, enabled, created_at, updated_at"
 const PAGE_COLS: str = "id, slug, title, description, logo_url, accent_color, visible, created_at, updated_at"
@@ -153,6 +154,8 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     // Migration for databases created before DNS monitor columns existed.
     ensure_monitor_column("dns_type", "TEXT NOT NULL DEFAULT 'A'")?
     ensure_monitor_column("dns_server", "TEXT NOT NULL DEFAULT ''")?
+    ensure_monitor_column("headers", "TEXT NOT NULL DEFAULT '[]'")?
+    init_stats_schema()?
 }
 
 @derive(sql.Row)
@@ -284,6 +287,7 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
         sql.text(input.keyword.clone()),
         sql.text(input.dns_type.clone()),
         sql.text(input.dns_server.clone()),
+        sql.text(input.headers.clone()),
         sql.text(input.notes.clone()),
         sql.text("pending"),
         sql.real(0.0),
@@ -294,7 +298,7 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
         sql.int(now),
     ]
     let row: MonitorRow = sql.returning_one<MonitorRow>(
-        "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
+        "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
         params,
     )?
     if input.kind == "group" {
@@ -318,13 +322,14 @@ pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64
         sql.text(input.keyword.clone()),
         sql.text(input.dns_type.clone()),
         sql.text(input.dns_server.clone()),
+        sql.text(input.headers.clone()),
         sql.text(input.notes.clone()),
         sql.int(next_check_at),
         sql.int(now),
         sql.int(id),
     ]
     let updated: Option<MonitorRow> = sql.returning_opt<MonitorRow>(
-        "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, notes=?, next_check_at=?, updated_at=? WHERE id=? RETURNING ${MONITOR_COLS}",
+        "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, notes=?, next_check_at=?, updated_at=? WHERE id=? RETURNING ${MONITOR_COLS}",
         params,
     )?
     if updated is .Some(_) {
@@ -362,7 +367,7 @@ pub fn update_monitor_state(
     )?
 }
 
-pub fn insert_heartbeat(
+pub fn insert_heartbeat_in_tx(
     monitor_id: i64,
     ts: i64,
     status: str,
@@ -375,49 +380,83 @@ pub fn insert_heartbeat(
         [
             sql.int(monitor_id),
             sql.int(ts),
-            sql.text(status),
+            sql.text(status.clone()),
             sql.real(latency_ms),
             sql.int(status_code),
             sql.text(message),
         ],
     )?
+    rollup_record_heartbeat(monitor_id, ts, status, latency_ms)?
+}
+
+pub fn insert_heartbeat(
+    monitor_id: i64,
+    ts: i64,
+    status: str,
+    latency_ms: f64,
+    status_code: i64,
+    message: str,
+) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            insert_heartbeat_in_tx(monitor_id, ts, status.clone(), latency_ms, status_code, message.clone())?
+        }
+    })?
+}
+
+priv fn heartbeat_newest_first(a: HeartbeatRow, b: HeartbeatRow) -> Ordering {
+    if a.ts == b.ts { b.id.cmp(a.id) } else { b.ts.cmp(a.ts) }
+}
+
+priv fn heartbeat_id_desc(a: HeartbeatRow, b: HeartbeatRow) -> Ordering {
+    b.id.cmp(a.id)
 }
 
 pub fn list_heartbeats(monitor_id: i64, since_ts: i64, limit: u64) -> Vec<HeartbeatRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_as<HeartbeatRow>(
-        "SELECT ${HEARTBEAT_COLS} FROM heartbeats WHERE monitor_id = ? AND ts >= ? ORDER BY ts DESC, id DESC LIMIT ?",
+    let rows: Vec<HeartbeatRow> = sql.query_as<HeartbeatRow>(
+        "SELECT ${HEARTBEAT_COLS} FROM heartbeats WHERE monitor_id = ? AND ts >= ? ORDER BY ts DESC LIMIT ?",
         [sql.int(monitor_id), sql.int(since_ts), sql.int(limit.to_i64())],
     )?
-}
-
-pub fn stats_since(monitor_id: i64, since_ts: i64) -> StatsRow needs { sql.Db } fails { sql.Error } {
-    sql.query_one<StatsRow>(
-        "SELECT COALESCE(SUM(CASE WHEN status='up' THEN 1 ELSE 0 END),0) AS up_count, COALESCE(SUM(CASE WHEN status='down' THEN 1 ELSE 0 END),0) AS down_count, COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0) AS pending_count, CAST(COALESCE(AVG(CASE WHEN status!='pending' THEN latency_ms END),0.0) AS REAL) AS avg_ms, CAST(COALESCE(MIN(CASE WHEN status!='pending' THEN latency_ms END),0.0) AS REAL) AS min_ms, CAST(COALESCE(MAX(CASE WHEN status!='pending' THEN latency_ms END),0.0) AS REAL) AS max_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ?",
-        [sql.int(monitor_id), sql.int(since_ts)],
-    )?
-}
-
-pub fn compute_stats(monitor_id: i64, since_ts: i64) -> Stats needs { sql.Db } fails { sql.Error } {
-    let r = stats_since(monitor_id, since_ts)?
-    let up: u64 = if r.up_count > 0 { r.up_count.to_u64() } else { 0u64 }
-    let down: u64 = if r.down_count > 0 { r.down_count.to_u64() } else { 0u64 }
-    let pending: u64 = if r.pending_count > 0 { r.pending_count.to_u64() } else { 0u64 }
-    let total: u64 = up + down
-    let pct: f64 = if total == 0 { 100.0 } else { (up.to_f64() * 100.0) / total.to_f64() }
-    Stats {
-        up_count: up,
-        down_count: down,
-        pending_count: pending,
-        sample_count: up + down + pending,
-        uptime_pct: pct,
-        avg_ms: r.avg_ms,
-        min_ms: r.min_ms,
-        max_ms: r.max_ms,
+    if limit == 0u64 || rows.len() < limit {
+        rows.sort_by(|a: HeartbeatRow, b: HeartbeatRow| -> Ordering { heartbeat_newest_first(a, b) })
+        return rows
     }
+    let cutoff_ts: i64 = if rows.get_view(limit - 1u64) is .Some(last) { last.ts } else { 0i64 }
+    let higher: Vec<HeartbeatRow> = Vec.with_capacity(limit)
+    for i in 0..rows.len() {
+        let .Some(h) = rows.get_cloned(i) else { continue }
+        if h.ts > cutoff_ts {
+            higher.push(h)
+        }
+    }
+    higher.sort_by(|a: HeartbeatRow, b: HeartbeatRow| -> Ordering { heartbeat_newest_first(a, b) })
+    let needed: u64 = limit - higher.len()
+    let ties: Vec<HeartbeatRow> = sql.query_as<HeartbeatRow>(
+        "SELECT ${HEARTBEAT_COLS} FROM heartbeats WHERE monitor_id = ? AND ts = ?",
+        [sql.int(monitor_id), sql.int(cutoff_ts)],
+    )?
+    ties.sort_by(|a: HeartbeatRow, b: HeartbeatRow| -> Ordering { heartbeat_id_desc(a, b) })
+    let out: Vec<HeartbeatRow> = Vec.with_capacity(limit)
+    for i in 0..higher.len() {
+        let .Some(h) = higher.get_cloned(i) else { continue }
+        out.push(h)
+    }
+    let take: u64 = if needed < ties.len() { needed } else { ties.len() }
+    for i in 0..take {
+        let .Some(h) = ties.get_cloned(i) else { continue }
+        out.push(h)
+    }
+    out
 }
 
 pub fn prune_heartbeats(cutoff_ts: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.exec("DELETE FROM heartbeats WHERE ts < ?", [sql.int(cutoff_ts)])?
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let removed: i64 = sql.exec("DELETE FROM heartbeats WHERE ts < ?", [sql.int(cutoff_ts)])?
+            prune_heartbeat_rollups_in_tx(cutoff_ts)?
+            removed
+        }
+    })?
 }
 
 // ---- notification channels ----

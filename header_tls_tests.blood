@@ -1,0 +1,245 @@
+namespace buptime
+
+priv fn tls_hdr_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn tls_hdr_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn tls_hdr_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 4_000_000_000i64 * 1_000_000_000i64 },
+    }
+}
+
+priv fn tls_hdr_root_der() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "buptime header test root",
+        key: tls_hdr_key(1),
+        serial: tls_hdr_serial(0),
+        validity: tls_hdr_validity(),
+    })?
+}
+
+priv fn tls_hdr_has_header_end(bs: [u8]) -> bool {
+    if bs.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 < bs.len() {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tls_hdr_serve_one(listener: std.os.Fd, expected_host: str, expected_large: u64) needs { std.sys.Net, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    let .Some(conn) = conn_opt else { return }
+    let root_der: Vec<u8> = try { tls_hdr_root_der()? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let leaf_der: Vec<u8> = try {
+        tls.cert_leaf_p256("127.0.0.1", tls_hdr_validity(), root_der.view_of(), tls_hdr_key(1), tls_hdr_key(2), tls_hdr_serial(5))?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let chain: Vec<u8> = tls.cert_pem(leaf_der.view_of())
+    let root_pem: Vec<u8> = tls.cert_pem(root_der.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem: Vec<u8> = try { tls.p256_pkcs8_pem(tls_hdr_key(2))? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), ["localhost".clone()])?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let srv: tls.TlsServer = try {
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1".clone()] })?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let seed: [u8; 32] = tls_hdr_key(7)
+    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move conn, seed)
+    srv.close()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
+        if std.sys.Clock.now() >= deadline {
+            cur.close()
+            return
+        }
+        let drive: tls.io.Drive = try {
+            cur.advance()?
+        } catch {
+            err => {
+                return
+            },
+        }
+        match drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            }
+        }
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    while !tls_hdr_has_header_end(rx.view_of()) {
+        if std.sys.Clock.now() >= deadline {
+            stream.close()
+            return
+        }
+        tmp.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.read(mut tmp)
+        stream = next
+        match flow {
+            .Moved { .. } => {
+                rx.push_bytes(tmp.view_of())
+                if rx.len() > 131072u64 {
+                    stream.close()
+                    return
+                }
+            }
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ended => break,
+            .Failed { error: _ } => {
+                stream.close()
+                return
+            }
+        }
+    }
+    let req: str = std.text.from_utf8_lossy(rx.view_of())
+    let host_count: i64 = 0i64
+    let host_val: str = "".clone()
+    let large_count: u64 = 0u64
+    let large_value_ok: bool = true
+    for line in req.lines() {
+        let trimmed: str = line.trim().clone()
+        let lower: str = std.text.lower(trimmed.clone())
+        if lower.starts_with("host:") {
+            host_count += 1i64
+            host_val = trimmed[5u64..trimmed.len()].trim().clone()
+        } else if lower.starts_with("x-large-") {
+            large_count += 1u64
+            let colon_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { _ => .None }
+            let .Some(colon) = colon_opt else { large_value_ok = false; continue }
+            let val_len: u64 = trimmed.len() - colon - 1u64
+            if val_len < 3000u64 { large_value_ok = false }
+        }
+    }
+    let ok: bool = host_count == 1i64 && host_val == expected_host.clone()
+        && large_count == expected_large && large_value_ok
+        && req.len > 16384u64
+        && req.starts_with("GET /tls-echo?x=1 HTTP/1.1\r\n")
+    let body: str = if ok { "tls-wire-ok".clone() } else { "tls-wire-bad".clone() }
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.len)
+    tx.push_str(resp)
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.write(tx.view_range(sent, tx.len()))
+        stream = next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 { stream.close(); return }
+                sent += n
+                let flushing: bool = true
+                while flushing {
+                    match stream.flush() {
+                        .Done => flushing = false,
+                        .Pending => std.sys.Clock.sleep(std.time.millis(1)),
+                        .Failed { error: _ } => {
+                            stream.close()
+                            return
+                        }
+                    }
+                }
+            }
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ended => {
+                stream.close()
+                return
+            }
+            .Failed { error: _ } => {
+                stream.close()
+                return
+            }
+        }
+    }
+    stream.close()
+}
+
+test "probe_http HTTPS Host override trusts injected root and sends large headers" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Test,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let root_der: Vec<u8> = tls_hdr_root_der()?
+        let root_pem: Vec<u8> = tls.cert_pem(root_der.view_of())
+        std.sys.TlsRoots.Test.set_pem(root_pem.view_of())
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let expected_host: str = "virtual.example.test:${port}"
+        let m: MonitorRow = blank_monitor()
+        m.kind = "https".clone()
+        m.target = "https://127.0.0.1:${port}/tls-echo?x=1"
+        m.timeout_ms = 5000i64
+        m.keyword = "tls-wire-ok".clone()
+        let hdrs: Vec<RequestHeader> = Vec.new()
+        hdrs.push(RequestHeader { name: "Host".clone(), value: expected_host.clone() })
+        let big: str = "".clone()
+        for _ in 0..3000u64 { big.push("A") }
+        for i in 0..8u64 {
+            hdrs.push(RequestHeader { name: "X-Large-${i}", value: big.clone() })
+        }
+        m.headers = serialize_request_headers(hdrs)
+        let res: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                tls_hdr_serve_one(listener, expected_host.clone(), 8u64)
+            }
+            let r: ProbeResult = probe_http(m)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert res.ok
+        assert res.status_code == 200i64
+    }
+}

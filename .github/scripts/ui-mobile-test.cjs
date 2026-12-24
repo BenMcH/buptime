@@ -279,6 +279,84 @@ async function apiCall(page, method, path, body) {
     assert(doubleCount === 1, 'rapid double submit should issue one request, got ' + doubleCount);
     await page.unroute('**/api/monitors', doubleHandler);
 
+    // Mobile request-header rows: add, edit, remove, responsive layout and API persistence.
+    const headerName = 'UI Headers ' + stamp;
+    await page.click('#add-monitor-btn');
+    await page.waitForSelector('#monitor-form');
+    await page.fill('#mf-name', headerName);
+    await page.fill('#mf-target', base + '/api/health');
+    assert(await page.locator('#mf-headers .header-row').count() === 0, 'new HTTP monitor should start with no header rows');
+    await page.click('#mf-add-header');
+    await page.click('#mf-add-header');
+    assert(await page.locator('#mf-headers .header-row').count() === 2, 'Add header should append rows');
+    let headerRows = page.locator('#mf-headers .header-row');
+    await headerRows.nth(0).locator('.mf-header-name').fill('Host');
+    await headerRows.nth(0).locator('.mf-header-value').fill('virtual.example.test');
+    await headerRows.nth(1).locator('.mf-header-name').fill('X-Api-Key');
+    await headerRows.nth(1).locator('.mf-header-value').fill('ui-secret-' + stamp);
+    const headerLayout = await page.evaluate(() => {
+      const row = document.querySelector('#mf-headers .header-row');
+      const value = row.querySelector('.mf-header-value');
+      const remove = row.querySelector('.mf-header-remove');
+      const rr = row.getBoundingClientRect();
+      const vr = value.getBoundingClientRect();
+      const br = remove.getBoundingClientRect();
+      const cs = getComputedStyle(row);
+      return {
+        display: cs.display,
+        rowRight: rr.right,
+        rowWidth: rr.width,
+        valueWidth: vr.width,
+        removeHeight: br.height,
+        valueRow: getComputedStyle(value).gridRowStart,
+        viewport: window.innerWidth,
+      };
+    });
+    assert(headerLayout.display === 'grid', 'header rows should use a grid layout');
+    assert(headerLayout.rowRight <= headerLayout.viewport + 1 && headerLayout.rowWidth > 0, 'header rows should fit the mobile viewport');
+    assert(headerLayout.valueWidth > 150, 'header value input should remain usable on mobile');
+    assert(headerLayout.removeHeight >= 40, 'header remove button should be touch friendly');
+    assert(headerLayout.valueRow === '2', 'mobile header value should stack onto the second row');
+    await headerRows.nth(1).locator('.mf-header-remove').click();
+    assert(await page.locator('#mf-headers .header-row').count() === 1, 'Remove header should delete the row');
+    await page.click('#mf-add-header');
+    headerRows = page.locator('#mf-headers .header-row');
+    await headerRows.nth(1).locator('.mf-header-name').fill('X-Api-Key');
+    await headerRows.nth(1).locator('.mf-header-value').fill('ui-secret-' + stamp);
+    await page.click('#monitor-form button[type=submit]');
+    await page.waitForFunction(() => location.pathname === '/monitors' && !document.querySelector('.modal'));
+    const headerList = await apiCall(page, 'GET', '/api/monitors');
+    const createdHeaderMon = ((headerList.data && headerList.data.monitors) || []).find((m) => m.name === headerName);
+    assert(createdHeaderMon, 'header monitor should be created');
+    assert(JSON.stringify(createdHeaderMon.headers) === JSON.stringify([
+      { name: 'Host', value: 'virtual.example.test' },
+      { name: 'X-Api-Key', value: 'ui-secret-' + stamp },
+    ]), 'created monitor headers should persist in order: ' + JSON.stringify(createdHeaderMon.headers));
+
+    await page.goto(base + '/monitors/' + createdHeaderMon.id + '/edit');
+    await page.waitForSelector('#monitor-form');
+    assert(await page.locator('#mf-headers .header-row').count() === 2, 'edit form should render saved header rows');
+    headerRows = page.locator('#mf-headers .header-row');
+    assert((await headerRows.nth(0).locator('.mf-header-name').inputValue()) === 'Host', 'edit form should restore Host header name');
+    assert((await headerRows.nth(0).locator('.mf-header-value').inputValue()) === 'virtual.example.test', 'edit form should restore Host header value');
+    assert((await headerRows.nth(1).locator('.mf-header-name').inputValue()) === 'X-Api-Key', 'edit form should restore secret header name');
+    await headerRows.nth(0).locator('.mf-header-value').fill('virtual2.example.test');
+    await headerRows.nth(1).locator('.mf-header-remove').click();
+    assert(await page.locator('#mf-headers .header-row').count() === 1, 'edit remove should delete the saved header row');
+    await page.click('#mf-add-header');
+    headerRows = page.locator('#mf-headers .header-row');
+    await headerRows.nth(1).locator('.mf-header-name').fill('X-Edited');
+    await headerRows.nth(1).locator('.mf-header-value').fill('yes');
+    await page.click('#monitor-form button[type=submit]');
+    await page.waitForFunction(() => !document.querySelector('.modal'));
+    const headerDetail = await apiCall(page, 'GET', '/api/monitors/' + createdHeaderMon.id);
+    assert(JSON.stringify(headerDetail.data.monitor.headers) === JSON.stringify([
+      { name: 'Host', value: 'virtual2.example.test' },
+      { name: 'X-Edited', value: 'yes' },
+    ]), 'edited monitor headers should persist changes: ' + JSON.stringify(headerDetail.data.monitor.headers));
+    await page.goto(base + '/monitors');
+    await page.waitForSelector('#add-monitor-btn');
+
     // Failed save keeps the editor and draft, re-enables submit, and retries.
     let retryAttempts = 0;
     const retryName = 'UI Retry ' + stamp;

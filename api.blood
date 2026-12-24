@@ -399,6 +399,29 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     if notes.len() > 4000 || has_control(notes) {
         fail ApiError { status: 400u16, message: "notes are too long or contain control characters" }
     }
+    let headers: str = if is_http_kind(kind.clone()) {
+        if root.get("headers") is .Some(n) {
+            if n.is_null() {
+                "[]".clone()
+            } else {
+                serialize_request_headers(parse_request_headers_node(n)?)
+            }
+        } else if is_create {
+            "[]".clone()
+        } else if is_http_kind(old.kind.clone()) {
+            old.headers.clone()
+        } else {
+            "[]".clone()
+        }
+    } else {
+        if root.get("headers") is .Some(n) && !n.is_null() {
+            let provided: Vec<RequestHeader> = parse_request_headers_node(n)?
+            if provided.len() > 0u64 {
+                fail ApiError { status: 400u16, message: "headers are only valid for HTTP(S) monitors" }
+            }
+        }
+        "[]".clone()
+    }
     let member_ids: Vec<i64> = if kind == "group" {
         let raw_ids: Vec<i64> = if root.get("member_ids") is .Some(n) {
             parse_member_ids_node(n)?
@@ -446,6 +469,7 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
         keyword,
         dns_type: if kind == "dns" { dns_type } else { "A".clone() },
         dns_server: if kind == "dns" { dns_server } else { "".clone() },
+        headers,
         notes,
         member_ids,
     }
@@ -502,7 +526,7 @@ priv fn parse_page_input(root: std.json.DocNode, old: view StatusPageRow, is_cre
 
 // ---- JSON field writers ----
 
-priv fn write_stats(mut w: std.json.Writer, st: Stats) {
+priv fn write_stats(mut w: std.json.Writer, st: view Stats) {
     w.begin_object()
     w.field_u64("up", st.up_count)
     w.field_u64("down", st.down_count)
@@ -537,6 +561,15 @@ priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) needs {
     w.field_str("keyword", m.keyword)
     w.field_str("dns_type", m.dns_type)
     w.field_str("dns_server", m.dns_server)
+    w.key("headers")
+    try {
+        w.raw(request_headers_json_for_api(m.headers.clone()))?
+    } catch {
+        _ => {
+            w.begin_array()
+            w.end_array()
+        },
+    }
     w.field_str("notes", m.notes)
     w.field_str("last_status", m.last_status)
     w.field_f64("last_latency_ms", m.last_latency_ms)
@@ -567,22 +600,15 @@ priv fn write_heartbeat_fields(mut w: std.json.Writer, h: view HeartbeatRow) {
     w.field_str("message", h.message)
 }
 
-priv fn write_monitor_stats_nested(mut w: std.json.Writer, m: view MonitorRow, now: i64) needs { sql.Db } {
-    let s24: Stats = compute_stats(m.id, now - 86_400) ?? empty_stats()
-    let s7: Stats = compute_stats(m.id, now - 7 * 86_400) ?? empty_stats()
-    let s14: Stats = compute_stats(m.id, now - 14 * 86_400) ?? empty_stats()
+priv fn write_stats_bundle_nested(mut w: std.json.Writer, b: view StatsBundle) {
     w.begin_object()
     w.key("24h")
-    write_stats(mut w, s24)
+    write_stats(mut w, b.s24)
     w.key("7d")
-    write_stats(mut w, s7)
+    write_stats(mut w, b.s7)
     w.key("14d")
-    write_stats(mut w, s14)
+    write_stats(mut w, b.s14)
     w.end_object()
-}
-
-priv fn empty_stats() -> Stats {
-    Stats { up_count: 0u64, down_count: 0u64, pending_count: 0u64, sample_count: 0u64, uptime_pct: 100.0, avg_ms: 0.0, min_ms: 0.0, max_ms: 0.0 }
 }
 
 priv fn write_channel_json(mut w: std.json.Writer, ch: view ChannelRow) {
@@ -753,6 +779,12 @@ priv fn evaluate_groups_and_notify(seed_ids: Vec<i64>, now: i64) needs { sql.Db,
 priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
     let rows: Vec<MonitorRow> = try { list_monitors()? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     let now: i64 = now_sec()
+    let ids: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(m) = rows.get_view(i) else { continue }
+        ids.push(m.id)
+    }
+    let bundles: Vec<StatsBundle> = try { stats_bundle_for_monitors(ids, now)? } catch { _ => Vec.new<StatsBundle>() }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("monitors")
@@ -762,7 +794,11 @@ priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, m
         w.begin_object()
         write_monitor_fields(mut w, m)
         w.key("stats")
-        write_monitor_stats_nested(mut w, m, now)
+        if bundles.get_view(i) is .Some(b) {
+            write_stats_bundle_nested(mut w, b)
+        } else {
+            write_stats_bundle_nested(mut w, empty_stats_bundle())
+        }
         w.end_object()
     }
     w.end_array()
@@ -776,6 +812,7 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     let .Some(m) = found else { respond_error(mut tx, 404u16, "monitor not found", date, close, mode); return }
     let now: i64 = now_sec()
     let links: str = try { monitor_channel_list_json(id)? } catch { _ => "[]" }
+    let bundle: StatsBundle = try { stats_bundle_for_monitor(id, now)? } catch { _ => empty_stats_bundle() }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("monitor")
@@ -783,7 +820,7 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     write_monitor_fields(mut w, m)
     w.end_object()
     w.key("stats")
-    write_monitor_stats_nested(mut w, m, now)
+    write_stats_bundle_nested(mut w, bundle)
     w.key("notifications")
     try { w.raw(links)? } catch { _ => { w.begin_array(); w.end_array() } }
     w.end_object()
@@ -1221,6 +1258,7 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
     }
     let ids: Vec<i64> = try { list_status_page_monitor_ids(page.id)? } catch { _ => Vec.new<i64>() }
     let now: i64 = now_sec()
+    let bundles: Vec<StatsBundle> = try { stats_bundle_for_monitors(ids.clone(), now)? } catch { _ => Vec.new<StatsBundle>() }
     let any_down: bool = false
     let any_pending: bool = false
     let w: std.json.Writer = std.json.Writer.new()
@@ -1242,9 +1280,6 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
         let .Some(m) = m_opt else { continue }
         if m.last_status == "down" { any_down = true }
         else if m.last_status != "up" { any_pending = true }
-        let s24: Stats = compute_stats(mid, now - 86_400) ?? empty_stats()
-        let s7: Stats = compute_stats(mid, now - 7 * 86_400) ?? empty_stats()
-        let s14: Stats = compute_stats(mid, now - 14 * 86_400) ?? empty_stats()
         let recent: Vec<HeartbeatRow> = try { list_heartbeats(mid, now - 7 * 86_400, 90u64)? } catch { _ => Vec.new<HeartbeatRow>() }
         w.begin_object()
         w.field_i64("id", m.id)
@@ -1269,14 +1304,11 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
         w.field_f64("latency_ms", m.last_latency_ms)
         w.field_i64("last_checked_at", m.last_checked_at)
         w.key("stats")
-        w.begin_object()
-        w.key("24h")
-        write_stats(mut w, s24)
-        w.key("7d")
-        write_stats(mut w, s7)
-        w.key("14d")
-        write_stats(mut w, s14)
-        w.end_object()
+        if bundles.get_view(i) is .Some(b) {
+            write_stats_bundle_nested(mut w, b)
+        } else {
+            write_stats_bundle_nested(mut w, empty_stats_bundle())
+        }
         w.key("bars")
         w.begin_array()
         let j: i64 = recent.len().to_i64() - 1

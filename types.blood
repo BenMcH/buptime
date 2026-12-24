@@ -1,7 +1,7 @@
 namespace buptime
 
 /// Version reported by the API and user agent.
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 /// Default heartbeat retention in days.
 pub const DEFAULT_RETENTION_DAYS: i64 = 14
@@ -26,6 +26,7 @@ pub struct MonitorRow {
     pub keyword: str
     pub dns_type: str
     pub dns_server: str
+    pub headers: str
     pub notes: str
     pub last_status: str
     pub last_latency_ms: f64
@@ -148,6 +149,7 @@ pub struct MonitorInput {
     pub keyword: str,
     pub dns_type: str,
     pub dns_server: str,
+    pub headers: str,
     pub notes: str,
     pub member_ids: Vec<i64>,
 }
@@ -201,6 +203,7 @@ pub fn blank_monitor() -> MonitorRow {
         keyword: "",
         dns_type: "A".clone(),
         dns_server: "".clone(),
+        headers: "[]".clone(),
         notes: "",
         last_status: "pending",
         last_latency_ms: 0.0,

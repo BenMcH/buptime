@@ -1,0 +1,550 @@
+namespace buptime
+
+/// Result of a custom raw HTTP/1.1 request used when a Host override is configured.
+pub struct RawHttpResponse {
+    pub ok: bool,
+    pub status_code: i64,
+    pub body: Vec<u8>,
+    pub message: str,
+}
+
+priv fn raw_fail(msg: str) -> RawHttpResponse {
+    RawHttpResponse { ok: false, status_code: 0i64, body: Vec.new<u8>(), message: msg.clone() }
+}
+
+priv fn strip_brackets(host: str) -> str {
+    let bs: [u8] = host
+    if bs.len() > 2u64 && bs[0] == 91u8 && bs[bs.len() - 1u64] == 93u8 {
+        host[1..bs.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+}
+
+priv fn wait_borrowed(bfd: std.os.BorrowedFd, events: i16, deadline_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return false }
+    let rem: u64 = deadline_ns - now
+    let ms_u: u64 = (rem + 999_999u64) / 1_000_000u64
+    let ms: i32 = if ms_u > 2_147_483u64 { 2_147_483i32 } else if ms_u == 0u64 { 1i32 } else { ms_u.to_i32() }
+    let batch: std.os.PollBatch = std.os.poll_batch_fd(bfd, events)
+    let n: i32 = try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), ms)?
+    } catch {
+        _ => return false,
+    }
+    n > 0i32
+}
+
+priv fn resolve_target_addrs(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Dns } {
+    let clean: str = strip_brackets(host)
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(clean.clone(), port)?)
+    } catch {
+        _ => .None,
+    }
+    if direct is .Some(addr) {
+        let one: Vec<std.sys.SocketAddr> = Vec.new()
+        one.push(addr)
+        return .Some(one)
+    }
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(clean.clone())?
+    } catch {
+        _ => return .None,
+    }
+    let out: Vec<std.sys.SocketAddr> = Vec.new()
+    for a in resolved {
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(a.clone(), port)?)
+        } catch {
+            _ => .None,
+        }
+        if parsed is .Some(addr) { out.push(addr) }
+    }
+    if out.len() == 0u64 { .None } else { .Some(out) }
+}
+
+priv fn connect_target(addrs: Vec<std.sys.SocketAddr>, deadline_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for addr in addrs {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return .None }
+        let rem_ms: u64 = (deadline_ns - now) / 1_000_000u64
+        let ts: std.os.Timespec = std.os.Timespec {
+            sec: if rem_ms / 1000u64 < 1u64 { 1i64 } else { (rem_ms / 1000u64).to_i64() },
+            nsec: ((rem_ms % 1000u64) * 1_000_000u64).to_i64(),
+        }
+        try {
+            let fd: std.os.Fd = std.sys.Net.connect(addr, Option.Some(ts))?
+            return .Some(fd)
+        } catch {
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn find_crlf(bs: [u8], from: u64) -> Option<u64> {
+    if from >= bs.len() { return .None }
+    let i: u64 = from
+    while i + 1u64 < bs.len() {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_head_end(bs: [u8]) -> Option<u64> {
+    if bs.len() < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < bs.len() {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_status_code(raw: [u8]) -> Option<i64> {
+    let line_end_opt: Option<u64> = find_crlf(raw, 0u64)
+    let .Some(line_end) = line_end_opt else { return .None }
+    if line_end < 12u64 { return .None }
+    if !(raw[0] == 72u8 && raw[1] == 84u8 && raw[2] == 84u8 && raw[3] == 80u8 && raw[4] == 47u8 && raw[5] == 49u8) {
+        return .None
+    }
+    let space_opt: Option<u64> = .None
+    for i in 0..line_end {
+        if raw[i] == 32u8 {
+            space_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(space) = space_opt else { return .None }
+    if space + 3u64 >= line_end + 1u64 { return .None }
+    let code: i64 = 0i64
+    for i in 0..3u64 {
+        let b: u8 = raw[space + 1u64 + i]
+        if b < 48u8 || b > 57u8 { return .None }
+        code = code * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(code)
+}
+
+priv fn find_response_header(raw: [u8], head_end: u64, want_lower: str) -> Option<str> {
+    let first_end_opt: Option<u64> = find_crlf(raw, 0u64)
+    let .Some(first_end) = first_end_opt else { return .None }
+    let pos: u64 = first_end + 2u64
+    while pos + 1u64 < head_end {
+        let eol_opt: Option<u64> = find_crlf(raw, pos)
+        let .Some(eol) = eol_opt else { return .None }
+        if eol >= head_end { return .None }
+        if eol == pos { return .None }
+        let line: str = std.text.from_utf8_lossy(raw[pos..eol])
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { _ => .None }
+        if colon_opt is .Some(colon) {
+            let name: str = std.text.lower(line[0..colon].trim().clone())
+            if name == want_lower {
+                return .Some(line[colon + 1u64..line.len()].trim().clone())
+            }
+        }
+        pos = eol + 2u64
+    }
+    .None
+}
+
+priv fn parse_u64_decimal(s: str) -> Option<u64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 || t.len() > 12u64 { return .None }
+    let bs: [u8] = t
+    let v: u64 = 0u64
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u64()) }
+    .None
+}
+
+priv fn decode_chunked(raw: [u8], start: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = start
+    while true {
+        let line_end_opt: Option<u64> = find_crlf(raw, pos)
+        let .Some(line_end) = line_end_opt else { return .None }
+        if line_end == pos { return .None }
+        let size: u64 = 0u64
+        let digits: u64 = 0u64
+        let p: u64 = pos
+        while p < line_end {
+            let b: u8 = raw[p]
+            if b == 59u8 || b == 32u8 || b == 9u8 { break }
+            if hex_digit(b) is .Some(d) {
+                size = size * 16u64 + d
+                digits += 1u64
+                if size > 2_000_000u64 { return .None }
+            } else {
+                return .None
+            }
+            p += 1u64
+        }
+        if digits == 0u64 { return .None }
+        pos = line_end + 2u64
+        if size == 0u64 {
+            while true {
+                let trailer_end_opt: Option<u64> = find_crlf(raw, pos)
+                let .Some(trailer_end) = trailer_end_opt else { return .None }
+                if trailer_end == pos { return .Some(out) }
+                pos = trailer_end + 2u64
+            }
+        }
+        if pos + size + 2u64 > raw.len() { return .None }
+        out.push_bytes(raw[pos..pos + size])
+        pos += size
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 { return .None }
+        pos += 2u64
+    }
+    .None
+}
+
+priv fn response_complete(raw: [u8], head_only: bool) -> bool {
+    let head_end_opt: Option<u64> = find_head_end(raw)
+    let .Some(head_end) = head_end_opt else { return false }
+    let code_opt: Option<i64> = parse_status_code(raw)
+    let .Some(code) = code_opt else { return false }
+    if head_only || code == 204i64 || code == 304i64 || (code >= 100i64 && code < 200i64) {
+        return true
+    }
+    let te_opt: Option<str> = find_response_header(raw, head_end, "transfer-encoding".clone())
+    if te_opt is .Some(te) && std.text.contains(std.text.lower(te), "chunked") {
+        return decode_chunked(raw, head_end) is .Some
+    }
+    let cl_opt: Option<str> = find_response_header(raw, head_end, "content-length".clone())
+    if cl_opt is .Some(cl) && parse_u64_decimal(cl) is .Some(clen) {
+        return raw.len() >= head_end + clen
+    }
+    false
+}
+
+priv fn parse_probe_response(raw: [u8], head_only: bool) -> Option<(i64, Vec<u8>)> {
+    let head_end_opt: Option<u64> = find_head_end(raw)
+    let .Some(head_end) = head_end_opt else { return .None }
+    let code_opt: Option<i64> = parse_status_code(raw)
+    let .Some(code) = code_opt else { return .None }
+    let body: Vec<u8> = Vec.new()
+    if head_only || code == 204i64 || code == 304i64 || (code >= 100i64 && code < 200i64) {
+        return .Some((code, body))
+    }
+    let te_opt: Option<str> = find_response_header(raw, head_end, "transfer-encoding".clone())
+    if te_opt is .Some(te) && std.text.contains(std.text.lower(te.clone()), "chunked") {
+        let .Some(decoded) = decode_chunked(raw, head_end) else { return .None }
+        return .Some((code, decoded))
+    }
+    let cl_opt: Option<str> = find_response_header(raw, head_end, "content-length".clone())
+    if cl_opt is .Some(cl) {
+        let .Some(clen) = parse_u64_decimal(cl) else { return .None }
+        if clen > 1_048_576u64 { return .None }
+        if raw.len() < head_end + clen { return .None }
+        body.push_bytes(raw[head_end..head_end + clen])
+        return .Some((code, body))
+    }
+    body.push_bytes(raw[head_end..raw.len()])
+    .Some((code, body))
+}
+
+priv fn build_custom_request(
+    method: str,
+    target: str,
+    host_override: str,
+    headers: Vec<RequestHeader>,
+) -> str {
+    let m: str = if method == "HEAD" || method == "POST" || method == "PUT" { method } else { "GET" }
+    let out: str = "".clone()
+    out.push(m)
+    out.push(" ")
+    out.push(target)
+    out.push(" HTTP/1.1\r\nHost: ")
+    out.push(host_override)
+    out.push("\r\nUser-Agent: buptime\r\nAccept: */*\r\nConnection: close\r\n")
+    for h in headers {
+        if is_host_header_name(h.name.clone()) { continue }
+        out.push(h.name)
+        out.push(": ")
+        out.push(h.value)
+        out.push("\r\n")
+    }
+    if m == "POST" || m == "PUT" {
+        out.push("Content-Length: 0\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+priv fn send_plain(fd: std.os.Fd, tx: std.bytes.Bytes, deadline_ns: u64) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let off: u64 = 0u64
+    while off < tx.len() {
+        let sent_opt: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, tx, off)?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.WouldBlock { .None } else { return false },
+        }
+        if sent_opt is .Some(n) {
+            if n == 0u64 { return false }
+            off += n
+        } else {
+            if !wait_borrowed(fd.borrow(), std.os.POLLOUT, deadline_ns) { return false }
+        }
+    }
+    true
+}
+
+priv fn recv_plain(fd: std.os.Fd, deadline_ns: u64, head_only: bool) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    while true {
+        if response_complete(rx.view_of(), head_only) { return .Some(rx) }
+        if !wait_borrowed(fd.borrow(), std.os.POLLIN, deadline_ns) { return .None }
+        chunk.clear()
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut chunk, 16384u64)?)
+        } catch {
+            err => if err.kind is std.sys.IoKind.WouldBlock { .None } else { return .None },
+        }
+        if got is .Some(n) {
+            if n == 0u64 { return .Some(rx) }
+            rx.push_bytes(chunk.view_of())
+            if rx.len() > 1_100_000u64 { return .None }
+        }
+    }
+    .None
+}
+
+/// Send one HTTP/1.1 probe with a Host header override. Connection and TLS are still to the URL host.
+pub fn raw_http_probe(
+    url: str,
+    host_override: str,
+    headers: Vec<RequestHeader>,
+    method: str,
+    timeout_ms: i64,
+) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    if !valid_host_header_value(host_override.clone()) {
+        return raw_fail("invalid Host header")
+    }
+    // Reject any unsafe stored header before placing it on the wire.
+    let host_seen: bool = false
+    for h in headers {
+        if !valid_request_header_name(h.name.clone()) || !valid_request_header_value(h.value.clone()) {
+            return raw_fail("invalid request header")
+        }
+        if is_forbidden_request_header_name(h.name.clone()) {
+            return raw_fail("invalid request header")
+        }
+        if is_host_header_name(h.name.clone()) {
+            if host_seen { return raw_fail("invalid request header") }
+            host_seen = true
+        }
+    }
+    let parsed_http: Option<http.Url> = try { .Some(http.parse_url(url.clone())?) } catch { _ => .None }
+    if parsed_http is .None { return raw_fail("invalid URL") }
+    let parsed_url: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }
+    let .Some(u) = parsed_url else { return raw_fail("invalid URL") }
+    let is_https: bool = u.scheme == "https"
+    if !is_https && u.scheme != "http" { return raw_fail("invalid URL") }
+    if u.host.len() == 0u64 || u.userinfo.len() > 0u64 { return raw_fail("invalid URL") }
+    let port: u16 = if u.port is .Some(p) { p } else if is_https { 443u16 } else { 80u16 }
+    let path: str = if u.path.len() == 0u64 { "/".clone() } else { u.path.clone() }
+    let target: str = if u.query is .Some(q) { "${path}?${q}" } else { path }
+    let host: str = u.host.clone()
+    let ms: i64 = if timeout_ms > 0i64 { timeout_ms } else { 10_000i64 }
+    let deadline_ns: u64 = std.sys.Clock.now() + ms.to_u64() * 1_000_000u64
+    let request_head: str = build_custom_request(method.clone(), target, host_override, headers)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(request_head.len)
+    tx.push_str(request_head)
+    let addrs_opt: Option<Vec<std.sys.SocketAddr>> = resolve_target_addrs(host.clone(), port)
+    let .Some(addrs) = addrs_opt else { return raw_fail("DNS lookup failed") }
+    let fd_opt: Option<std.os.Fd> = connect_target(addrs, deadline_ns)
+    let .Some(fd) = fd_opt else { return raw_fail("connection failed") }
+    let nonblock_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nonblock_ok {
+        std.sys.Net.close_quiet(move fd)
+        return raw_fail("connection failed")
+    }
+    let head_only: bool = method == "HEAD"
+    if !is_https {
+        let sent: bool = send_plain(fd, tx, deadline_ns)
+        if !sent {
+            std.sys.Net.close_quiet(move fd)
+            return raw_fail("request timed out")
+        }
+        let rx_opt: Option<std.bytes.Bytes> = recv_plain(fd, deadline_ns, head_only)
+        std.sys.Net.close_quiet(move fd)
+        let .Some(rx) = rx_opt else { return raw_fail("request timed out") }
+        let parsed_opt: Option<(i64, Vec<u8>)> = parse_probe_response(rx.view_of(), head_only)
+        let .Some((code, body)) = parsed_opt else { return raw_fail("invalid HTTP response") }
+        return RawHttpResponse { ok: true, status_code: code, body, message: "" }
+    }
+    // HTTPS: TLS is still negotiated/verified against the URL host, never the Host override.
+    let roots: tls.TrustStore = try {
+        tls.TrustStore.system()?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return raw_fail("TLS error")
+        },
+    }
+    let server_name: tls.ServerName = try {
+        tls.ServerName.parse(host.clone())?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return raw_fail("TLS error")
+        },
+    }
+    let seed_vec: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return raw_fail("TLS error")
+        },
+    }
+    let seed_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move seed_vec)
+    if seed_buf.len() != 32u64 {
+        std.sys.Net.close_quiet(move fd)
+        return raw_fail("TLS error")
+    }
+    let seed: [u8; 32] = tls.array32(seed_buf.view_of())
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: server_name,
+        roots: roots,
+        alpn: ["http/1.1".clone()],
+    }
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
+        if std.sys.Clock.now() >= deadline_ns {
+            cur.close()
+            return raw_fail("request timed out")
+        }
+        let drive: tls.io.Drive = try {
+            cur.advance()?
+        } catch {
+            _ => return raw_fail("TLS error"),
+        }
+        match drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                let events: i16 = if next.wants_write() { std.os.POLLOUT } else { std.os.POLLIN }
+                if !wait_borrowed(next.borrow_fd(), events, deadline_ns) {
+                    next.close()
+                    return raw_fail("request timed out")
+                }
+                continue(next)
+            }
+        }
+    }
+    let sent_bytes: u64 = 0u64
+    while sent_bytes < tx.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            stream.close()
+            return raw_fail("request timed out")
+        }
+        let remaining: [u8] = tx.view_range(sent_bytes, tx.len())
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.write(remaining)
+        stream = next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 || n > remaining.len {
+                    stream.close()
+                    return raw_fail("connection failed")
+                }
+                sent_bytes += n
+                // Drain queued ciphertext; Stream.write may buffer more TLS records than one
+                // socket write, especially for >16 KiB custom headers.
+                let flushing: bool = true
+                while flushing {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        stream.close()
+                        return raw_fail("request timed out")
+                    }
+                    match stream.flush() {
+                        .Done => flushing = false,
+                        .Pending => {
+                            if !wait_borrowed(stream.borrow_fd(), std.os.POLLOUT, deadline_ns) {
+                                stream.close()
+                                return raw_fail("request timed out")
+                            }
+                        }
+                        .Failed { error: _ } => {
+                            stream.close()
+                            return raw_fail("connection failed")
+                        }
+                    }
+                }
+            }
+            .Blocked => {
+                if !wait_borrowed(stream.borrow_fd(), std.os.POLLOUT, deadline_ns) {
+                    stream.close()
+                    return raw_fail("request timed out")
+                }
+            }
+            .Ended => {
+                stream.close()
+                return raw_fail("connection failed")
+            }
+            .Failed { error: _ } => {
+                stream.close()
+                return raw_fail("connection failed")
+            }
+        }
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let plain_tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    while true {
+        if response_complete(rx.view_of(), head_only) { break }
+        if std.sys.Clock.now() >= deadline_ns {
+            stream.close()
+            return raw_fail("request timed out")
+        }
+        plain_tmp.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.read(mut plain_tmp)
+        stream = next
+        match flow {
+            .Moved { .. } => {
+                rx.push_bytes(plain_tmp.view_of())
+                if rx.len() > 1_100_000u64 {
+                    stream.close()
+                    return raw_fail("response too large")
+                }
+            }
+            .Blocked => {
+                let events: i16 = if stream.wants_write() { std.os.POLLOUT } else { std.os.POLLIN }
+                if !wait_borrowed(stream.borrow_fd(), events, deadline_ns) {
+                    stream.close()
+                    return raw_fail("request timed out")
+                }
+            }
+            .Ended => break,
+            .Failed { error: _ } => {
+                if response_complete(rx.view_of(), head_only) { break }
+                stream.close()
+                return raw_fail("TLS error")
+            }
+        }
+    }
+    stream.close()
+    let parsed_opt: Option<(i64, Vec<u8>)> = parse_probe_response(rx.view_of(), head_only)
+    let .Some((code, body)) = parsed_opt else { return raw_fail("invalid HTTP response") }
+    RawHttpResponse { ok: true, status_code: code, body, message: "" }
+}
