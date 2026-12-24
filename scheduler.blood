@@ -42,6 +42,24 @@ priv fn prune_once(retention_default: i64) needs { sql.Db, std.sys.Clock, std.sy
     }
 }
 
+priv fn propagate_group_ancestors(monitor_id: i64, now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } {
+    let results: Vec<GroupEvalResult> = try {
+        evaluate_group_ancestors(monitor_id, now)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: failed to propagate group state from monitor ${monitor_id}: ${std.text.show(err)}")
+            Vec.new<GroupEvalResult>()
+        },
+    }
+    for i in 0..results.len() {
+        let .Some(ge) = results.get_view(i) else { continue }
+        if ge.event.len() > 0 {
+            std.sys.Stdio.eprintln("buptime: group ${ge.monitor.id} (${ge.monitor.name}) -> ${ge.monitor.last_status}")
+            dispatch_group_result(ge)
+        }
+    }
+}
+
 pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -75,6 +93,27 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
                     }
                     for i in 0..due.len() {
                         let .Some(m) = due.get_view(i) else { continue }
+                        if m.kind == "group" {
+                            let finished: i64 = now_sec()
+                            let eval_opt: Option<GroupEvalResult> = try {
+                                evaluate_group_monitor(m.id, finished)?
+                            } catch {
+                                err => {
+                                    std.sys.Stdio.eprintln("buptime: failed to aggregate group ${m.id}: ${std.text.show(err)}")
+                                    .None
+                                },
+                            }
+                            if eval_opt is .Some(ge) {
+                                if ge.event.len() > 0 {
+                                    std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
+                                    dispatch_group_result(ge)
+                                }
+                                if ge.changed {
+                                    propagate_group_ancestors(m.id, finished)
+                                }
+                            }
+                            continue
+                        }
                         let res: ProbeResult = probe_monitor(m)
                         let finished: i64 = now_sec()
                         let prev_status: str = m.last_status.clone()
@@ -111,6 +150,9 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
                             }
                             std.sys.Stdio.eprintln("buptime: monitor ${m.id} (${m.name}) -> ${new_status}")
                             dispatch_monitor_event(m.id, m.name.clone(), event, new_status.clone(), alert_msg, res.latency_ms)
+                        }
+                        if new_status != prev_status {
+                            propagate_group_ancestors(m.id, finished)
                         }
                     }
                     let now_after: i64 = now_sec()

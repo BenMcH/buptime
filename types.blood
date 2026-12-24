@@ -1,7 +1,7 @@
 namespace buptime
 
 /// Version reported by the API and user agent.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// Default heartbeat retention in days.
 pub const DEFAULT_RETENTION_DAYS: i64 = 14
@@ -149,6 +149,7 @@ pub struct MonitorInput {
     pub dns_type: str,
     pub dns_server: str,
     pub notes: str,
+    pub member_ids: Vec<i64>,
 }
 
 /// A simple API error with an HTTP status code.

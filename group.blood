@@ -1,0 +1,249 @@
+namespace buptime
+
+/// Result of aggregating one group monitor from its current member states.
+pub struct GroupEvalResult {
+    pub monitor: MonitorRow,
+    pub event: str,
+    pub message: str,
+    pub latency_ms: f64,
+    pub changed: bool,
+}
+
+/// Aggregate member statuses: down if any member is down, up only when every
+/// member is up, otherwise pending/unknown. An empty group is pending.
+pub fn aggregate_group_status(statuses: Vec<str>) -> str {
+    if statuses.len() == 0u64 { return "pending".clone() }
+    let any_down: bool = false
+    let all_up: bool = true
+    for i in 0..statuses.len() {
+        let s: str = statuses.get_cloned(i) ?? "".clone()
+        if s == "down" { any_down = true }
+        if s != "up" { all_up = false }
+    }
+    if any_down { "down".clone() }
+    else if all_up { "up".clone() }
+    else { "pending".clone() }
+}
+
+/// Whether adding `member_ids` to `group_id` would introduce a membership cycle.
+pub fn group_would_cycle(group_id: i64, member_ids: Vec<i64>) -> bool needs { sql.Db } {
+    let queue: Vec<i64> = Vec.with_capacity(member_ids.len())
+    for i in 0..member_ids.len() {
+        let mid: i64 = member_ids.get_cloned(i) ?? 0i64
+        if mid == group_id { return true }
+        queue.push(mid)
+    }
+    let visited: Vec<i64> = Vec.new()
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur: i64 = queue.get_cloned(head) ?? 0i64
+        head += 1u64
+        if cur == group_id { return true }
+        let seen: bool = false
+        for i in 0..visited.len() {
+            if (visited.get_cloned(i) ?? 0i64) == cur {
+                seen = true
+            }
+        }
+        if seen { continue }
+        visited.push(cur)
+        let children: Vec<i64> = try { list_group_member_ids(cur)? } catch { _ => Vec.new<i64>() }
+        for i in 0..children.len() {
+            let child: i64 = children.get_cloned(i) ?? 0i64
+            if child == group_id { return true }
+            queue.push(child)
+        }
+    }
+    false
+}
+
+/// Aggregate existing member results into a group without probing any member.
+/// Persists a heartbeat and updates the group's state/next check time.
+pub fn evaluate_group_monitor(group_id: i64, now: i64) -> Option<GroupEvalResult> needs { sql.Db } fails { sql.Error } {
+    let .Some(group) = get_monitor(group_id)? else { return .None }
+    if group.kind != "group" { return .None }
+    let member_ids: Vec<i64> = list_group_member_ids(group_id)?
+    let statuses: Vec<str> = Vec.with_capacity(member_ids.len())
+    let down_names: str = "".clone()
+    let missing: bool = false
+    let max_latency: f64 = 0.0
+    for i in 0..member_ids.len() {
+        let mid: i64 = member_ids.get_cloned(i) ?? 0i64
+        let member_opt: Option<MonitorRow> = get_monitor(mid)?
+        if member_opt is .Some(m) {
+            statuses.push(m.last_status.clone())
+            if m.last_status == "down" {
+                if down_names.len() > 0 { down_names.push(", ") }
+                down_names.push(m.name.clone())
+            }
+            if m.last_latency_ms > max_latency { max_latency = m.last_latency_ms }
+        } else {
+            missing = true
+            statuses.push("unknown".clone())
+        }
+    }
+    let new_status: str = aggregate_group_status(statuses)
+    let message: str = if new_status == "down" {
+        if down_names.len() > 0 { "member down: ${down_names}" }
+        else { "one or more members are down".clone() }
+    } else if new_status == "pending" {
+        if member_ids.len() == 0u64 { "no group members".clone() }
+        else if missing { "group member unavailable".clone() }
+        else { "waiting for all members to be healthy".clone() }
+    } else {
+        "".clone()
+    }
+    let prev: str = group.last_status.clone()
+    let prev_failures: i64 = group.consecutive_failures
+    let new_failures: i64 = if new_status == "down" {
+        if prev_failures > 0 { prev_failures + 1 } else { 1 }
+    } else if new_status == "pending" {
+        if prev == "down" || prev_failures > 0 {
+            if prev_failures > 0 { prev_failures } else { 1 }
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    // Keep the failure marker latched across down -> pending -> down so one
+    // outage produces one down alert, and clear it only on recovery to up.
+    let event: str = if new_status == "down" && prev != "down" && prev_failures == 0 {
+        "down".clone()
+    } else if new_status == "up" && (prev == "down" || prev_failures > 0) {
+        "up".clone()
+    } else {
+        "".clone()
+    }
+    let next: i64 = next_check_at(now, group.interval_sec, group.id)
+    insert_heartbeat(group_id, now, new_status.clone(), max_latency, 0i64, message.clone())?
+    update_monitor_state(group_id, new_status.clone(), max_latency, now, new_failures, next)?
+    let fresh: Option<MonitorRow> = get_monitor(group_id)?
+    if fresh is .Some(m) {
+        .Some(GroupEvalResult {
+            monitor: m,
+            event,
+            message,
+            latency_ms: max_latency,
+            changed: new_status != prev,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Evaluate the given monitors/groups and all enabled ancestor groups, ordered
+/// child-first and visiting each group at most once. Disabled groups are
+/// skipped and act as propagation barriers; a cycle in stored data cannot
+/// cause infinite traversal.
+pub fn evaluate_group_chain(seed_ids: Vec<i64>, now: i64) -> Vec<GroupEvalResult> needs { sql.Db } fails { sql.Error } {
+    let traversal: Vec<i64> = Vec.with_capacity(seed_ids.len())
+    for i in 0..seed_ids.len() {
+        traversal.push(seed_ids.get_cloned(i) ?? 0i64)
+    }
+    let visited: Vec<i64> = Vec.new()
+    let affected: Vec<i64> = Vec.new()
+    let head: u64 = 0u64
+    while head < traversal.len() {
+        let cur: i64 = traversal.get_cloned(head) ?? 0i64
+        head += 1u64
+        if cur <= 0i64 { continue }
+        let seen: bool = false
+        for i in 0..visited.len() {
+            if (visited.get_cloned(i) ?? 0i64) == cur {
+                seen = true
+            }
+        }
+        if seen { continue }
+        visited.push(cur)
+        let m_opt: Option<MonitorRow> = get_monitor(cur)?
+        if m_opt is .Some(m) {
+            if m.kind == "group" {
+                if m.enabled == 0 { continue }
+                let already: bool = false
+                for i in 0..affected.len() {
+                    if (affected.get_cloned(i) ?? 0i64) == cur { already = true }
+                }
+                if !already { affected.push(cur) }
+            }
+            let parents: Vec<i64> = list_group_parent_ids(cur)?
+            for i in 0..parents.len() {
+                traversal.push(parents.get_cloned(i) ?? 0i64)
+            }
+        }
+    }
+
+    // Topological child-first order: a group waits for any affected member
+    // group to be evaluated first. Fall back to picking one node on corrupt
+    // cyclic data so every affected group is still visited once.
+    let remaining: Vec<i64> = Vec.with_capacity(affected.len())
+    for i in 0..affected.len() {
+        remaining.push(affected.get_cloned(i) ?? 0i64)
+    }
+    let ordered: Vec<i64> = Vec.with_capacity(affected.len())
+    while remaining.len() > 0u64 {
+        let pick_idx: i64 = -1i64
+        let scan: u64 = 0u64
+        while scan < remaining.len() && pick_idx < 0i64 {
+            let cand: i64 = remaining.get_cloned(scan) ?? 0i64
+            let members: Vec<i64> = list_group_member_ids(cand)?
+            let blocked: bool = false
+            for mi in 0..members.len() {
+                let mid: i64 = members.get_cloned(mi) ?? 0i64
+                if mid == cand { continue }
+                for rk in 0..remaining.len() {
+                    if (remaining.get_cloned(rk) ?? 0i64) == mid { blocked = true }
+                }
+            }
+            if !blocked { pick_idx = scan.to_i64() }
+            scan += 1u64
+        }
+        if pick_idx < 0i64 { pick_idx = 0i64 }
+        let chosen_idx: u64 = pick_idx.to_u64()
+        let chosen: i64 = remaining.get_cloned(chosen_idx) ?? 0i64
+        ordered.push(chosen)
+        let next_remaining: Vec<i64> = Vec.with_capacity(remaining.len() - 1u64)
+        for i in 0..remaining.len() {
+            if i == chosen_idx { continue }
+            next_remaining.push(remaining.get_cloned(i) ?? 0i64)
+        }
+        remaining = next_remaining
+    }
+
+    let results: Vec<GroupEvalResult> = Vec.new()
+    for i in 0..ordered.len() {
+        let gid: i64 = ordered.get_cloned(i) ?? 0i64
+        let m_opt: Option<MonitorRow> = get_monitor(gid)?
+        if m_opt is .Some(m) && m.kind == "group" && m.enabled != 0 {
+            let eval_opt: Option<GroupEvalResult> = evaluate_group_monitor(gid, now)?
+            if eval_opt is .Some(r) { results.push(r) }
+        }
+    }
+    results
+}
+
+/// Promptly propagate a committed monitor/group result to its enabled parent
+/// groups and ancestors, child-first, without re-evaluating the changed node.
+pub fn evaluate_group_ancestors(monitor_id: i64, now: i64) -> Vec<GroupEvalResult> needs { sql.Db } fails { sql.Error } {
+    let parents: Vec<i64> = list_group_parent_ids(monitor_id)?
+    if parents.len() == 0u64 { return Vec.new<GroupEvalResult>() }
+    evaluate_group_chain(parents, now)?
+}
+
+/// Dispatch a group transition alert to linked channels, honoring on_down/on_up.
+pub fn dispatch_group_result(res: view GroupEvalResult) needs { sql.Db, http.Client, std.sys.Clock } {
+    if res.event.len() == 0 { return }
+    let alert_msg: str = if res.event == "down" {
+        if res.message.len() > 0 { res.message.clone() } else { "group is down".clone() }
+    } else {
+        "recovered".clone()
+    }
+    dispatch_monitor_event(
+        res.monitor.id,
+        res.monitor.name.clone(),
+        res.event.clone(),
+        res.monitor.last_status.clone(),
+        alert_msg,
+        res.latency_ms,
+    )
+}

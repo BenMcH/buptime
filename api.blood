@@ -238,7 +238,33 @@ priv fn parse_id_array(node: std.json.DocNode) -> Vec<i64> fails { ApiError } {
     out
 }
 
-priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_create: bool) -> MonitorInput fails { ApiError } {
+priv fn parse_member_ids_node(node: std.json.DocNode) -> Vec<i64> fails { ApiError } {
+    if !node.is_array() {
+        fail ApiError { status: 400u16, message: "member_ids must be an array" }
+    }
+    let out: Vec<i64> = Vec.new()
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        let val: i64 = if el.as_i64() is .Some(i) {
+            i
+        } else if el.as_u64() is .Some(u) && u <= 9223372036854775807u64 {
+            u.to_i64()
+        } else {
+            fail ApiError { status: 400u16, message: "member_ids must contain integers" }
+        }
+        if val <= 0i64 {
+            fail ApiError { status: 400u16, message: "member_ids must contain positive monitor IDs" }
+        }
+        let seen: bool = false
+        for k in 0..out.len() {
+            if (out.get_cloned(k) ?? 0i64) == val { seen = true }
+        }
+        if !seen { out.push(val) }
+    }
+    out
+}
+
+priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_create: bool) -> MonitorInput needs { sql.Db } fails { ApiError } {
     let name_raw: str = if j_str(root, "name") is .Some(s) {
         s
     } else if is_create {
@@ -257,33 +283,37 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     } else {
         old.kind.clone()
     }
-    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" || kind_raw == "ping" || kind_raw == "dns" {
+    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" || kind_raw == "ping" || kind_raw == "dns" || kind_raw == "group" {
         kind_raw
     } else {
-        fail ApiError { status: 400u16, message: "kind must be http, https, tcp, ping or dns" }
+        fail ApiError { status: 400u16, message: "kind must be http, https, tcp, ping, dns or group" }
     }
-    let target_raw: str = if j_str(root, "target") is .Some(s) {
-        s.trim().clone()
-    } else if is_create {
-        fail ApiError { status: 400u16, message: "target is required" }
+    let target: str = if kind == "group" {
+        "".clone()
     } else {
-        old.target.clone()
-    }
-    if target_raw.len() == 0 || target_raw.len() > 2048 || has_control(target_raw) {
-        fail ApiError { status: 400u16, message: "target is required and must not contain control characters" }
-    }
-    let target: str = if is_http_kind(kind) {
-        if !valid_http_url(target_raw) {
-            fail ApiError { status: 400u16, message: "HTTP(S) monitor target must start with http:// or https://" }
+        let target_raw: str = if j_str(root, "target") is .Some(s) {
+            s.trim().clone()
+        } else if is_create {
+            fail ApiError { status: 400u16, message: "target is required" }
+        } else {
+            old.target.clone()
         }
-        target_raw
-    } else if kind == "ping" || kind == "dns" {
-        if target_raw.len() > 253 || target_raw.starts_with("-") || target_raw.contains("/") || target_raw.contains(" ") || target_raw.contains("\t") {
-            fail ApiError { status: 400u16, message: "${kind} monitor target must be a hostname or IP address" }
+        if target_raw.len() == 0 || target_raw.len() > 2048 || has_control(target_raw) {
+            fail ApiError { status: 400u16, message: "target is required and must not contain control characters" }
         }
-        target_raw
-    } else {
-        target_raw
+        if is_http_kind(kind) {
+            if !valid_http_url(target_raw) {
+                fail ApiError { status: 400u16, message: "HTTP(S) monitor target must start with http:// or https://" }
+            }
+            target_raw
+        } else if kind == "ping" || kind == "dns" {
+            if target_raw.len() > 253 || target_raw.starts_with("-") || target_raw.contains("/") || target_raw.contains(" ") || target_raw.contains("\t") {
+                fail ApiError { status: 400u16, message: "${kind} monitor target must be a hostname or IP address" }
+            }
+            target_raw
+        } else {
+            target_raw
+        }
     }
     let port: i64 = if root.get("port") is .Some(v) {
         if v.is_null() { 0i64 } else { j_i64(root, "port") ?? (fail ApiError { status: 400u16, message: "port must be an integer" }) }
@@ -369,6 +399,39 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     if notes.len() > 4000 || has_control(notes) {
         fail ApiError { status: 400u16, message: "notes are too long or contain control characters" }
     }
+    let member_ids: Vec<i64> = if kind == "group" {
+        let raw_ids: Vec<i64> = if root.get("member_ids") is .Some(n) {
+            parse_member_ids_node(n)?
+        } else if is_create {
+            Vec.new<i64>()
+        } else if old.kind == "group" {
+            try { list_group_member_ids(old.id)? } catch { _ => Vec.new<i64>() }
+        } else {
+            Vec.new<i64>()
+        }
+        for i in 0..raw_ids.len() {
+            let mid: i64 = raw_ids.get_cloned(i) ?? 0i64
+            if mid <= 0i64 {
+                fail ApiError { status: 400u16, message: "member_ids must contain positive monitor IDs" }
+            }
+            let existing: Option<MonitorRow> = try { get_monitor(mid)? } catch { _ => .None }
+            if existing is .None {
+                fail ApiError { status: 400u16, message: "member_ids contains unknown monitor: ${mid}" }
+            }
+        }
+        if !is_create && old.id > 0i64 && group_would_cycle(old.id, raw_ids.clone()) {
+            fail ApiError { status: 400u16, message: "group membership would create a cycle" }
+        }
+        raw_ids
+    } else {
+        if root.get("member_ids") is .Some(n) {
+            let ids: Vec<i64> = parse_member_ids_node(n)?
+            if ids.len() > 0u64 {
+                fail ApiError { status: 400u16, message: "member_ids is only valid for group monitors" }
+            }
+        }
+        Vec.new<i64>()
+    }
     MonitorInput {
         name,
         kind: kind.clone(),
@@ -384,6 +447,7 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
         dns_type: if kind == "dns" { dns_type } else { "A".clone() },
         dns_server: if kind == "dns" { dns_server } else { "".clone() },
         notes,
+        member_ids,
     }
 }
 
@@ -458,7 +522,7 @@ priv fn stats_range_hours(range: str) -> i64 {
     else { 24i64 }
 }
 
-priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) {
+priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) needs { sql.Db } {
     w.field_i64("id", m.id)
     w.field_str("name", m.name)
     w.field_str("kind", m.kind)
@@ -481,6 +545,17 @@ priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) {
     w.field_i64("next_check_at", m.next_check_at)
     w.field_i64("created_at", m.created_at)
     w.field_i64("updated_at", m.updated_at)
+    let member_ids: Vec<i64> = if m.kind == "group" {
+        try { list_group_member_ids(m.id)? } catch { _ => Vec.new<i64>() }
+    } else {
+        Vec.new<i64>()
+    }
+    w.key("member_ids")
+    w.begin_array()
+    for i in 0..member_ids.len() {
+        w.i64(member_ids.get_cloned(i) ?? 0i64)
+    }
+    w.end_array()
 }
 
 priv fn write_heartbeat_fields(mut w: std.json.Writer, h: view HeartbeatRow) {
@@ -663,6 +738,18 @@ priv fn handle_logout(rx: [u8], head: http.RequestHead, date: [u8], close: bool,
 
 // ---- monitors API ----
 
+priv fn evaluate_groups_and_notify(seed_ids: Vec<i64>, now: i64) needs { sql.Db, http.Client, std.sys.Clock } {
+    let results: Vec<GroupEvalResult> = try {
+        evaluate_group_chain(seed_ids, now)?
+    } catch {
+        _ => Vec.new<GroupEvalResult>()
+    }
+    for i in 0..results.len() {
+        let .Some(r) = results.get_view(i) else { continue }
+        dispatch_group_result(r)
+    }
+}
+
 priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
     let rows: Vec<MonitorRow> = try { list_monitors()? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     let now: i64 = now_sec()
@@ -703,14 +790,22 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
 }
 
-priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
     let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
     let root = doc.root()
     let blank: MonitorRow = blank_monitor()
     let input: MonitorInput = try { parse_monitor_input(root, blank, true)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
     let now: i64 = now_sec()
     let next: i64 = initial_check_at(now, input.interval_sec, now)
-    let row: MonitorRow = try { insert_monitor(input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let inserted: MonitorRow = try { insert_monitor(input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let row: MonitorRow = if inserted.kind == "group" && inserted.enabled != 0 {
+        let seeds: Vec<i64> = Vec.new()
+        seeds.push(inserted.id)
+        evaluate_groups_and_notify(seeds, now)
+        if (try { get_monitor(inserted.id)? } catch { _ => .None }) is .Some(fresh) { fresh } else { inserted }
+    } else {
+        inserted
+    }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("monitor")
@@ -721,7 +816,7 @@ priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close
     respond_json(mut tx, 201u16, w.finish(), "", date, close, mode)
 }
 
-priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
     let existing: Option<MonitorRow> = try { get_monitor(id)? } catch { _ => .None }
     let .Some(old) = existing else { respond_error(mut tx, 404u16, "monitor not found", date, close, mode); return }
     let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
@@ -731,11 +826,29 @@ priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u
     let next: i64 = next_check_at(now, input.interval_sec, id)
     let updated: Option<MonitorRow> = try { update_monitor(id, input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     if updated is .Some(row) {
+        let final_row: MonitorRow = if row.kind == "group" {
+            if row.enabled != 0 {
+                let seeds: Vec<i64> = Vec.new()
+                seeds.push(id)
+                evaluate_groups_and_notify(seeds, now)
+                if (try { get_monitor(id)? } catch { _ => .None }) is .Some(fresh) { fresh } else { row }
+            } else {
+                row
+            }
+        } else {
+            if old.kind == "group" && old.enabled != 0 {
+                let parents: Vec<i64> = try { list_group_parent_ids(id)? } catch { _ => Vec.new<i64>() }
+                if parents.len() > 0u64 {
+                    evaluate_groups_and_notify(parents, now)
+                }
+            }
+            row
+        }
         let w: std.json.Writer = std.json.Writer.new()
         w.begin_object()
         w.key("monitor")
         w.begin_object()
-        write_monitor_fields(mut w, row)
+        write_monitor_fields(mut w, final_row)
         w.end_object()
         w.end_object()
         respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
@@ -744,11 +857,16 @@ priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u
     }
 }
 
-priv fn handle_monitor_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db } {
+priv fn handle_monitor_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
+    let parent_ids: Vec<i64> = try { list_group_parent_ids(id)? } catch { _ => Vec.new<i64>() }
     let n: i64 = try { delete_monitor(id)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     if n == 0 {
         respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
     } else {
+        if parent_ids.len() > 0u64 {
+            let now: i64 = now_sec()
+            evaluate_groups_and_notify(parent_ids, now)
+        }
         respond_empty(mut tx, 204u16, "", date, close)
     }
 }
@@ -1136,6 +1254,17 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
         w.field_i64("port", m.port)
         w.field_str("dns_type", m.dns_type)
         w.field_str("dns_server", m.dns_server)
+        let public_members: Vec<i64> = if m.kind == "group" {
+            try { list_group_member_ids(m.id)? } catch { _ => Vec.new<i64>() }
+        } else {
+            Vec.new<i64>()
+        }
+        w.key("member_ids")
+        w.begin_array()
+        for k in 0..public_members.len() {
+            w.i64(public_members.get_cloned(k) ?? 0i64)
+        }
+        w.end_array()
         w.field_str("status", m.last_status)
         w.field_f64("latency_ms", m.last_latency_ms)
         w.field_i64("last_checked_at", m.last_checked_at)
@@ -1256,7 +1385,11 @@ priv fn safe_static_name(name: str) -> bool {
 priv fn handle_static(ui_dir: str, path: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { std.sys.Fs } {
     let name: str = if path == "/" { "index.html".clone() } else if path == "/index.html" || path == "/sw.js" || path == "/manifest.webmanifest" {
         path[1..path.len()].clone()
-    } else if path.starts_with("/status/") || path.starts_with("/s/") {
+    } else if path.starts_with("/status/") || path.starts_with("/s/") ||
+        path == "/monitors" || path.starts_with("/monitors/") ||
+        path == "/notifications" || path.starts_with("/notifications/") ||
+        path == "/status-pages" || path.starts_with("/status-pages/") ||
+        path == "/settings" || path.starts_with("/settings/") {
         "index.html".clone()
     } else {
         path[1..path.len()].clone()

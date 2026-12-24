@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS monitors (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_monitors_due ON monitors(enabled, next_check_at);
+CREATE TABLE IF NOT EXISTS monitor_group_members (
+  group_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  member_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (group_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_monitor_group_members_member ON monitor_group_members(member_id);
 CREATE TABLE IF NOT EXISTS heartbeats (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
@@ -220,6 +227,48 @@ pub fn list_due_monitors(now: i64) -> Vec<MonitorRow> needs { sql.Db } fails { s
     )?
 }
 
+pub fn list_group_member_ids(group_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<IdPosRow> = sql.query_as<IdPosRow>(
+        "SELECT member_id AS monitor_id FROM monitor_group_members WHERE group_id = ? ORDER BY position ASC, member_id ASC",
+        [sql.int(group_id)],
+    )?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        out.push(r.monitor_id)
+    }
+    out
+}
+
+pub fn list_group_parent_ids(member_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<IdPosRow> = sql.query_as<IdPosRow>(
+        "SELECT group_id AS monitor_id FROM monitor_group_members WHERE member_id = ? ORDER BY group_id ASC",
+        [sql.int(member_id)],
+    )?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        out.push(r.monitor_id)
+    }
+    out
+}
+
+pub fn set_group_member_ids(group_id: i64, member_ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(group_id)])?
+            let pos: i64 = 0
+            for mid in member_ids {
+                let _ = sql.exec(
+                    "INSERT OR IGNORE INTO monitor_group_members(group_id, member_id, position) VALUES(?,?,?)",
+                    [sql.int(group_id), sql.int(mid), sql.int(pos)],
+                )?
+                pos += 1
+            }
+        }
+    })?
+}
+
 pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> MonitorRow needs { sql.Db } fails { sql.Error } {
     let params: [sql.Val] = [
         sql.text(input.name.clone()),
@@ -244,10 +293,14 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
         sql.int(now),
         sql.int(now),
     ]
-    sql.returning_one<MonitorRow>(
+    let row: MonitorRow = sql.returning_one<MonitorRow>(
         "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
         params,
     )?
+    if input.kind == "group" {
+        set_group_member_ids(row.id, input.member_ids)?
+    }
+    row
 }
 
 pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64) -> Option<MonitorRow> needs { sql.Db } fails { sql.Error } {
@@ -270,10 +323,18 @@ pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64
         sql.int(now),
         sql.int(id),
     ]
-    sql.returning_opt<MonitorRow>(
+    let updated: Option<MonitorRow> = sql.returning_opt<MonitorRow>(
         "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, notes=?, next_check_at=?, updated_at=? WHERE id=? RETURNING ${MONITOR_COLS}",
         params,
     )?
+    if updated is .Some(_) {
+        if input.kind == "group" {
+            set_group_member_ids(id, input.member_ids)?
+        } else {
+            let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(id)])?
+        }
+    }
+    updated
 }
 
 pub fn delete_monitor(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {

@@ -12,6 +12,11 @@
     publicTimer: null,
     route: '',
     navPuddle: null,
+    modal: null,
+    modalSeq: 0,
+    routeSeq: 0,
+    scrollLockY: null,
+    routeScroll: null,
   };
 
   // ---------- escaping & formatting ----------
@@ -63,7 +68,12 @@
     if (kind === 'http' || kind === 'https') return 'HTTP' + (kind === 'https' ? 'S' : '');
     if (kind === 'ping') return 'PING';
     if (kind === 'dns') return 'DNS';
+    if (kind === 'group') return 'GROUP';
     return String(kind || '').toUpperCase();
+  }
+  function memberIds(m) {
+    if (!m || !Array.isArray(m.member_ids)) return [];
+    return m.member_ids.map(Number).filter((id) => Number.isFinite(id) && id > 0);
   }
   function monitorTarget(m) {
     if (!m) return '';
@@ -73,6 +83,10 @@
       const type = (m.dns_type || 'A').toUpperCase();
       const server = m.dns_server ? ' @ ' + m.dns_server : '';
       return 'DNS ' + type + ' ' + (m.target || '') + server;
+    }
+    if (m.kind === 'group') {
+      const ids = memberIds(m);
+      return 'Group · ' + ids.length + ' monitor' + (ids.length === 1 ? '' : 's');
     }
     return m.target || '';
   }
@@ -107,39 +121,199 @@
   }
 
   // ---------- modal ----------
-  function closeModal() { modalRoot.innerHTML = ''; }
-  function openModal(title, bodyHtml) {
+  const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function lockBodyScroll() {
+    if (state.scrollLockY !== null) return;
+    const y = window.scrollY || window.pageYOffset || 0;
+    state.scrollLockY = y;
+    document.body.style.top = '-' + y + 'px';
+    document.documentElement.classList.add('modal-open');
+    document.body.classList.add('modal-open');
+  }
+  function unlockBodyScroll() {
+    if (state.scrollLockY === null) return;
+    const y = state.scrollLockY;
+    state.scrollLockY = null;
+    document.documentElement.classList.remove('modal-open');
+    document.body.classList.remove('modal-open');
+    document.body.style.top = '';
+    window.scrollTo(0, y);
+  }
+  function fallbackForPath(path) {
+    const clean = canonicalPath(path);
+    if (/^\/monitors\/[^/]+\/edit$/.test(clean)) return clean.replace(/\/edit$/, '');
+    if (clean === '/monitors/new') return '/monitors';
+    if (clean.indexOf('/notifications/') === 0) return '/notifications';
+    if (clean.indexOf('/status-pages/') === 0) return '/status-pages';
+    return '/monitors';
+  }
+  function modalStillOpen(modalId) {
+    return !!(modalId && state.modal && state.modal.id === modalId);
+  }
+  function beginModalSave(button) {
+    if (!button) return;
+    if (!button.dataset.idleLabel) button.dataset.idleLabel = button.textContent;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = 'Saving…';
+  }
+  function endModalSave(button) {
+    if (!button) return;
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    if (button.dataset.idleLabel) {
+      button.textContent = button.dataset.idleLabel;
+      delete button.dataset.idleLabel;
+    }
+  }
+  function clearModalDom(opts) {
+    if (!state.modal) { modalRoot.innerHTML = ''; return; }
+    const modal = state.modal;
+    state.modal = null;
+    document.removeEventListener('keydown', modal.keyHandler, true);
+    unlockBodyScroll();
+    modalRoot.innerHTML = '';
+    if (opts && opts.restoreFocus && modal.previousFocus && document.contains(modal.previousFocus)) {
+      try { modal.previousFocus.focus({ preventScroll: true }); } catch (_) {}
+    }
+  }
+  function dismissModal() {
+    if (!state.modal) return;
+    const hs = history.state;
+    const fallback = (hs && hs.buptimeModal && hs.fallback) || state.modal.fallback || fallbackForPath(location.pathname);
+    const shouldBack = !!(hs && hs.buptimeModal && history.length > 1);
+    clearModalDom({ restoreFocus: true });
+    if (shouldBack) {
+      history.back();
+    } else {
+      history.replaceState({ buptime: true, scrollY: 0 }, '', fallback);
+      state.routeScroll = 0;
+      handleRoute();
+    }
+  }
+  function openModal(title, bodyHtml, options) {
+    const opts = options || {};
+    if (state.modal) clearModalDom({ restoreFocus: false });
+    const previousFocus = document.activeElement;
     modalRoot.innerHTML =
       '<div class="modal-overlay" id="modal-overlay">' +
-        '<div class="modal" role="dialog" aria-modal="true" aria-label="' + attr(title) + '">' +
-          '<div class="modal-head"><h2>' + esc(title) + '</h2>' +
+        '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">' +
+          '<div class="modal-head"><h2 id="modal-title">' + esc(title) + '</h2>' +
           '<button type="button" class="modal-close" aria-label="Close">×</button></div>' +
           '<div id="modal-body">' + bodyHtml + '</div>' +
         '</div>' +
       '</div>';
     const overlay = document.getElementById('modal-overlay');
-    const closeBtn = overlay.querySelector('.modal-close');
-    closeBtn.addEventListener('click', closeModal);
-    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeModal(); });
-    const escHandler = (e) => { if (e.key === 'Escape') { document.removeEventListener('keydown', escHandler); closeModal(); } };
-    document.addEventListener('keydown', escHandler);
+    const dialog = overlay.querySelector('.modal');
+    let downOnOverlay = false;
+    overlay.querySelector('.modal-close').addEventListener('click', dismissModal);
+    overlay.addEventListener('pointerdown', (e) => { downOnOverlay = e.target === overlay; });
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay && downOnOverlay) dismissModal();
+      downOnOverlay = false;
+    });
+    const keyHandler = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); dismissModal(); return; }
+      if (e.key !== 'Tab') return;
+      const focusables = Array.prototype.slice.call(dialog.querySelectorAll(FOCUSABLE))
+        .filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (focusables.length === 0) { e.preventDefault(); dialog.focus(); return; }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', keyHandler, true);
+    state.modal = {
+      id: ++state.modalSeq,
+      previousFocus: previousFocus,
+      keyHandler: keyHandler,
+      fallback: opts.fallback || fallbackForPath(location.pathname)
+    };
+    lockBodyScroll();
+    try { dialog.focus({ preventScroll: true }); } catch (_) { dialog.focus(); }
     return document.getElementById('modal-body');
   }
 
   // ---------- routing ----------
-  function currentHash() {
-    let h = location.hash || '#/monitors';
-    if (!h.startsWith('#')) h = '#' + h;
-    return h;
-  }
-  function navigate(hash) {
-    if (location.hash === hash) { renderAdminRoute(); }
-    else { location.hash = hash; }
+  function canonicalPath(path) {
+    let p = path || '/';
+    if (p.length > 1) p = p.replace(/\/+$/, '');
+    return p || '/';
   }
   function parseRoute() {
-    const h = currentHash().slice(1); // e.g. /monitors/1
-    const parts = h.split('/').filter(Boolean).map(decodeURIComponent);
-    return parts;
+    const path = canonicalPath(location.pathname);
+    const parts = path.split('/').filter(Boolean).map((part) => {
+      try { return decodeURIComponent(part); } catch (_) { return part; }
+    });
+    return { path: path, parts: parts, query: new URLSearchParams(location.search || '') };
+  }
+  function normalizeRange(value) {
+    return value === '7d' || value === '14d' ? value : '24h';
+  }
+  function isAppPath(path) {
+    return path === '/' || path === '/monitors' || path.startsWith('/monitors/') ||
+      path === '/notifications' || path.startsWith('/notifications/') ||
+      path === '/status-pages' || path.startsWith('/status-pages/') ||
+      path === '/settings' || path.startsWith('/settings/');
+  }
+  function rememberScroll() {
+    const hs = history.state || {};
+    if (hs.buptimeModal) return;
+    try {
+      history.replaceState(
+        Object.assign({}, hs, { buptime: true, scrollY: window.scrollY || window.pageYOffset || 0 }),
+        '',
+        location.pathname + location.search + location.hash
+      );
+    } catch (_) {}
+  }
+  function applyRouteScroll() {
+    if (typeof state.routeScroll !== 'number') return;
+    const y = state.routeScroll;
+    state.routeScroll = null;
+    window.scrollTo(0, y);
+  }
+  function navigate(url, options) {
+    const opts = options || {};
+    const target = new URL(url, location.origin);
+    if (target.origin !== location.origin) { location.href = url; return; }
+    const next = target.pathname + target.search + target.hash;
+    const cur = location.pathname + location.search + location.hash;
+    if (next === cur) { handleRoute(); return; }
+    if (opts.replace) {
+      history.replaceState(Object.assign({ buptime: true, scrollY: window.scrollY || 0 }, opts.state || {}), '', next);
+      state.routeScroll = null;
+    } else {
+      rememberScroll();
+      history.pushState(Object.assign({ buptime: true, scrollY: 0 }, opts.state || {}), '', next);
+      state.routeScroll = 0;
+    }
+    handleRoute();
+  }
+  function migrateLegacyHash() {
+    const h = location.hash;
+    if (!h || h.indexOf('#/') !== 0) return false;
+    const legacy = new URL(h.slice(1), location.origin);
+    history.replaceState({ buptime: true }, '', legacy.pathname + legacy.search);
+    return true;
+  }
+  function openModalRoute(path, fallback, mount) {
+    const stateObj = { buptime: true, buptimeModal: true, fallback: fallback || fallbackForPath(path), scrollY: 0 };
+    if (location.pathname + location.search !== path) {
+      rememberScroll();
+      history.pushState(stateObj, '', path);
+    } else {
+      history.replaceState(stateObj, '', path);
+    }
+    state.routeScroll = null;
+    mount();
   }
   function startPolling(fn, ms) {
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
@@ -147,7 +321,7 @@
     if (fn) {
       state.pollTimer = setInterval(() => {
         if (document.visibilityState !== 'visible') return;
-        if (modalRoot.innerHTML.trim() !== '') return;
+        if (state.modal || modalRoot.innerHTML.trim() !== '') return;
         if (state.poll) { try { state.poll(); } catch (_) {} }
       }, ms || 10000);
     }
@@ -166,9 +340,13 @@
     const puddle = nav && nav.querySelector('.nav-puddle');
     const link = nav && nav.querySelector('.navlink.active');
     if (!nav || !puddle || !link) return;
+    if (nav.scrollWidth > nav.clientWidth + 1) {
+      const target = link.offsetLeft - (nav.clientWidth - link.offsetWidth) / 2;
+      nav.scrollLeft = Math.max(0, Math.min(nav.scrollWidth - nav.clientWidth, target));
+    }
     const nr = nav.getBoundingClientRect();
     const lr = link.getBoundingClientRect();
-    const x = lr.left - nr.left;
+    const x = lr.left - nr.left + nav.scrollLeft;
     const w = lr.width;
     const y = lr.top - nr.top + 2;
     const h = Math.max(20, lr.height - 4);
@@ -197,18 +375,22 @@
     }
     state.navPuddle = { x: x, w: w };
   }
+  function navLink(active, key, href, label) {
+    const on = active === key;
+    return '<a class="navlink' + (on ? ' active' : '') + '" href="' + href + '"' + (on ? ' aria-current="page"' : '') + '>' + label + '</a>';
+  }
   function shell(active) {
     app.innerHTML =
       '<header class="topbar">' +
-        '<a class="brand" href="#/monitors">' + brandMarkup() + '<span>bup<b>time</b></span></a>' +
+        '<a class="brand" href="/monitors">' + brandMarkup() + '<span>bup<b>time</b></span></a>' +
         '<nav class="topnav" aria-label="Main">' +
           '<span class="nav-puddle" aria-hidden="true"></span>' +
-          '<a class="navlink' + (active === 'monitors' ? ' active' : '') + '" href="#/monitors">Monitors</a>' +
-          '<a class="navlink' + (active === 'notifications' ? ' active' : '') + '" href="#/notifications">Notifications</a>' +
-          '<a class="navlink' + (active === 'status-pages' ? ' active' : '') + '" href="#/status-pages">Status pages</a>' +
-          '<a class="navlink' + (active === 'settings' ? ' active' : '') + '" href="#/settings">Settings</a>' +
-          '<button class="btn ghost sm" id="logout-btn" type="button">Log out</button>' +
+          navLink(active, 'monitors', '/monitors', 'Monitors') +
+          navLink(active, 'notifications', '/notifications', 'Notifications') +
+          navLink(active, 'status-pages', '/status-pages', 'Status pages') +
+          navLink(active, 'settings', '/settings', 'Settings') +
         '</nav>' +
+        '<button class="btn ghost sm" id="logout-btn" type="button">Log out</button>' +
       '</header>' +
       '<main id="view-root"></main>';
     positionNavPuddle(true);
@@ -218,8 +400,10 @@
       state.auth = null;
       state.navPuddle = null;
       startPolling(null);
-      location.hash = '#/monitors';
-      boot();
+      clearModalDom({ restoreFocus: false });
+      history.replaceState({ buptime: true, scrollY: 0 }, '', '/monitors');
+      window.scrollTo(0, 0);
+      await boot();
     });
   }
   function viewRoot() { return document.getElementById('view-root'); }
@@ -229,18 +413,23 @@
     if (state.publicTimer) { clearInterval(state.publicTimer); state.publicTimer = null; }
     const path = location.pathname;
     if (path.startsWith('/status/') || path.startsWith('/s/')) {
-      const slug = decodeURIComponent(path.replace(/^\/s(tatus)?\//, '').split('/')[0] || '');
-      renderPublicStatus(slug);
+      startPolling(null);
+      clearModalDom({ restoreFocus: false });
+      let slug = '';
+      try { slug = decodeURIComponent(path.replace(/^\/s(tatus)?\//, '').split('/')[0] || ''); } catch (_) { slug = ''; }
+      await renderPublicStatus(slug);
       return;
     }
     try {
       state.auth = await api('/api/auth/status');
     } catch (err) {
+      document.title = 'buptime — uptime monitor';
       app.innerHTML = '<div class="auth-wrap"><div class="auth-card glass"><h1 class="auth-title">buptime</h1><div class="form-error">Unable to reach server: ' + esc(err.message) + '</div></div></div>';
       return;
     }
     if (!state.auth.authenticated) {
       startPolling(null);
+      clearModalDom({ restoreFocus: false });
       renderAuth(state.auth.needs_setup);
       return;
     }
@@ -250,6 +439,7 @@
   function renderAuth(needsSetup) {
     const title = needsSetup ? 'Create admin password' : 'Welcome back';
     const sub = needsSetup ? 'Set a password to protect your buptime dashboard.' : 'Sign in to manage your monitors.';
+    document.title = (needsSetup ? 'Set up' : 'Sign in') + ' — buptime';
     app.innerHTML =
       '<div class="auth-wrap"><div class="auth-card glass">' +
         '<div class="auth-brand">' + brandMarkup() + '</div>' +
@@ -279,65 +469,100 @@
       try {
         if (needsSetup) await api('/api/auth/setup', { method: 'POST', body: { password } });
         else await api('/api/auth/login', { method: 'POST', body: { password } });
+        state.auth = null;
         await boot();
       } catch (err) {
         errBox.innerHTML = '<div class="form-error">' + esc(err.message) + '</div>';
       }
     });
-    pwd.focus();
+    if (!window.matchMedia || window.matchMedia('(pointer: fine)').matches) pwd.focus();
   }
 
   async function renderAdminRoute() {
-    const parts = parseRoute();
+    const seq = ++state.routeSeq;
+    clearModalDom({ restoreFocus: false });
+    const route = parseRoute();
+    const parts = route.parts;
     const section = parts[0] || 'monitors';
+    document.title = 'buptime — uptime monitor';
     if (section === 'monitors') {
       if (parts.length === 1) {
         shell('monitors');
-        await loadDashboard();
-      } else if (parts[1] === 'new') {
+        await loadDashboard(seq);
+      } else if (parts.length === 2 && parts[1] === 'new') {
         shell('monitors');
-        renderDashboardShellPlaceholder();
-        await loadDashboard();
-        openMonitorForm(null);
+        await loadDashboard(seq);
+        if (seq !== state.routeSeq) return;
+        openMonitorForm(null, { fallback: '/monitors' });
       } else {
         const id = Number(parts[1]);
-        if (parts[2] === 'edit') {
+        if (!Number.isFinite(id) || id <= 0) { navigate('/monitors', { replace: true }); return; }
+        if (parts.length === 3 && parts[2] === 'edit') {
           shell('monitors');
-          await loadMonitorEditRedirect(id);
+          const m = await loadMonitorDetail(id, { routeSeq: seq });
+          if (seq !== state.routeSeq || !m) return;
+          openMonitorForm(m, { fallback: '/monitors/' + id });
+        } else if (parts.length === 2) {
+          shell('monitors');
+          await loadMonitorDetail(id, { routeSeq: seq });
         } else {
-          shell('monitors');
-          await loadMonitorDetail(id);
+          navigate('/monitors/' + id, { replace: true });
         }
       }
     } else if (section === 'notifications') {
       shell('notifications');
-      await loadNotifications();
+      const ok = await loadNotifications(seq);
+      if (seq !== state.routeSeq || !ok) return;
+      if (parts.length === 1) return;
+      if (parts.length === 2 && parts[1] === 'new') {
+        openChannelForm(null, { fallback: '/notifications' });
+      } else if (parts.length === 3 && parts[2] === 'edit') {
+        const id = Number(parts[1]);
+        const ch = (state.channels || []).find((c) => Number(c.id) === id);
+        if (!ch) { navigate('/notifications', { replace: true }); return; }
+        openChannelForm(ch, { fallback: '/notifications' });
+      } else {
+        navigate('/notifications', { replace: true });
+      }
     } else if (section === 'status-pages') {
       shell('status-pages');
-      await loadStatusPages();
+      const ok = await loadStatusPages(seq);
+      if (seq !== state.routeSeq || !ok) return;
+      if (parts.length === 1) return;
+      if (parts.length === 2 && parts[1] === 'new') {
+        openStatusPageForm(null, { fallback: '/status-pages' });
+      } else if (parts.length === 3 && parts[2] === 'edit') {
+        const id = Number(parts[1]);
+        const p = (state.pages || []).find((x) => Number(x.id) === id);
+        if (!p) { navigate('/status-pages', { replace: true }); return; }
+        openStatusPageForm(p, { fallback: '/status-pages' });
+      } else {
+        navigate('/status-pages', { replace: true });
+      }
     } else if (section === 'settings') {
+      if (parts.length > 1) { navigate('/settings', { replace: true }); return; }
       shell('settings');
-      await loadSettings();
+      await loadSettings(seq);
     } else {
-      navigate('#/monitors');
+      navigate('/monitors', { replace: true });
     }
-  }
-  function renderDashboardShellPlaceholder() {
-    const root = viewRoot();
-    if (root) root.innerHTML = '<div class="muted">Loading…</div>';
   }
 
   // ---------- dashboard ----------
-  async function loadDashboard() {
+  async function loadDashboard(routeSeq) {
+    const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const root = viewRoot();
     if (!root) return;
     let data;
     try { data = await api('/api/monitors'); } catch (err) {
+      if (seq !== state.routeSeq) return;
       if (err.status === 401) { await boot(); return; }
       root.innerHTML = '<div class="empty"><h3>Could not load monitors</h3><p>' + esc(err.message) + '</p><button class="btn" id="retry-btn">Retry</button></div>';
-      document.getElementById('retry-btn').addEventListener('click', loadDashboard);
+      document.getElementById('retry-btn').addEventListener('click', () => loadDashboard());
       return;
     }
+    if (seq !== state.routeSeq) return;
+    document.title = 'Monitors — buptime';
     state.monitors = data.monitors || [];
     const monitors = state.monitors;
     const up = monitors.filter((m) => m.last_status === 'up').length;
@@ -384,16 +609,16 @@
       html += '</div>';
     }
     root.innerHTML = html;
-    document.getElementById('refresh-btn').addEventListener('click', loadDashboard);
-    document.getElementById('add-monitor-btn').addEventListener('click', () => openMonitorForm(null));
+    document.getElementById('refresh-btn').addEventListener('click', () => loadDashboard());
+    document.getElementById('add-monitor-btn').addEventListener('click', () => showMonitorForm(null, '/monitors'));
     const emptyAdd = document.getElementById('empty-add-btn');
-    if (emptyAdd) emptyAdd.addEventListener('click', () => openMonitorForm(null));
-    root.querySelectorAll('[data-action="view"]').forEach((b) => b.addEventListener('click', () => navigate('#/monitors/' + b.dataset.id)));
+    if (emptyAdd) emptyAdd.addEventListener('click', () => showMonitorForm(null, '/monitors'));
+    root.querySelectorAll('[data-action="view"]').forEach((b) => b.addEventListener('click', () => navigate('/monitors/' + b.dataset.id)));
     root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
       const m = state.monitors.find((x) => String(x.id) === b.dataset.id);
-      if (m) openMonitorForm(m);
+      if (m) showMonitorForm(m, '/monitors');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', () => deleteMonitor(Number(b.dataset.id), loadDashboard)));
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', () => deleteMonitor(Number(b.dataset.id), () => loadDashboard())));
     state.poll = loadDashboard;
     startPolling(loadDashboard, 10000);
   }
@@ -416,13 +641,32 @@
   }
 
   // ---------- monitor form ----------
-  function openMonitorForm(monitor) {
-    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', notes: '' };
+  function showMonitorForm(monitor, baseUrl) {
+    const base = baseUrl || (monitor ? '/monitors/' + monitor.id : '/monitors');
+    const modalPath = monitor ? '/monitors/' + monitor.id + '/edit' : '/monitors/new';
+    openModalRoute(modalPath, base, () => openMonitorForm(monitor, { fallback: base }));
+  }
+  function openMonitorForm(monitor, modalOpts) {
+    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', notes: '', member_ids: [] };
     const isEdit = !!monitor;
+    const opts = modalOpts || {};
     const kinds = [
-      ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query']
+      ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query'], ['group', 'Group']
     ];
     const dnsTypes = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'PTR'];
+    const selectedMembers = new Set(memberIds(m));
+    const candidates = (state.monitors || []).filter((x) => !monitor || Number(x.id) !== Number(monitor.id));
+    const memberRows = candidates.length === 0
+      ? '<div class="picker-empty muted small">No other monitors yet. Create a monitor first, then add it to a group.</div>'
+      : candidates.map((x) => {
+          const checked = selectedMembers.has(Number(x.id));
+          return '<label class="picker-row">' +
+            '<input type="checkbox" class="mf-member" value="' + x.id + '"' + (checked ? ' checked' : '') + '>' +
+            '<span class="picker-main"><span class="name">' + esc(x.name) + '</span>' +
+              '<span class="muted small">' + esc(kindLabel(x.kind)) + ' · ' + esc(monitorTarget(x)) + '</span></span>' +
+            statusPill(x.last_status) +
+          '</label>';
+        }).join('');
     const body = openModal(isEdit ? 'Edit monitor' : 'Add monitor',
       '<form id="monitor-form">' +
         '<div class="field"><label for="mf-name">Name</label><input id="mf-name" type="text" required maxlength="200" value="' + attr(m.name) + '"></div>' +
@@ -432,7 +676,7 @@
           '</select></div>' +
           '<div class="field" id="mf-port-wrap"' + (m.kind === 'tcp' ? '' : ' style="display:none"') + '><label for="mf-port">TCP port</label><input id="mf-port" type="number" min="1" max="65535" value="' + (m.port ? m.port : '') + '"></div>' +
         '</div>' +
-        '<div class="field"><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" value="' + attr(m.target) + '">' +
+        '<div class="field" id="mf-target-wrap"' + (m.kind === 'group' ? ' style="display:none"' : '') + '><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" value="' + attr(m.target) + '">' +
           '<span class="hint" id="mf-target-hint">Full URL for HTTP(S).</span></div>' +
         '<div id="mf-dns-wrap"' + (m.kind === 'dns' ? '' : ' style="display:none"') + '>' +
           '<div class="grid-2">' +
@@ -442,6 +686,11 @@
             '<div class="field"><label for="mf-dns-server">Resolver (optional)</label><input id="mf-dns-server" type="text" maxlength="255" placeholder="default from /etc/resolv.conf" value="' + attr(m.dns_server || '') + '">' +
               '<span class="hint">IP or hostname, optionally with :port (e.g. 1.1.1.1 or 127.0.0.53:53).</span></div>' +
           '</div>' +
+        '</div>' +
+        '<div class="field" id="mf-group-wrap"' + (m.kind === 'group' ? '' : ' style="display:none"') + '>' +
+          '<span class="field-label">Group members</span>' +
+          '<span class="hint">The group is down if any selected monitor is down. An empty group stays pending. Tap rows to select.</span>' +
+          '<div class="picker-list" id="mf-group-members" role="group" aria-label="Group members">' + memberRows + '</div>' +
         '</div>' +
         '<div class="grid-3">' +
           '<div class="field"><label for="mf-interval">Interval (s)</label><input id="mf-interval" type="number" min="5" max="86400" required value="' + attr(m.interval_sec) + '"></div>' +
@@ -460,25 +709,34 @@
         '<div class="field"><label for="mf-notes">Notes (optional)</label><textarea id="mf-notes" maxlength="4000">' + esc(m.notes || '') + '</textarea></div>' +
         '<label class="checkbox-line"><input id="mf-enabled" type="checkbox"' + (m.enabled ? ' checked' : '') + '> Enabled</label>' +
         '<div class="modal-actions"><button type="button" class="btn ghost" id="mf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save changes' : 'Create monitor') + '</button></div>' +
-      '</form>');
+      '</form>', { fallback: opts.fallback });
+    const modalId = state.modal ? state.modal.id : 0;
+    let saving = false;
+    const submitBtn = body.querySelector('#monitor-form button[type="submit"]');
     const kindEl = body.querySelector('#mf-kind');
     const portWrap = body.querySelector('#mf-port-wrap');
+    const targetWrap = body.querySelector('#mf-target-wrap');
     const targetEl = body.querySelector('#mf-target');
     const hintEl = body.querySelector('#mf-target-hint');
     const dnsWrap = body.querySelector('#mf-dns-wrap');
     const httpWrap = body.querySelector('#mf-http-wrap');
     const keywordWrap = body.querySelector('#mf-keyword-wrap');
     const keywordLabel = body.querySelector('#mf-keyword-label');
+    const groupWrap = body.querySelector('#mf-group-wrap');
     function syncKind() {
       const kind = kindEl.value;
       const tcp = kind === 'tcp';
       const isHttp = kind === 'http' || kind === 'https';
       const isDns = kind === 'dns';
       const isPing = kind === 'ping';
+      const isGroup = kind === 'group';
       portWrap.style.display = tcp ? '' : 'none';
+      targetWrap.style.display = isGroup ? 'none' : '';
+      targetEl.required = !isGroup;
       dnsWrap.style.display = isDns ? '' : 'none';
       httpWrap.style.display = isHttp ? '' : 'none';
-      keywordWrap.style.display = isPing ? 'none' : '';
+      keywordWrap.style.display = (isPing || isGroup) ? 'none' : '';
+      groupWrap.style.display = isGroup ? '' : 'none';
       keywordLabel.textContent = isDns ? 'Expected answer substring (optional)' : 'Keyword in body (optional)';
       if (isHttp) {
         targetEl.placeholder = kind === 'https' ? 'https://example.com/health' : 'http://example.com/health';
@@ -496,16 +754,22 @@
     }
     kindEl.addEventListener('change', syncKind);
     syncKind();
-    body.querySelector('#mf-cancel').addEventListener('click', closeModal);
+    body.querySelector('#mf-cancel').addEventListener('click', dismissModal);
     body.querySelector('#monitor-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (saving) return;
       const kind = kindEl.value;
       const isHttp = kind === 'http' || kind === 'https';
       const isDns = kind === 'dns';
+      const isGroup = kind === 'group';
+      const pickedMembers = [];
+      body.querySelectorAll('.mf-member').forEach((cb) => {
+        if (cb.checked) pickedMembers.push(Number(cb.value));
+      });
       const payload = {
         name: body.querySelector('#mf-name').value.trim(),
         kind,
-        target: targetEl.value.trim(),
+        target: isGroup ? '' : targetEl.value.trim(),
         port: kind === 'tcp' ? Number(body.querySelector('#mf-port').value || 0) : 0,
         interval_sec: Number(body.querySelector('#mf-interval').value || 60),
         timeout_ms: Number(body.querySelector('#mf-timeout').value || 10000),
@@ -517,26 +781,28 @@
         dns_type: isDns ? body.querySelector('#mf-dns-type').value : 'A',
         dns_server: isDns ? body.querySelector('#mf-dns-server').value.trim() : '',
         notes: body.querySelector('#mf-notes').value,
+        member_ids: isGroup ? pickedMembers : [],
       };
+      saving = true;
+      beginModalSave(submitBtn);
       try {
         if (isEdit) await api('/api/monitors/' + monitor.id, { method: 'PUT', body: payload });
         else await api('/api/monitors', { method: 'POST', body: payload });
-        closeModal();
-        toast(isEdit ? 'Monitor updated' : 'Monitor created');
-        if (location.hash.indexOf('/new') !== -1) navigate('#/monitors');
-        else if (state.poll) state.poll();
-      } catch (err) { toast(err.message, true); }
+        if (modalStillOpen(modalId)) {
+          dismissModal();
+          toast(isEdit ? 'Monitor updated' : 'Monitor created');
+        }
+      } catch (err) {
+        if (modalStillOpen(modalId)) {
+          saving = false;
+          endModalSave(submitBtn);
+          toast(err.message, true);
+        }
+      }
     });
   }
 
   // ---------- monitor detail ----------
-  async function loadMonitorEditRedirect(id) {
-    try {
-      const data = await api('/api/monitors/' + id);
-      navigate('#/monitors/' + id);
-      openMonitorForm(data.monitor);
-    } catch (err) { toast(err.message, true); navigate('#/monitors'); }
-  }
 
   function chartSvg(heartbeats) {
     if (!heartbeats || heartbeats.length === 0) return '';
@@ -615,48 +881,87 @@
       '</svg>';
   }
 
-  async function loadMonitorDetail(id, keepRange) {
+  async function loadMonitorDetail(id, opts) {
+    const options = opts || {};
+    const seq = options.routeSeq == null ? state.routeSeq : options.routeSeq;
     const root = viewRoot();
-    if (!root) return;
-    if (!Number.isFinite(id) || id <= 0) { navigate('#/monitors'); return; }
-    if (!keepRange) state.detailRange = state.detailRange || '24h';
-    let detail, hbData, chanData;
+    if (!root) return null;
+    if (!Number.isFinite(id) || id <= 0) { navigate('/monitors', { replace: true }); return null; }
+    const route = parseRoute();
+    const range = options.range || normalizeRange(route.query.get('range'));
+    state.detailRange = range;
+    let detail, hbData, chanData, monData;
     try {
       const results = await Promise.all([
         api('/api/monitors/' + id),
-        api('/api/monitors/' + id + '/heartbeats?range=' + encodeURIComponent(state.detailRange) + '&limit=500'),
-        api('/api/notifications')
+        api('/api/monitors/' + id + '/heartbeats?range=' + encodeURIComponent(range) + '&limit=500'),
+        api('/api/notifications'),
+        api('/api/monitors')
       ]);
-      detail = results[0]; hbData = results[1]; chanData = results[2];
+      detail = results[0]; hbData = results[1]; chanData = results[2]; monData = results[3];
     } catch (err) {
-      if (err.status === 401) { await boot(); return; }
-      root.innerHTML = '<div class="empty"><h3>Monitor not found</h3><p>' + esc(err.message) + '</p><a class="btn" href="#/monitors">Back to monitors</a></div>';
-      return;
+      if (seq !== state.routeSeq) return null;
+      if (err.status === 401) { await boot(); return null; }
+      root.innerHTML = '<div class="empty"><h3>Monitor not found</h3><p>' + esc(err.message) + '</p><a class="btn" href="/monitors">Back to monitors</a></div>';
+      return null;
     }
+    if (seq !== state.routeSeq) return null;
+    document.title = detail.monitor.name + ' — buptime';
     const m = detail.monitor;
+    const allMonitors = monData.monitors || [];
+    state.monitors = allMonitors;
     const stats = detail.stats || {};
     const links = detail.notifications || [];
     const channels = chanData.channels || [];
     const heartbeats = hbData.heartbeats || [];
     const linkMap = {};
     for (const l of links) linkMap[l.channel_id] = l;
+    const ids = memberIds(m);
+    const memberMap = {};
+    for (const mon of allMonitors) memberMap[Number(mon.id)] = mon;
+    let groupHtml = '';
+    if (m.kind === 'group') {
+      const rows = ids.length === 0
+        ? '<p class="muted small">No member monitors selected.</p>'
+        : '<div class="group-members">' + ids.map((mid) => {
+            const mem = memberMap[mid];
+            if (!mem) {
+              return '<div class="group-member-row"><span class="muted small">Monitor #' + esc(mid) + ' is not available</span></div>';
+            }
+            return '<a class="group-member-row" href="/monitors/' + mem.id + '">' +
+              '<span class="picker-main"><span class="name">' + esc(mem.name) + '</span>' +
+                '<span class="muted small">' + esc(kindLabel(mem.kind)) + ' · ' + esc(monitorTarget(mem)) + '</span></span>' +
+              statusPill(mem.last_status) +
+            '</a>';
+          }).join('') + '</div>';
+      groupHtml = '<section class="card glass">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
+          '<h2 class="section-title" style="margin:0">Group members</h2>' +
+          '<span class="muted small">' + ids.length + ' monitor' + (ids.length === 1 ? '' : 's') + '</span>' +
+        '</div>' + rows +
+      '</section>';
+    }
     let html =
-      '<div class="row" style="margin-bottom:12px"><a class="navlink" href="#/monitors">← All monitors</a></div>' +
+      '<div class="row" style="margin-bottom:12px"><a class="navlink" href="/monitors">← All monitors</a></div>' +
       '<div class="detail-head">' +
         '<div><h1 style="margin:0 0 4px">' + esc(m.name) + ' ' + statusPill(m.last_status) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h1>' +
           '<div class="muted small mono">' + esc(monitorTarget(m)) + '</div>' +
-          '<div class="muted small" style="margin-top:4px">Every ' + esc(m.interval_sec) + 's · timeout ' + esc(m.timeout_ms) + 'ms · retries ' + esc(m.retries) +
-            (m.kind === 'dns' ? ' · record ' + esc((m.dns_type || 'A').toUpperCase()) + (m.dns_server ? ' · resolver ' + esc(m.dns_server) : ' · system resolver') : '') +
-            (m.keyword ? (m.kind === 'dns' ? ' · expected answer "' : ' · keyword "') + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '') +
+          '<div class="muted small" style="margin-top:4px">' +
+            (m.kind === 'group'
+              ? 'Aggregates ' + ids.length + ' monitor' + (ids.length === 1 ? '' : 's') + ' · down if any member is down'
+              : 'Every ' + esc(m.interval_sec) + 's · timeout ' + esc(m.timeout_ms) + 'ms · retries ' + esc(m.retries) +
+                (m.kind === 'dns' ? ' · record ' + esc((m.dns_type || 'A').toUpperCase()) + (m.dns_server ? ' · resolver ' + esc(m.dns_server) : ' · system resolver') : '') +
+                (m.keyword ? (m.kind === 'dns' ? ' · expected answer "' : ' · keyword "') + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '')) +
             ' · last checked ' + esc(fmtRelative(m.last_checked_at)) + '</div>' +
           (m.notes ? '<p class="muted small" style="white-space:pre-wrap;margin:8px 0 0">' + esc(m.notes) + '</p>' : '') +
         '</div>' +
         '<div class="row">' +
-          '<button class="btn ghost" id="md-check">Check now</button>' +
+          (m.kind === 'group' ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
           '<button class="btn" id="md-edit">Edit</button>' +
           '<button class="btn danger" id="md-delete">Delete</button>' +
         '</div>' +
       '</div>' +
+      groupHtml +
       '<div class="stat-grid">';
     for (const range of ['24h', '7d', '14d']) {
       const s = stats[range] || { uptime_pct: 100, samples: 0, avg_ms: 0, min_ms: 0, max_ms: 0, up: 0, down: 0, pending: 0 };
@@ -679,7 +984,7 @@
       '<section class="card glass">' +
         '<h2 class="section-title">Notifications for this monitor</h2>' +
         (channels.length === 0
-          ? '<p class="muted small">No notification channels configured yet. Create one in <a href="#/notifications">Notifications</a>.</p>'
+          ? '<p class="muted small">No notification channels configured yet. Create one in <a href="/notifications">Notifications</a>.</p>'
           : '<div class="notify-assoc" id="md-notify">' + channels.map((ch) => {
               const link = linkMap[ch.id] || { on_down: false, on_up: false };
               return '<div class="notify-assoc-row" data-ch="' + ch.id + '">' +
@@ -701,12 +1006,16 @@
         '</tbody></table></div>' +
       '</section>';
     root.innerHTML = html;
-    document.getElementById('md-check').addEventListener('click', () => probeNow(id));
-    document.getElementById('md-edit').addEventListener('click', () => openMonitorForm(m));
-    document.getElementById('md-delete').addEventListener('click', () => deleteMonitor(id, async () => { navigate('#/monitors'); }));
+    const checkBtn = document.getElementById('md-check');
+    if (checkBtn) checkBtn.addEventListener('click', () => probeNow(id));
+    document.getElementById('md-edit').addEventListener('click', () => showMonitorForm(m, location.pathname + location.search));
+    document.getElementById('md-delete').addEventListener('click', () => deleteMonitor(id, () => navigate('/monitors', { replace: true })));
     root.querySelectorAll('[data-range]').forEach((b) => b.addEventListener('click', () => {
-      state.detailRange = b.dataset.range;
-      loadMonitorDetail(id, true);
+      const next = b.dataset.range;
+      if (next === range) return;
+      const url = '/monitors/' + id + '?range=' + encodeURIComponent(next);
+      history.replaceState({ buptime: true }, '', url);
+      loadMonitorDetail(id, { range: next, routeSeq: seq });
     }));
     const saveBtn = document.getElementById('md-notify-save');
     if (saveBtn) saveBtn.addEventListener('click', async () => {
@@ -720,17 +1029,19 @@
       try {
         await api('/api/monitors/' + id + '/notifications', { method: 'PUT', body: { channels: rows } });
         toast('Associations saved');
-        loadMonitorDetail(id, true);
+        loadMonitorDetail(id, { routeSeq: seq });
       } catch (err) { toast(err.message, true); }
     });
-    state.poll = () => loadMonitorDetail(id, true);
+    state.poll = () => loadMonitorDetail(id);
     startPolling(state.poll, 10000);
+    return m;
   }
 
   // ---------- notifications ----------
-  async function loadNotifications() {
+  async function loadNotifications(routeSeq) {
+    const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const root = viewRoot();
-    if (!root) return;
+    if (!root) return false;
     let chData, evData, monData;
     try {
       const results = await Promise.all([
@@ -740,10 +1051,13 @@
       ]);
       chData = results[0]; evData = results[1]; monData = results[2];
     } catch (err) {
-      if (err.status === 401) { await boot(); return; }
+      if (seq !== state.routeSeq) return false;
+      if (err.status === 401) { await boot(); return false; }
       root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
-      return;
+      return false;
     }
+    if (seq !== state.routeSeq) return false;
+    document.title = 'Notifications — buptime';
     state.channels = chData.channels || [];
     state.events = evData.events || [];
     state.monitors = monData.monitors || [];
@@ -784,9 +1098,9 @@
         ).join('')) +
       '</tbody></table></div></section>';
     root.innerHTML = html;
-    document.getElementById('add-channel-btn').addEventListener('click', () => openChannelForm(null));
+    document.getElementById('add-channel-btn').addEventListener('click', () => showChannelForm(null, '/notifications'));
     const emptyBtn = document.getElementById('empty-channel-btn');
-    if (emptyBtn) emptyBtn.addEventListener('click', () => openChannelForm(null));
+    if (emptyBtn) emptyBtn.addEventListener('click', () => showChannelForm(null, '/notifications'));
     root.querySelectorAll('[data-action="test"]').forEach((b) => b.addEventListener('click', async () => {
       b.disabled = true;
       try {
@@ -798,7 +1112,7 @@
     }));
     root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
       const ch = state.channels.find((c) => String(c.id) === b.dataset.id);
-      if (ch) openChannelForm(ch);
+      if (ch) showChannelForm(ch, '/notifications');
     }));
     root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', async () => {
       if (!confirm('Delete this notification channel?')) return;
@@ -807,6 +1121,7 @@
     }));
     state.poll = loadNotifications;
     startPolling(loadNotifications, 15000);
+    return true;
   }
 
   function channelConfigFields(kind, cfg) {
@@ -885,9 +1200,15 @@
     };
   }
 
-  function openChannelForm(channel) {
+  function showChannelForm(channel, baseUrl) {
+    const base = baseUrl || '/notifications';
+    const modalPath = channel ? '/notifications/' + channel.id + '/edit' : '/notifications/new';
+    openModalRoute(modalPath, base, () => openChannelForm(channel, { fallback: base }));
+  }
+  function openChannelForm(channel, modalOpts) {
     const ch = channel || { name: '', kind: 'ntfy', enabled: true, config: {} };
     const isEdit = !!channel;
+    const opts = modalOpts || {};
     const body = openModal(isEdit ? 'Edit channel' : 'Add notification channel',
       '<form id="channel-form">' +
         '<div class="grid-2">' +
@@ -899,7 +1220,10 @@
         '<div id="cf-fields">' + channelConfigFields(ch.kind, ch.config) + '</div>' +
         '<label class="checkbox-line" style="margin-top:6px"><input id="cf-enabled" type="checkbox"' + (ch.enabled ? ' checked' : '') + '> Enabled</label>' +
         '<div class="modal-actions"><button type="button" class="btn ghost" id="cf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save channel' : 'Create channel') + '</button></div>' +
-      '</form>');
+      '</form>', { fallback: opts.fallback });
+    const modalId = state.modal ? state.modal.id : 0;
+    let saving = false;
+    const submitBtn = body.querySelector('#channel-form button[type="submit"]');
     const kindEl = body.querySelector('#cf-kind');
     const fieldsEl = body.querySelector('#cf-fields');
     let currentCfg = ch.config || {};
@@ -908,9 +1232,10 @@
       currentCfg = {};
       fieldsEl.innerHTML = channelConfigFields(kindEl.value, currentCfg);
     });
-    body.querySelector('#cf-cancel').addEventListener('click', closeModal);
+    body.querySelector('#cf-cancel').addEventListener('click', dismissModal);
     body.querySelector('#channel-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (saving) return;
       const kind = kindEl.value;
       const payload = {
         name: body.querySelector('#cf-name').value.trim(),
@@ -918,29 +1243,42 @@
         enabled: body.querySelector('#cf-enabled').checked,
         config: readChannelConfig(kind, body),
       };
+      saving = true;
+      beginModalSave(submitBtn);
       try {
         if (isEdit) await api('/api/notifications/' + channel.id, { method: 'PUT', body: payload });
         else await api('/api/notifications', { method: 'POST', body: payload });
-        closeModal();
-        toast(isEdit ? 'Channel updated' : 'Channel created');
-        await loadNotifications();
-      } catch (err) { toast(err.message, true); }
+        if (modalStillOpen(modalId)) {
+          dismissModal();
+          toast(isEdit ? 'Channel updated' : 'Channel created');
+        }
+      } catch (err) {
+        if (modalStillOpen(modalId)) {
+          saving = false;
+          endModalSave(submitBtn);
+          toast(err.message, true);
+        }
+      }
     });
   }
 
   // ---------- status pages ----------
-  async function loadStatusPages() {
+  async function loadStatusPages(routeSeq) {
+    const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const root = viewRoot();
-    if (!root) return;
+    if (!root) return false;
     let pgData, monData;
     try {
       const results = await Promise.all([api('/api/status-pages'), api('/api/monitors')]);
       pgData = results[0]; monData = results[1];
     } catch (err) {
-      if (err.status === 401) { await boot(); return; }
+      if (seq !== state.routeSeq) return false;
+      if (err.status === 401) { await boot(); return false; }
       root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
-      return;
+      return false;
     }
+    if (seq !== state.routeSeq) return false;
+    document.title = 'Status pages — buptime';
     state.pages = pgData.status_pages || [];
     state.monitors = monData.monitors || [];
     let html =
@@ -964,12 +1302,12 @@
       }
     }
     root.innerHTML = html;
-    document.getElementById('add-page-btn').addEventListener('click', () => openStatusPageForm(null));
+    document.getElementById('add-page-btn').addEventListener('click', () => showStatusPageForm(null, '/status-pages'));
     const emptyBtn = document.getElementById('empty-page-btn');
-    if (emptyBtn) emptyBtn.addEventListener('click', () => openStatusPageForm(null));
+    if (emptyBtn) emptyBtn.addEventListener('click', () => showStatusPageForm(null, '/status-pages'));
     root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
       const p = state.pages.find((x) => String(x.id) === b.dataset.id);
-      if (p) openStatusPageForm(p);
+      if (p) showStatusPageForm(p, '/status-pages');
     }));
     root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', async () => {
       if (!confirm('Delete this status page?')) return;
@@ -978,13 +1316,20 @@
     }));
     state.poll = loadStatusPages;
     startPolling(loadStatusPages, 20000);
+    return true;
   }
 
-  function openStatusPageForm(page) {
+  function showStatusPageForm(page, baseUrl) {
+    const base = baseUrl || '/status-pages';
+    const modalPath = page ? '/status-pages/' + page.id + '/edit' : '/status-pages/new';
+    openModalRoute(modalPath, base, () => openStatusPageForm(page, { fallback: base }));
+  }
+  function openStatusPageForm(page, modalOpts) {
     const p = page || { title: '', slug: '', description: '', logo_url: '', accent_color: '#c8102e', visible: true, monitor_ids: [] };
     const isEdit = !!page;
+    const opts = modalOpts || {};
     const selected = new Set((p.monitor_ids || []).map(Number));
-    const monitorsHtml = state.monitors.length === 0
+    const monitorsHtml = (state.monitors || []).length === 0
       ? '<p class="muted small">No monitors yet — create monitors first.</p>'
       : state.monitors.map((m, idx) => {
           const on = selected.has(Number(m.id));
@@ -1008,10 +1353,14 @@
         '<div class="field" style="margin-top:14px"><span class="field-label">Monitors shown (edit order numbers to sort)</span>' +
           '<div class="notify-assoc" id="pf-monitors">' + monitorsHtml + '</div></div>' +
         '<div class="modal-actions"><button type="button" class="btn ghost" id="pf-cancel">Cancel</button><button type="submit" class="btn primary">' + (isEdit ? 'Save page' : 'Create page') + '</button></div>' +
-      '</form>');
-    body.querySelector('#pf-cancel').addEventListener('click', closeModal);
+      '</form>', { fallback: opts.fallback });
+    const modalId = state.modal ? state.modal.id : 0;
+    let saving = false;
+    const submitBtn = body.querySelector('#page-form button[type="submit"]');
+    body.querySelector('#pf-cancel').addEventListener('click', dismissModal);
     body.querySelector('#page-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (saving) return;
       const picked = [];
       body.querySelectorAll('#pf-monitors .notify-assoc-row').forEach((row) => {
         const cb = row.querySelector('.sp-mon');
@@ -1029,26 +1378,39 @@
         visible: body.querySelector('#pf-visible').checked,
         monitor_ids: picked.map((x) => x.id),
       };
+      saving = true;
+      beginModalSave(submitBtn);
       try {
         if (isEdit) await api('/api/status-pages/' + page.id, { method: 'PUT', body: payload });
         else await api('/api/status-pages', { method: 'POST', body: payload });
-        closeModal();
-        toast(isEdit ? 'Status page updated' : 'Status page created');
-        await loadStatusPages();
-      } catch (err) { toast(err.message, true); }
+        if (modalStillOpen(modalId)) {
+          dismissModal();
+          toast(isEdit ? 'Status page updated' : 'Status page created');
+        }
+      } catch (err) {
+        if (modalStillOpen(modalId)) {
+          saving = false;
+          endModalSave(submitBtn);
+          toast(err.message, true);
+        }
+      }
     });
   }
 
   // ---------- settings ----------
-  async function loadSettings() {
+  async function loadSettings(routeSeq) {
+    const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const root = viewRoot();
     if (!root) return;
     let s;
     try { s = await api('/api/settings'); } catch (err) {
+      if (seq !== state.routeSeq) return;
       if (err.status === 401) { await boot(); return; }
       root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
       return;
     }
+    if (seq !== state.routeSeq) return;
+    document.title = 'Settings — buptime';
     root.innerHTML =
       '<div class="page-head"><div><h1>Settings</h1><p class="subtitle">Retention, authentication and maintenance.</p></div></div>' +
       '<section class="card glass">' +
@@ -1093,18 +1455,22 @@
   async function renderPublicStatus(slug) {
     if (state.publicTimer) { clearInterval(state.publicTimer); state.publicTimer = null; }
     startPolling(null);
+    const publicSeq = ++state.routeSeq;
     document.title = 'Status — buptime';
     const draw = async () => {
       let data;
       try {
         const res = await fetch('/api/public/status/' + encodeURIComponent(slug), { headers: { 'Accept': 'application/json' } });
+        if (publicSeq !== state.routeSeq) return;
         if (res.status === 404) {
           app.innerHTML = '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Status page not found</h3><p>This status page does not exist or is hidden.</p></div></div>';
           return;
         }
         if (!res.ok) throw new Error('request failed (' + res.status + ')');
         data = await res.json();
+        if (publicSeq !== state.routeSeq) return;
       } catch (err) {
+        if (publicSeq !== state.routeSeq) return;
         app.innerHTML = '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Unable to load status</h3><p>' + esc(err.message) + '</p></div></div>';
         return;
       }
@@ -1156,10 +1522,47 @@
   }
 
   // ---------- startup ----------
-  window.addEventListener('hashchange', () => {
-    if (location.pathname.startsWith('/status/') || location.pathname.startsWith('/s/')) return;
-    renderAdminRoute();
+  async function handleRoute() {
+    migrateLegacyHash();
+    if (location.pathname.startsWith('/status/') || location.pathname.startsWith('/s/')) {
+      await boot();
+      applyRouteScroll();
+      return;
+    }
+    if (state.publicTimer) { clearInterval(state.publicTimer); state.publicTimer = null; }
+    if (!state.auth) { await boot(); applyRouteScroll(); return; }
+    if (!state.auth.authenticated) {
+      clearModalDom({ restoreFocus: false });
+      startPolling(null);
+      renderAuth(state.auth.needs_setup);
+      applyRouteScroll();
+      return;
+    }
+    await renderAdminRoute();
+    applyRouteScroll();
+  }
+  document.addEventListener('click', (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const target = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!target || (target.target && target.target !== '_self') || target.hasAttribute('download')) return;
+    const url = new URL(target.href, location.href);
+    if (url.origin !== location.origin || !isAppPath(url.pathname)) return;
+    e.preventDefault();
+    if (url.pathname + url.search === location.pathname + location.search && location.hash === url.hash) {
+      handleRoute();
+      return;
+    }
+    rememberScroll();
+    history.pushState({ buptime: true, scrollY: 0 }, '', url.pathname + url.search + url.hash);
+    state.routeScroll = 0;
+    handleRoute();
   });
+  window.addEventListener('popstate', () => {
+    const hs = history.state;
+    state.routeScroll = hs && typeof hs.scrollY === 'number' ? hs.scrollY : 0;
+    handleRoute();
+  });
+  window.addEventListener('hashchange', () => { if (migrateLegacyHash()) handleRoute(); });
   window.addEventListener('resize', () => {
     if (document.querySelector('.nav-puddle')) positionNavPuddle(false);
   });
@@ -1167,8 +1570,13 @@
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then((reg) => {
+        const check = () => { reg.update().catch(() => {}); };
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+        window.addEventListener('online', check);
+      }).catch(() => {});
     });
   }
+  migrateLegacyHash();
   boot();
 })();

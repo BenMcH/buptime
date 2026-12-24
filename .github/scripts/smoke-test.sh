@@ -79,6 +79,23 @@ for path, ctype, needle in assets:
             assert needle.encode() in body.lower(), path
         print(f"asset {path}: {resp.status} {got} ({len(body)} bytes)")
 
+# URL-routed app shell deep links must survive reload/back/forward.
+deep_links = [
+    "/monitors",
+    "/monitors/999/edit",
+    "/notifications/new",
+    "/status-pages/999/edit",
+    "/settings",
+]
+for path in deep_links:
+    with urllib.request.urlopen(base + path, timeout=5) as resp:
+        body = resp.read()
+        got = resp.headers.get("Content-Type", "")
+        assert resp.status == 200 and "text/html" in got, (path, resp.status, got)
+        assert b"/app.js" in body and b"buptime" in body.lower(), path
+        assert "no-cache" in resp.headers.get("Cache-Control", "").lower(), (path, resp.headers.get("Cache-Control"))
+        print(f"deep link {path}: {resp.status} {got}")
+
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 

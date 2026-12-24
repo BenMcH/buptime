@@ -236,6 +236,7 @@ pub fn map_kuma_monitor(row: view KumaMonitorRow) -> Option<MappedMonitor> {
                 dns_type: "A".clone(),
                 dns_server: "".clone(),
                 notes,
+                member_ids: Vec.new<i64>(),
             },
         })
     } else if kind == "ping" {
@@ -262,6 +263,7 @@ pub fn map_kuma_monitor(row: view KumaMonitorRow) -> Option<MappedMonitor> {
                 dns_type: "A".clone(),
                 dns_server: "".clone(),
                 notes,
+                member_ids: Vec.new<i64>(),
             },
         })
     } else if kind == "dns" {
@@ -293,6 +295,7 @@ pub fn map_kuma_monitor(row: view KumaMonitorRow) -> Option<MappedMonitor> {
                 dns_type,
                 dns_server,
                 notes,
+                member_ids: Vec.new<i64>(),
             },
         })
     } else {
@@ -318,6 +321,7 @@ pub fn map_kuma_monitor(row: view KumaMonitorRow) -> Option<MappedMonitor> {
                 dns_type: "A".clone(),
                 dns_server: "".clone(),
                 notes,
+                member_ids: Vec.new<i64>(),
             },
         })
     }

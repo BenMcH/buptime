@@ -5,6 +5,26 @@ priv fn test_near(a: f64, b: f64) -> bool {
     d < 0.000001 && d > -0.000001
 }
 
+priv fn test_monitor_input(name: str, kind: str, target: str, member_ids: Vec<i64>) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 2000i64,
+        retries: 0i64,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        notes: "".clone(),
+        member_ids: member_ids.clone(),
+    }
+}
+
 test "parse_kuma_time handles seconds, milliseconds and UTC text" {
     assert parse_kuma_time("1700000000") == .Some(1700000000i64)
     assert parse_kuma_time("1700000000123") == .Some(1700000000i64)
@@ -216,6 +236,7 @@ test "store aggregates uptime stats and prunes old heartbeats" {
             dns_type: "A".clone(),
             dns_server: "".clone(),
             notes: "",
+            member_ids: Vec.new<i64>(),
         }
         let m = insert_monitor(input, 100i64, 160i64)?
         insert_heartbeat(m.id, 1000i64, "up", 10.0, 200i64, "")?
@@ -487,4 +508,315 @@ test "icmp echo build, checksum and reply parsing" {
     assert !icmp_parse_reply(reply.view_of(), 0x1234u16, 2u16)
     assert !icmp_parse_reply(reply.view_of(), 0x9999u16, 1u16)
     assert !icmp_parse_reply(reply.view_of()[0..10u64], 0x1234u16, 1u16)
+}
+
+
+test "group aggregation handles down, healthy, pending, unknown and empty" {
+    let down_statuses: Vec<str> = ["up", "down", "pending"]
+    assert aggregate_group_status(down_statuses) == "down"
+    let up_statuses: Vec<str> = ["up", "up"]
+    assert aggregate_group_status(up_statuses) == "up"
+    let pending_statuses: Vec<str> = ["up", "pending"]
+    assert aggregate_group_status(pending_statuses) == "pending"
+    let unknown_statuses: Vec<str> = ["up", "something-unknown"]
+    assert aggregate_group_status(unknown_statuses) == "pending"
+    let none_statuses: Vec<str> = []
+    assert aggregate_group_status(none_statuses) == "pending"
+}
+
+test "group monitors persist members, aggregate state and cascade deletion" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        init_schema()?
+        let m1_input = MonitorInput {
+            name: "One",
+            kind: "http",
+            target: "http://one.test/",
+            port: 0i64,
+            interval_sec: 60i64,
+            timeout_ms: 2000i64,
+            retries: 0i64,
+            enabled: true,
+            method: "GET",
+            expected_status: 0i64,
+            keyword: "",
+            dns_type: "A".clone(),
+            dns_server: "".clone(),
+            notes: "",
+            member_ids: Vec.new<i64>(),
+        }
+        let m1 = insert_monitor(m1_input, 100i64, 160i64)?
+        let m2_input = MonitorInput {
+            name: "Two",
+            kind: "http",
+            target: "http://two.test/",
+            port: 0i64,
+            interval_sec: 60i64,
+            timeout_ms: 2000i64,
+            retries: 0i64,
+            enabled: true,
+            method: "GET",
+            expected_status: 0i64,
+            keyword: "",
+            dns_type: "A".clone(),
+            dns_server: "".clone(),
+            notes: "",
+            member_ids: Vec.new<i64>(),
+        }
+        let m2 = insert_monitor(m2_input, 100i64, 160i64)?
+        update_monitor_state(m1.id, "up", 10.0, 100i64, 0i64, 160i64)?
+        update_monitor_state(m2.id, "up", 20.0, 100i64, 0i64, 160i64)?
+        let member_ids: Vec<i64> = Vec.new()
+        member_ids.push(m1.id)
+        member_ids.push(m2.id)
+        let g_input = MonitorInput {
+            name: "Stack",
+            kind: "group",
+            target: "",
+            port: 0i64,
+            interval_sec: 60i64,
+            timeout_ms: 2000i64,
+            retries: 0i64,
+            enabled: true,
+            method: "GET",
+            expected_status: 0i64,
+            keyword: "",
+            dns_type: "A".clone(),
+            dns_server: "".clone(),
+            notes: "",
+            member_ids,
+        }
+        let g = insert_monitor(g_input, 100i64, 160i64)?
+        assert g.kind == "group"
+        assert g.target == ""
+        let ids: Vec<i64> = list_group_member_ids(g.id)?
+        assert ids.len() == 2u64
+        assert (ids.get_cloned(0) ?? 0i64) == m1.id
+        assert (ids.get_cloned(1) ?? 0i64) == m2.id
+
+        update_monitor_state(m2.id, "down", 5.0, 101i64, 1i64, 161i64)?
+        let .Some(e1) = evaluate_group_monitor(g.id, 100i64)? else { assert false; return }
+        assert e1.monitor.last_status == "down"
+        assert e1.event == "down"
+        assert std.text.contains(e1.message, "member down")
+        let .Some(e2) = evaluate_group_monitor(g.id, 101i64)? else { assert false; return }
+        assert e2.monitor.last_status == "down"
+        assert e2.event == ""
+        update_monitor_state(m2.id, "pending", 5.0, 102i64, 1i64, 162i64)?
+        let .Some(e3) = evaluate_group_monitor(g.id, 102i64)? else { assert false; return }
+        assert e3.monitor.last_status == "pending"
+        assert e3.event == ""
+        update_monitor_state(m2.id, "up", 20.0, 103i64, 0i64, 163i64)?
+        let .Some(e4) = evaluate_group_monitor(g.id, 103i64)? else { assert false; return }
+        assert e4.monitor.last_status == "up"
+        assert e4.event == "up"
+        let .Some(e4b) = evaluate_group_monitor(g.id, 104i64)? else { assert false; return }
+        assert e4b.event == ""
+
+        let one: Vec<i64> = [m1.id]
+        set_group_member_ids(g.id, one)?
+        let ids2: Vec<i64> = list_group_member_ids(g.id)?
+        assert ids2.len() == 1u64
+        assert (ids2.get_cloned(0) ?? 0i64) == m1.id
+        let hbs: Vec<HeartbeatRow> = list_heartbeats(g.id, 0i64, 100u64)?
+        assert hbs.len() == 5u64
+
+        let removed: i64 = delete_monitor(m1.id)?
+        assert removed == 1i64
+        assert list_group_member_ids(g.id)?.len() == 0u64
+        let .Some(e5) = evaluate_group_monitor(g.id, 105i64)? else { assert false; return }
+        assert e5.monitor.last_status == "pending"
+        assert e5.message == "no group members"
+    }
+}
+
+test "group cycles are detected and deleting a member clears parent membership" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let empty_ids: Vec<i64> = Vec.new()
+        let a_input = MonitorInput {
+            name: "Group A",
+            kind: "group",
+            target: "",
+            port: 0i64,
+            interval_sec: 60i64,
+            timeout_ms: 2000i64,
+            retries: 0i64,
+            enabled: true,
+            method: "GET",
+            expected_status: 0i64,
+            keyword: "",
+            dns_type: "A".clone(),
+            dns_server: "".clone(),
+            notes: "",
+            member_ids: empty_ids,
+        }
+        let a = insert_monitor(a_input, 100i64, 160i64)?
+        let b_members: Vec<i64> = [a.id]
+        let b_input = MonitorInput {
+            name: "Group B",
+            kind: "group",
+            target: "",
+            port: 0i64,
+            interval_sec: 60i64,
+            timeout_ms: 2000i64,
+            retries: 0i64,
+            enabled: true,
+            method: "GET",
+            expected_status: 0i64,
+            keyword: "",
+            dns_type: "A".clone(),
+            dns_server: "".clone(),
+            notes: "",
+            member_ids: b_members,
+        }
+        let b = insert_monitor(b_input, 100i64, 160i64)?
+        assert group_would_cycle(a.id, [a.id])
+        assert group_would_cycle(a.id, [b.id])
+        assert !group_would_cycle(b.id, [a.id])
+        let removed: i64 = delete_monitor(a.id)?
+        assert removed == 1i64
+        assert list_group_member_ids(b.id)?.len() == 0u64
+        let parents: Vec<i64> = list_group_parent_ids(a.id)?
+        assert parents.len() == 0u64
+    }
+}
+
+test "group propagation updates enabled ancestors promptly and skips disabled groups" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Member", "http", "http://m.test/", Vec.new<i64>()), 100i64, 160i64)?
+        update_monitor_state(m.id, "up", 5.0, 100i64, 0i64, 160i64)?
+        let c_members: Vec<i64> = [m.id]
+        let c = insert_monitor(test_monitor_input("Child", "group", "", c_members), 100i64, 160i64)?
+        let p_members: Vec<i64> = [c.id]
+        let p = insert_monitor(test_monitor_input("Parent", "group", "", p_members), 100i64, 160i64)?
+        let d_members: Vec<i64> = [m.id]
+        let d_input = test_monitor_input("Disabled", "group", "", d_members)
+        d_input.enabled = false
+        let d = insert_monitor(d_input, 100i64, 160i64)?
+        let started: Vec<GroupEvalResult> = evaluate_group_ancestors(m.id, 100i64)?
+        assert started.len() == 2u64
+        let .Some(c_row0) = get_monitor(c.id)? else { assert false; return }
+        let .Some(p_row0) = get_monitor(p.id)? else { assert false; return }
+        assert c_row0.last_status == "up"
+        assert p_row0.last_status == "up"
+        let .Some(d_row0) = get_monitor(d.id)? else { assert false; return }
+        assert d_row0.last_status == "pending"
+        assert list_heartbeats(d.id, 0i64, 100u64)?.len() == 0u64
+
+        // Short outage between periodic samples propagates down immediately.
+        update_monitor_state(m.id, "down", 1.0, 101i64, 1i64, 161i64)?
+        let down_evals: Vec<GroupEvalResult> = evaluate_group_ancestors(m.id, 101i64)?
+        assert down_evals.len() == 2u64
+        let .Some(c_row1) = get_monitor(c.id)? else { assert false; return }
+        let .Some(p_row1) = get_monitor(p.id)? else { assert false; return }
+        assert c_row1.last_status == "down"
+        assert p_row1.last_status == "down"
+        let .Some(c_eval1) = down_evals.get_view(0) else { assert false; return }
+        assert c_eval1.monitor.id == c.id && c_eval1.event == "down"
+        let .Some(d_row1) = get_monitor(d.id)? else { assert false; return }
+        assert d_row1.last_status == "pending"
+        assert list_heartbeats(d.id, 0i64, 100u64)?.len() == 0u64
+
+        // Recovery also propagates promptly when the member comes back up.
+        update_monitor_state(m.id, "up", 2.0, 102i64, 0i64, 162i64)?
+        let up_evals: Vec<GroupEvalResult> = evaluate_group_ancestors(m.id, 102i64)?
+        assert up_evals.len() == 2u64
+        let .Some(c_row2) = get_monitor(c.id)? else { assert false; return }
+        let .Some(p_row2) = get_monitor(p.id)? else { assert false; return }
+        assert c_row2.last_status == "up"
+        assert p_row2.last_status == "up"
+        let .Some(c_eval2) = up_evals.get_view(0) else { assert false; return }
+        assert c_eval2.monitor.id == c.id && c_eval2.event == "up"
+
+        // Editing a disabled group does not evaluate it or notify.
+        set_group_member_ids(d.id, [m.id])?
+        let disabled_edit: Vec<GroupEvalResult> = evaluate_group_chain([d.id], 103i64)?
+        assert disabled_edit.len() == 0u64
+        let .Some(d_row2) = get_monitor(d.id)? else { assert false; return }
+        assert d_row2.last_status == "pending"
+        assert list_heartbeats(d.id, 0i64, 100u64)?.len() == 0u64
+
+        // Deleting a member updates enabled parents but still skips disabled ones.
+        let parents_before: Vec<i64> = list_group_parent_ids(m.id)?
+        let removed: i64 = delete_monitor(m.id)?
+        assert removed == 1i64
+        let after_delete: Vec<GroupEvalResult> = evaluate_group_chain(parents_before, 104i64)?
+        assert after_delete.len() == 2u64
+        let .Some(c_row3) = get_monitor(c.id)? else { assert false; return }
+        let .Some(p_row3) = get_monitor(p.id)? else { assert false; return }
+        assert c_row3.last_status == "pending"
+        assert p_row3.last_status == "pending"
+        let .Some(d_row3) = get_monitor(d.id)? else { assert false; return }
+        assert d_row3.last_status == "pending"
+        assert list_group_member_ids(d.id)?.len() == 0u64
+        assert list_heartbeats(d.id, 0i64, 100u64)?.len() == 0u64
+    }
+}
+
+test "group evaluation orders children before parents across affected groups" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Leaf", "http", "http://leaf.test/", Vec.new<i64>()), 100i64, 160i64)?
+        update_monitor_state(m.id, "down", 1.0, 100i64, 1i64, 160i64)?
+        let p_members0: Vec<i64> = [m.id]
+        let p = insert_monitor(test_monitor_input("Parent", "group", "", p_members0), 100i64, 160i64)?
+        let c_members: Vec<i64> = [m.id]
+        let c = insert_monitor(test_monitor_input("Child", "group", "", c_members), 100i64, 160i64)?
+        let p_members: Vec<i64> = [m.id, c.id]
+        set_group_member_ids(p.id, p_members)?
+        let initial: Vec<GroupEvalResult> = evaluate_group_ancestors(m.id, 100i64)?
+        assert initial.len() == 2u64
+        let .Some(p_row0) = get_monitor(p.id)? else { assert false; return }
+        assert p_row0.last_status == "down"
+
+        update_monitor_state(m.id, "up", 2.0, 101i64, 0i64, 161i64)?
+        let evals: Vec<GroupEvalResult> = evaluate_group_ancestors(m.id, 101i64)?
+        assert evals.len() == 2u64
+        let .Some(first) = evals.get_view(0) else { assert false; return }
+        let .Some(second) = evals.get_view(1) else { assert false; return }
+        assert first.monitor.id == c.id
+        assert first.event == "up"
+        assert second.monitor.id == p.id
+        assert second.monitor.last_status == "up"
+        assert second.event == "up"
+    }
+}
+
+test "group failure marker suppresses repeated down alerts until recovery" {
+    provide { sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Member", "http", "http://m.test/", Vec.new<i64>()), 100i64, 160i64)?
+        update_monitor_state(m.id, "down", 1.0, 100i64, 1i64, 160i64)?
+        let g_members: Vec<i64> = [m.id]
+        let g = insert_monitor(test_monitor_input("Stack", "group", "", g_members), 100i64, 160i64)?
+        let .Some(e1) = evaluate_group_monitor(g.id, 100i64)? else { assert false; return }
+        assert e1.monitor.last_status == "down"
+        assert e1.event == "down"
+        assert e1.monitor.consecutive_failures > 0i64
+
+        update_monitor_state(m.id, "pending", 1.0, 101i64, 1i64, 161i64)?
+        let .Some(e2) = evaluate_group_monitor(g.id, 101i64)? else { assert false; return }
+        assert e2.monitor.last_status == "pending"
+        assert e2.event == ""
+        assert e2.monitor.consecutive_failures > 0i64
+
+        update_monitor_state(m.id, "down", 1.0, 102i64, 2i64, 162i64)?
+        let .Some(e3) = evaluate_group_monitor(g.id, 102i64)? else { assert false; return }
+        assert e3.monitor.last_status == "down"
+        assert e3.event == ""
+        assert e3.monitor.consecutive_failures > 1i64
+
+        update_monitor_state(m.id, "up", 2.0, 103i64, 0i64, 163i64)?
+        let .Some(e4) = evaluate_group_monitor(g.id, 103i64)? else { assert false; return }
+        assert e4.monitor.last_status == "up"
+        assert e4.event == "up"
+        assert e4.monitor.consecutive_failures == 0i64
+
+        update_monitor_state(m.id, "down", 1.0, 104i64, 1i64, 164i64)?
+        let .Some(e5) = evaluate_group_monitor(g.id, 104i64)? else { assert false; return }
+        assert e5.monitor.last_status == "down"
+        assert e5.event == "down"
+    }
 }
