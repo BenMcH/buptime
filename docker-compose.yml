@@ -1,0 +1,23 @@
+services:
+  buptime:
+    image: ghcr.io/benmch/buptime:0.1.0
+    container_name: buptime
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Replace this placeholder before exposing the instance.
+      BUPTIME_ADMIN_PASSWORD: "change-me-to-a-long-password"
+      BUPTIME_RETENTION_DAYS: "14"
+    volumes:
+      - buptime-data:/data
+    # Native raw ICMP for ping monitors (the scratch image has no /bin/ping).
+    cap_add:
+      - NET_RAW
+    # Optional hardening: the app only writes to /data (and scratch /tmp).
+    # read_only: true
+    # tmpfs:
+    #   - /tmp
+
+volumes:
+  buptime-data:

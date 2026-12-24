@@ -1,5 +1,7 @@
 # buptime
 
+[![CI](https://github.com/BenMcH/buptime/actions/workflows/ci.yml/badge.svg)](https://github.com/BenMcH/buptime/actions/workflows/ci.yml)
+
 Lightweight, self-hosted uptime monitoring in [Blood](https://github.com/anomalyco/blood) 0.0.19 — a small homelab-friendly alternative to Uptime Kuma.
 
 One native binary serves a JSON API, a dark blood-themed installable PWA dashboard, public status pages, notification dispatch, and SQLite (WAL) storage. The scheduler runs alongside the HTTP server in structured tasks and probes HTTP(S), TCP, ICMP ping and DNS targets with jittered offsets so monitors do not all fire at once.
@@ -80,6 +82,55 @@ Environment variables:
 
 - `BUPTIME_ADMIN_PASSWORD` — admin password (takes precedence over the stored password).
 - `BUPTIME_RETENTION_DAYS` — initial retention days when `--retention-days` is not passed (default 14). Retention can also be changed from Settings in the UI.
+
+## Docker
+
+Prebuilt `linux/amd64` images are published to GitHub Container Registry:
+
+- `ghcr.io/benmch/buptime:0.1.0` (also tagged `0.1` and `latest`)
+
+The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
+
+### Docker run
+
+```sh
+docker run -d --name buptime --restart unless-stopped \
+  -p 8080:8080 \
+  -v buptime-data:/data \
+  -e BUPTIME_ADMIN_PASSWORD='choose-a-long-password' \
+  --cap-add=NET_RAW \
+  ghcr.io/benmch/buptime:0.1.0
+```
+
+Open <http://127.0.0.1:8080/>.
+
+### Docker Compose
+
+Edit `BUPTIME_ADMIN_PASSWORD` in `docker-compose.yml` (or override it) and start:
+
+```sh
+docker compose up -d
+```
+
+The compose file uses the named volume `buptime-data` for `/data`, publishes port `8080`, sets `restart: unless-stopped`, and adds `cap_add: [NET_RAW]`.
+
+### Container notes
+
+- **Environment**: `BUPTIME_ADMIN_PASSWORD` (admin password; first-run setup is also supported), `BUPTIME_RETENTION_DAYS` (default `14`).
+- **Volume**: `/data` holds `buptime.db` (SQLite WAL database). Mount a volume there to persist monitors, heartbeats, sessions, notifications, and status pages.
+- **Flags**: the default command is `--host 0.0.0.0 --port 8080 --db /data/buptime.db --ui-dir /app/ui`; pass extra flags after the image name to override.
+- **DNS**: with a blank `dns_server`, DNS monitors read the container's `/etc/resolv.conf`. `/etc/hosts` and `/etc/resolv.conf` are provided by Docker at runtime; the image includes glibc's `libnss_dns`/`libnss_files` modules and `/etc/nsswitch.conf`.
+- **HTTPS**: the image includes the Ubuntu CA bundle at `/etc/ssl/certs/ca-certificates.crt` (with `/etc/ssl/cert.pem` and `/etc/ssl/ca-bundle.pem` symlinks), so HTTPS monitors validate public certificates.
+- **ICMP ping**: the scratch image has no `/bin/ping`. Native raw IPv4 ICMP needs `CAP_NET_RAW`; run with `--cap-add=NET_RAW` (or compose `cap_add: [NET_RAW]`). The non-root entrypoint carries `cap_net_raw+p` and promotes it to an ambient capability when the runtime's bounding set allows it. Docker includes `NET_RAW` by default, and compose adds it explicitly. If all capabilities are dropped (for example `--cap-drop=ALL` without re-adding `--cap-add=NET_RAW`), the container still starts but ping monitors fail with `ping unavailable` (on images with an iputils `/bin/ping` present this surfaces as `permission denied`).
+- **Platform**: currently published as `linux/amd64` only.
+- **Build locally**: `docker build -t buptime:local .` installs the pinned Blood 0.0.19 toolchain (SHA-256 verified) in an Ubuntu 24.04 builder, builds with `BLOOD_CPU=generic` and `--release --opt z --lto full`, then copies only the runtime files into `scratch`. The build needs network access to GitHub for the toolchain and locked Blood dependencies.
+
+## CI and releases
+
+- `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build, and a container smoke test covering `/api/health`, PWA assets, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
+- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.1.0`), minor (`0.1`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
+
+Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
 
 ## How it works
 
@@ -223,7 +274,11 @@ api.blood             API router, auth enforcement, static file serving
 import_kuma.blood     Uptime Kuma schema-tolerant importer
 tests.blood           12 Blood unit tests (mapping, import, migration/stats/pruning, masking, jitter, ping/DNS/ICMP parsing, local probes)
 ui/                   PWA HTML/CSS/JS, manifest, service worker, icons
-deploy/               sample systemd unit
+deploy/               sample systemd unit and container entrypoint.c
+Dockerfile            multi-stage Ubuntu 24.04 builder -> scratch runtime
+.dockerignore         minimal Docker build context
+docker-compose.yml    example compose deployment
+.github/workflows/    CI and release workflows
 ```
 
 Commands:

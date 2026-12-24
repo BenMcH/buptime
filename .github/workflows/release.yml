@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binary:
+    name: Build release binary
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-toolchain-0.0.19-linux-x86_64
+
+      - name: Install Blood 0.0.19 and Clang
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/toolchains/v0.0.19/blood" ]; then
+            curl -fsSL -o /tmp/blood.tar.gz \
+              "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz"
+            echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  /tmp/blood.tar.gz" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v0.0.19"
+            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.19"
+            rm -f /tmp/blood.tar.gz
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn toolchains/v0.0.19 "$HOME/.blood/default"
+          ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+          ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libc6-dev
+
+      - name: Fetch locked dependencies
+        env:
+          BLOOD_CPU: generic
+        run: blood pkg fetch
+
+      - name: Check, test, lint
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood check
+          blood test
+          blood lint
+
+      - name: Build release binary
+        env:
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p dist
+          blood build --release --opt z --lto full -o dist/buptime-linux-x86_64
+          ./dist/buptime-linux-x86_64 --version
+          (cd dist && sha256sum buptime-linux-x86_64 > buptime-linux-x86_64.sha256 && sha256sum -c buptime-linux-x86_64.sha256)
+          ls -lh dist
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binary
+          path: |
+            dist/buptime-linux-x86_64
+            dist/buptime-linux-x86_64.sha256
+          retention-days: 7
+
+  docker:
+    name: Build & push GHCR image
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/benmch/buptime
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Smoke test published image
+        run: |
+          IMAGE="ghcr.io/benmch/buptime@${{ steps.build.outputs.digest }}"
+          docker pull "$IMAGE"
+          .github/scripts/smoke-test.sh "$IMAGE"
+
+      - name: Report image digest and size
+        run: |
+          IMAGE="ghcr.io/benmch/buptime@${{ steps.build.outputs.digest }}"
+          size=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+          echo "Digest: ${{ steps.build.outputs.digest }}"
+          echo "Image size: $(numfmt --to=iec-i --suffix=B "$size") ($size bytes)"
+          {
+            echo "### GHCR image"
+            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo "- Size: $(numfmt --to=iec-i --suffix=B "$size") ($size bytes)"
+            echo "- Tags: \`${{ steps.meta.outputs.tags }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Try to make GHCR package public
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PATCH /user/packages/container/buptime -f visibility=public
+
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-24.04
+    needs:
+      - build-binary
+      - docker
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binary
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ needs.docker.outputs.digest }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          MAJOR_MINOR="${TAG%.*}"
+          cat > release-notes.md <<'NOTES'
+          ## buptime @@REF_NAME@@
+
+          Lightweight self-hosted uptime monitor built with Blood 0.0.19.
+
+          ### Container image
+
+          - Image: `ghcr.io/benmch/buptime:@@TAG@@` (also tagged `@@MAJOR_MINOR@@` and `latest`)
+          - Digest: `@@DIGEST@@`
+          - Platform: `linux/amd64`
+          - Runtime: `scratch` rootfs, non-root UID 65532, SQLite data in `/data`
+
+          ```sh
+          docker run -d --name buptime --restart unless-stopped \
+            -p 8080:8080 -v buptime-data:/data \
+            -e BUPTIME_ADMIN_PASSWORD='change-me-to-a-long-password' \
+            --cap-add=NET_RAW \
+            ghcr.io/benmch/buptime:@@TAG@@
+          ```
+
+          `--cap-add=NET_RAW` is required for native raw ICMP ping monitors (the scratch image has no `/bin/ping`). The image includes glibc, NSS DNS/files modules, and CA certificates for DNS and HTTPS probes.
+
+          ### Binary
+
+          - `buptime-linux-x86_64` — stripped glibc-dynamic binary built with `BLOOD_CPU=generic`, `--opt z --lto full`
+          - `buptime-linux-x86_64.sha256` — SHA-256 checksum
+          NOTES
+          sed -i \
+            -e "s|@@REF_NAME@@|${GITHUB_REF_NAME}|g" \
+            -e "s|@@TAG@@|${TAG}|g" \
+            -e "s|@@MAJOR_MINOR@@|${MAJOR_MINOR}|g" \
+            -e "s|@@DIGEST@@|${IMAGE_DIGEST}|g" \
+            release-notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/buptime-linux-x86_64 dist/buptime-linux-x86_64.sha256 --clobber
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "buptime ${GITHUB_REF_NAME}" --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/buptime-linux-x86_64 dist/buptime-linux-x86_64.sha256 \
+              --title "buptime ${GITHUB_REF_NAME}" --notes-file release-notes.md
+          fi

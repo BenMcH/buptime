@@ -1,0 +1,27 @@
+# Version control and CI
+.git
+.github
+
+# Blood build store and compiled artifacts
+.blood
+/buptime
+/buptime-debug
+dist
+
+# Runtime data and logs
+*.db
+*.db-*
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-*
+*.log
+
+# Docs and screenshots are not needed in the build context
+docs
+README.md
+AGENTS.md
+
+# Deployment files not used by the image build
+deploy/buptime.service
+docker-compose.yml
