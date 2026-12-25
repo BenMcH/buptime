@@ -253,28 +253,3 @@ pub fn evaluate_group_ancestors(monitor_id: i64, now: i64) -> Vec<GroupEvalResul
     if parents.len() == 0u64 { return Vec.new<GroupEvalResult>() }
     evaluate_group_chain(parents, now)?
 }
-
-/// Queue a group transition alert (idempotent with the alert already enqueued
-/// atomically by evaluate_group_monitor). Never blocks on network delivery.
-pub fn dispatch_group_result(res: view GroupEvalResult) needs { sql.Db } {
-    if res.event.len() == 0 { return }
-    let alert_msg: str = if res.event == "down" {
-        if res.message.len() > 0 { res.message.clone() } else { "group is down".clone() }
-    } else {
-        "recovered".clone()
-    }
-    let ts: i64 = if res.monitor.last_checked_at > 0i64 { res.monitor.last_checked_at } else { 0i64 }
-    let _ = try {
-        enqueue_monitor_alert(
-            res.monitor.id,
-            res.monitor.name.clone(),
-            res.event.clone(),
-            res.monitor.last_status.clone(),
-            alert_msg,
-            res.latency_ms,
-            ts,
-        )?
-    } catch {
-        _ => 0i64
-    }
-}

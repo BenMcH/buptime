@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS notification_events (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_notification_events_created ON notification_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_events_monitor ON notification_events(monitor_id,created_at,id);
 CREATE TABLE IF NOT EXISTS notification_outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   dedup_key TEXT NOT NULL UNIQUE,
@@ -106,6 +107,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_outbox_due ON notification_outbox(state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_notification_outbox_monitor ON notification_outbox(monitor_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS maintenance_windows (monitor_id INTEGER PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE, start_at INTEGER NOT NULL, end_at INTEGER NOT NULL, message TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS status_pages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   slug TEXT NOT NULL UNIQUE,
@@ -186,6 +188,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     init_stats_schema()?
     init_daily()?
     init_incidents()?
+    init_policy()?
 }
 
 @derive(sql.Row)
@@ -525,6 +528,7 @@ pub fn update_monitor_state(
     consecutive_failures: i64,
     next_check_at: i64,
 ) needs { sql.Db } fails { sql.Error } {
+    let down = last_status == "down"
     let _ = sql.exec(
         "UPDATE monitors SET last_status=?, last_latency_ms=?, last_checked_at=?, consecutive_failures=?, next_check_at=?, manual_pending=0 WHERE id=?",
         [
@@ -536,6 +540,17 @@ pub fn update_monitor_state(
             sql.int(id),
         ],
     )?
+    if down && last_checked_at > 0 {
+        // Only inspect the retry sequence when the trigger opens an incident.
+        let _ = sql.exec(
+            "UPDATE incidents SET first_failure_at=COALESCE((SELECT ts FROM heartbeats WHERE monitor_id=? AND ts<=? AND status!='up' ORDER BY ts DESC,id DESC LIMIT 1 OFFSET ?),started_at) WHERE monitor_id=? AND ended_at=0 AND first_failure_at=0",
+            [sql.int(id),sql.int(last_checked_at),sql.int(if consecutive_failures > 0 { consecutive_failures - 1 } else { 0i64 }),sql.int(id)],
+        )?
+        let _ = sql.exec(
+            "UPDATE incidents SET failed_checks=MAX(1,failed_checks,?), failure_reason=CASE WHEN failed_checks=0 THEN COALESCE((SELECT message FROM heartbeats WHERE monitor_id=? AND ts=first_failure_at AND status!='up' ORDER BY id ASC LIMIT 1),'') ELSE failure_reason END WHERE monitor_id=? AND ended_at=0",
+            [sql.int(consecutive_failures),sql.int(id),sql.int(id)],
+        )?
+    }
 }
 
 pub fn insert_heartbeat_in_tx(

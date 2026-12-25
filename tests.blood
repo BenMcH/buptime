@@ -1109,3 +1109,16 @@ test "failed delivery retry requires a live destination and is idempotent" {
         assert jobs.len() == 1u64
     }
 }
+
+test "maintenance and private silences can overlap and cancel independently" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Window", "tcp", "localhost", Vec.new<i64>()), 1, 1)?
+        save_silence(m.id, 10, 20)?
+        save_maintenance(m.id, 15, 25, "Replacement")?
+        assert alerts_silenced(m.id, 21)?
+        save_maintenance(m.id, 0, 0, "")?
+        assert !alerts_silenced(m.id, 21)?
+        assert alerts_silenced(m.id, 19)?
+    }
+}

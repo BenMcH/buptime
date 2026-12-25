@@ -1,5 +1,31 @@
 namespace buptime
 
+@derive(sql.Row)
+priv struct IncidentColumnRow {
+    priv cid: i64,
+    priv name: str,
+    priv r#type: str,
+    priv notnull: i64,
+    priv dflt_value: Option<str>,
+    priv pk: i64,
+}
+
+priv fn ensure_incident_column(column: str, decl: str) needs { sql.Db } fails { sql.Error } {
+    let cols: Vec<IncidentColumnRow> = sql.query_as<IncidentColumnRow>("PRAGMA table_info(incidents)", [])?
+    let found: bool = false
+    for i in 0..cols.len() {
+        let .Some(c) = cols.get_view(i) else { continue }
+        if c.name == column { found = true }
+    }
+    if !found {
+        let ddl: str = "ALTER TABLE incidents ADD COLUMN ".clone()
+        ddl.push(column)
+        ddl.push(" ")
+        ddl.push(decl)
+        let _ = sql.exec(ddl, [])?
+    }
+}
+
 // Transition triggers run in the same transaction as state changes for both
 // groups and probes. A pending retry is not evidence of recovery.
 pub fn init_incidents() needs { sql.Db } fails { sql.Error } {
@@ -10,11 +36,29 @@ CREATE TABLE IF NOT EXISTS incidents (
   monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
   started_at INTEGER NOT NULL,
   ended_at INTEGER NOT NULL DEFAULT 0,
-  acknowledged_at INTEGER NOT NULL DEFAULT 0
+  acknowledged_at INTEGER NOT NULL DEFAULT 0,
+  first_failure_at INTEGER NOT NULL DEFAULT 0,
+  failure_reason TEXT NOT NULL DEFAULT '',
+  failed_checks INTEGER NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  resolution TEXT NOT NULL DEFAULT '',
+  public_update TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS incident_open ON incidents(monitor_id) WHERE ended_at=0;
 CREATE INDEX IF NOT EXISTS incident_history ON incidents(monitor_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS incident_recent ON incidents(started_at DESC);
+""")?
+    // Existing databases may predate incident management fields.
+    ensure_incident_column("first_failure_at", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_incident_column("failure_reason", "TEXT NOT NULL DEFAULT ''")?
+    ensure_incident_column("failed_checks", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_incident_column("notes", "TEXT NOT NULL DEFAULT ''")?
+    ensure_incident_column("resolution", "TEXT NOT NULL DEFAULT ''")?
+    ensure_incident_column("public_update", "TEXT NOT NULL DEFAULT ''")?
+    ensure_incident_column("updated_at", "INTEGER NOT NULL DEFAULT 0")?
+    // Keep the same transition triggers as 0.3 for upgraded databases.
+    sql.exec_script("""
 CREATE TRIGGER IF NOT EXISTS incident_begin AFTER UPDATE OF last_status ON monitors
 WHEN NEW.last_status='down' AND NEW.last_checked_at>0
 BEGIN
@@ -26,8 +70,10 @@ BEGIN
   UPDATE incidents SET ended_at=NEW.last_checked_at
   WHERE monitor_id=NEW.id AND ended_at=0 AND started_at<=NEW.last_checked_at;
 END;
-INSERT OR IGNORE INTO incidents(monitor_id,started_at)
-SELECT id,last_checked_at FROM monitors WHERE last_status='down' AND last_checked_at>0;
+UPDATE incidents SET first_failure_at=started_at, failed_checks=1, failure_reason=COALESCE((SELECT message FROM heartbeats h WHERE h.monitor_id=incidents.monitor_id AND h.ts=incidents.started_at AND h.status<>'up' ORDER BY h.id DESC LIMIT 1),'') WHERE first_failure_at=0;
+INSERT OR IGNORE INTO incidents(monitor_id,started_at,first_failure_at,failed_checks)
+SELECT id,last_checked_at,last_checked_at,CASE WHEN consecutive_failures>0 THEN consecutive_failures ELSE 1 END
+FROM monitors WHERE last_status='down' AND last_checked_at>0;
 """)?
 }
 
@@ -38,6 +84,41 @@ struct IncidentRow {
     started_at: i64,
     ended_at: i64,
     acknowledged_at: i64,
+    first_failure_at: i64,
+    failure_reason: str,
+    failed_checks: i64,
+    notes: str,
+    resolution: str,
+    public_update: str,
+    updated_at: i64,
+}
+
+@derive(sql.Row)
+priv struct IncidentDeliveryRow {
+    priv id: i64,
+    priv channel_id: i64,
+    priv channel_name: str,
+    priv event: str,
+    priv ok: i64,
+    priv error: str,
+    priv created_at: i64,
+}
+
+fn save_incident_update(id: i64, notes: str, resolution: str, public_update: str) needs { sql.Db } fails { sql.Error } {
+    let changed = sql.exec(
+        "UPDATE incidents SET notes=?, resolution=?, public_update=?, updated_at=CAST(strftime('%s','now') AS INTEGER) WHERE id=?",
+        [sql.text(notes), sql.text(resolution), sql.text(public_update), sql.int(id)],
+    )?
+    if changed == 0 { fail sql.Error.NotFound }
+}
+
+priv fn incident_deliveries(r: view IncidentRow) -> Vec<IncidentDeliveryRow> needs { sql.Db } fails { sql.Error } {
+    let lower: i64 = if r.first_failure_at > 0 && r.first_failure_at < r.started_at { r.first_failure_at } else { r.started_at }
+    let upper: i64 = if r.ended_at > 0 { r.ended_at } else { 9_223_372_036_854_775_807i64 }
+    sql.query_as<IncidentDeliveryRow>(
+        "SELECT e.id AS id, e.channel_id AS channel_id, COALESCE(c.name,'') AS channel_name, e.event AS event, e.ok AS ok, e.error AS error, e.created_at AS created_at FROM notification_events e LEFT JOIN notification_channels c ON c.id=e.channel_id WHERE e.monitor_id=? AND e.created_at>=? AND e.created_at<=? ORDER BY e.created_at ASC, e.id ASC LIMIT 50",
+        [sql.int(r.monitor_id), sql.int(lower), sql.int(upper)],
+    )?
 }
 
 pub fn write_incidents(mut w: std.json.Writer, page_id: i64, monitor_id: i64) needs { sql.Db } fails { sql.Error } {
@@ -56,9 +137,34 @@ pub fn write_incidents(mut w: std.json.Writer, page_id: i64, monitor_id: i64) ne
         w.field_i64("monitor_id", r.monitor_id)
         w.field_i64("start", r.started_at)
         w.field_i64("end", r.ended_at)
+        w.field_str("public_update", r.public_update)
         if page_id == 0 {
             w.field_i64("id", r.id)
             w.field_i64("acknowledged_at", r.acknowledged_at)
+            w.field_i64("first_failure_at", if r.first_failure_at > 0 { r.first_failure_at } else { r.started_at })
+            w.field_str("failure_reason", r.failure_reason)
+            w.field_i64("failed_checks", r.failed_checks)
+            w.field_str("notes", r.notes)
+            w.field_str("resolution", r.resolution)
+            w.field_i64("updated_at", r.updated_at)
+            let service_name: str = if (try { get_monitor(r.monitor_id)? } catch { _ => .None }) is .Some(m) { m.name.clone() } else { "".clone() }
+            w.field_str("monitor_name", service_name)
+            let deliveries: Vec<IncidentDeliveryRow> = try { incident_deliveries(r)? } catch { _ => Vec.new<IncidentDeliveryRow>() }
+            w.key("deliveries")
+            w.begin_array()
+            for j in 0..deliveries.len() {
+                let .Some(d) = deliveries.get_view(j) else { continue }
+                w.begin_object()
+                w.field_i64("id", d.id)
+                w.field_i64("channel_id", d.channel_id)
+                w.field_str("channel_name", d.channel_name)
+                w.field_str("event", d.event)
+                w.field_bool("ok", d.ok != 0)
+                w.field_str("error", d.error)
+                w.field_i64("created_at", d.created_at)
+                w.end_object()
+            }
+            w.end_array()
         }
         w.end_object()
     }

@@ -11,6 +11,7 @@ fn monitor_silence(id: i64) -> Option<Silence> needs { sql.Db } fails { sql.Erro
 }
 
 fn alerts_silenced(id: i64, ts: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if maintenance_window(id)? is .Some(window) && ts >= window.start_at && ts < window.end_at { return true }
     if monitor_silence(id)? is .Some(s) { ts >= s.start_at && ts < s.end_at } else { false }
 }
 
@@ -20,4 +21,29 @@ fn save_silence(id: i64, start_at: i64, end_at: i64) needs { sql.Db } fails { sq
     } else {
         let _ = sql.exec("INSERT OR REPLACE INTO alert_silences(monitor_id,start_at,end_at) VALUES(?,?,?)", [sql.int(id),sql.int(start_at),sql.int(end_at)])?
     }
+}
+
+@derive(sql.Row)
+struct MaintenanceWindow {
+    start_at: i64,
+    end_at: i64,
+    message: str,
+}
+
+fn maintenance_window(id: i64) -> Option<MaintenanceWindow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<MaintenanceWindow>("SELECT start_at,end_at,message FROM maintenance_windows WHERE monitor_id=?", [sql.int(id)])?
+}
+
+fn save_maintenance(id: i64, start_at: i64, end_at: i64, message: str) needs { sql.Db } fails { sql.Error } {
+    if end_at == 0 {
+        let _ = sql.exec("DELETE FROM maintenance_windows WHERE monitor_id=?", [sql.int(id)])?
+    } else {
+        let _ = sql.exec("INSERT OR REPLACE INTO maintenance_windows(monitor_id,start_at,end_at,message) VALUES(?,?,?,?)", [sql.int(id),sql.int(start_at),sql.int(end_at),sql.text(message)])?
+    }
+}
+
+fn write_maintenance(mut w: std.json.Writer, window: view MaintenanceWindow) {
+    w.field_i64("maintenance_start", window.start_at)
+    w.field_i64("maintenance_end", window.end_at)
+    w.field_str("maintenance_message", window.message)
 }

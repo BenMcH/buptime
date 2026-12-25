@@ -62,9 +62,11 @@ pub fn notification_retry_delay_sec(failed_attempts: i64) -> i64 {
     else { 300i64 }
 }
 
-/// Insert one durable outbox row. Must run inside the caller's transaction
-/// (rebound with sql.InTx) so heartbeat/state/queue changes commit atomically.
-pub fn enqueue_notification_outbox_row(
+/// Insert one durable outbox row with a fixed dedup key. Must run inside the
+/// caller's transaction (rebound with sql.InTx) so state/queue changes commit
+/// atomically.
+pub fn enqueue_notification_outbox_row_keyed(
+    key: str,
     channel_id: i64,
     monitor_id: i64,
     event: str,
@@ -74,7 +76,6 @@ pub fn enqueue_notification_outbox_row(
     latency_ms: f64,
     event_ts: i64,
 ) -> i64 needs { sql.Db } fails { sql.Error } {
-    let key: str = notification_dedup_key(monitor_id, channel_id, event.clone(), event_ts)
     sql.exec(
         "INSERT OR IGNORE INTO notification_outbox(dedup_key, channel_id, monitor_id, event, monitor_name, status, message, latency_ms, event_ts, attempts, max_attempts, next_attempt_at, state, lease_until, lease_token, last_error, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
         [
@@ -93,6 +94,32 @@ pub fn enqueue_notification_outbox_row(
             sql.int(event_ts),
             sql.int(event_ts),
         ],
+    )?
+}
+
+/// Insert one durable outbox row. Must run inside the caller's transaction
+/// (rebound with sql.InTx) so heartbeat/state/queue changes commit atomically.
+pub fn enqueue_notification_outbox_row(
+    channel_id: i64,
+    monitor_id: i64,
+    event: str,
+    monitor_name: str,
+    status: str,
+    message: str,
+    latency_ms: f64,
+    event_ts: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let key: str = notification_dedup_key(monitor_id, channel_id, event.clone(), event_ts)
+    enqueue_notification_outbox_row_keyed(
+        key,
+        channel_id,
+        monitor_id,
+        event,
+        monitor_name,
+        status,
+        message,
+        latency_ms,
+        event_ts,
     )?
 }
 

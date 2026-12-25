@@ -1,0 +1,155 @@
+namespace buptime
+
+priv fn incident_test_input(name: str) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: "http".clone(),
+        target: "http://localhost".clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 2000i64,
+        retries: 2i64,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+    }
+}
+
+priv fn incident_json_i64(n: std.json.DocNode, key: str) -> i64 {
+    if n.get(key) is .Some(v) {
+        if v.as_i64() is .Some(i) { i }
+        else if v.as_f64() is .Some(f) { f.to_i64() }
+        else { 0i64 }
+    } else {
+        0i64
+    }
+}
+
+priv fn incident_json_str(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+test "incident captures first failure, reason and failed check count" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(incident_test_input("Checkout API".clone()), 1i64, 1i64)?
+        insert_heartbeat_in_tx(m.id, 100i64, "pending".clone(), 5.0, 0i64, "first timeout".clone())?
+        update_monitor_state(m.id, "pending".clone(), 5.0, 100i64, 1i64, 110i64)?
+        insert_heartbeat_in_tx(m.id, 110i64, "pending".clone(), 5.0, 0i64, "second timeout".clone())?
+        update_monitor_state(m.id, "pending".clone(), 5.0, 110i64, 2i64, 120i64)?
+        insert_heartbeat_in_tx(m.id, 120i64, "down".clone(), 5.0, 0i64, "third timeout".clone())?
+        update_monitor_state(m.id, "down".clone(), 5.0, 120i64, 3i64, 130i64)?
+        let row: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        assert row.started_at == 120i64
+        assert row.first_failure_at == 100i64
+        assert row.failure_reason == "first timeout"
+        assert row.failed_checks == 3i64
+        insert_heartbeat_in_tx(m.id, 130i64, "down".clone(), 5.0, 0i64, "fourth timeout".clone())?
+        update_monitor_state(m.id, "down".clone(), 5.0, 130i64, 4i64, 140i64)?
+        let progressed: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        assert progressed.started_at == 120i64
+        assert progressed.first_failure_at == 100i64
+        assert progressed.failure_reason == "first timeout"
+        assert progressed.failed_checks == 4i64
+        insert_heartbeat_in_tx(m.id, 150i64, "up".clone(), 5.0, 200i64, "".clone())?
+        update_monitor_state(m.id, "up".clone(), 5.0, 150i64, 0i64, 210i64)?
+        let ended: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        assert ended.ended_at == 150i64
+    }
+}
+
+test "incident management persists private notes and public updates safely" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(incident_test_input("Payments".clone()), 1i64, 1i64)?
+        insert_heartbeat_in_tx(m.id, 100i64, "down".clone(), 5.0, 503i64, "upstream 503".clone())?
+        update_monitor_state(m.id, "down".clone(), 5.0, 100i64, 1i64, 110i64)?
+        let row: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        let ch = insert_channel("Ops webhook".clone(), "webhook".clone(), "{\"url\":\"http://hook.test/post\"}".clone(), true, 90i64)?
+        insert_notification_event(ch.id, m.id, "down".clone(), true, "".clone(), 100i64)?
+        insert_notification_event(ch.id, m.id, "up".clone(), false, "timeout".clone(), 140i64)?
+        save_incident_update(row.id, "operator private note".clone(), "restarted payments".clone(), "We are investigating payment delays.".clone())?
+        let saved: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        assert saved.notes == "operator private note"
+        assert saved.resolution == "restarted payments"
+        assert saved.public_update == "We are investigating payment delays."
+
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        write_incidents(mut w, 0i64, 0i64)?
+        w.end_object()
+        let admin_body: str = w.finish()
+        let admin_doc: std.json.Doc = std.json.Doc.parse(admin_body)?
+        let admin_root = admin_doc.root()
+        let .Some(admin_incidents) = admin_root.get("incidents") else { assert false; return }
+        let admin_it = admin_incidents.elems()
+        let .Some(ai) = admin_it.next(admin_incidents) else { assert false; return }
+        assert incident_json_i64(ai, "failed_checks") == 1i64
+        assert incident_json_str(ai, "monitor_name") == "Payments"
+        assert incident_json_str(ai, "notes") == "operator private note"
+        assert incident_json_str(ai, "resolution") == "restarted payments"
+        assert incident_json_str(ai, "public_update") == "We are investigating payment delays."
+        assert incident_json_str(ai, "failure_reason") == "upstream 503"
+        let .Some(deliveries) = ai.get("deliveries") else { assert false; return }
+        assert deliveries.len() == 2u64
+        let delivery_it = deliveries.elems()
+        let .Some(d1) = delivery_it.next(deliveries) else { assert false; return }
+        assert incident_json_str(d1, "channel_name") == "Ops webhook"
+        assert incident_json_str(d1, "event") == "down"
+
+        let page = insert_status_page("status".clone(), "Status".clone(), "".clone(), "".clone(), "#c8102e".clone(), true, 1i64)?
+        let mids: Vec<i64> = Vec.new()
+        mids.push(m.id)
+        set_status_page_monitors(page.id, mids)?
+        let wp: std.json.Writer = std.json.Writer.new()
+        wp.begin_object()
+        write_incidents(mut wp, page.id, 0i64)?
+        wp.end_object()
+        let public_body: str = wp.finish()
+        assert std.text.contains(public_body, "We are investigating payment delays.")
+        assert !std.text.contains(public_body, "operator private note")
+        assert !std.text.contains(public_body, "restarted payments")
+        assert !std.text.contains(public_body, "upstream 503")
+        assert !std.text.contains(public_body, "Ops webhook")
+        let public_doc: std.json.Doc = std.json.Doc.parse(public_body)?
+        let public_root = public_doc.root()
+        let .Some(public_incidents) = public_root.get("incidents") else { assert false; return }
+        let public_it = public_incidents.elems()
+        let .Some(pi) = public_it.next(public_incidents) else { assert false; return }
+        assert pi.get("notes") is .None
+        assert pi.get("resolution") is .None
+        assert pi.get("failure_reason") is .None
+        assert pi.get("deliveries") is .None
+        assert incident_json_str(pi, "public_update") == "We are investigating payment delays."
+    }
+}
+
+test "init_incidents migrates old incident rows and keeps silences" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(incident_test_input("Legacy".clone()), 1i64, 1i64)?
+        let _ = sql.exec("DROP TRIGGER IF EXISTS incident_begin", [])?
+        let _ = sql.exec("DROP TRIGGER IF EXISTS incident_progress", [])?
+        let _ = sql.exec("DROP TRIGGER IF EXISTS incident_end", [])?
+        let _ = sql.exec("DROP TABLE incidents", [])?
+        let _ = sql.exec("CREATE TABLE incidents (id INTEGER PRIMARY KEY AUTOINCREMENT, monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE, started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL DEFAULT 0, acknowledged_at INTEGER NOT NULL DEFAULT 0)", [])?
+        let _ = sql.exec("INSERT INTO incidents(monitor_id,started_at,ended_at) VALUES(?,?,?)", [sql.int(m.id), sql.int(10i64), sql.int(20i64)])?
+        save_silence(m.id, 30i64, 40i64)?
+        init_incidents()?
+        let row: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        assert row.started_at == 10i64
+        assert row.first_failure_at == 10i64
+        assert row.failed_checks == 1i64
+        assert row.notes == ""
+        assert row.resolution == ""
+        assert row.public_update == ""
+        assert alerts_silenced(m.id, 35i64)?
+        assert !alerts_silenced(m.id, 40i64)?
+    }
+}

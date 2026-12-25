@@ -1,0 +1,309 @@
+namespace buptime
+
+priv fn policy_test_input(name: str, kind: str, target: str) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 2000i64,
+        retries: 0i64,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+    }
+}
+
+priv fn policy_link_channel(monitor_id: i64, channel_id: i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MonitorChannelRow> = [
+        MonitorChannelRow {
+            monitor_id,
+            channel_id,
+            on_down: 1i64,
+            on_up: 1i64,
+        },
+    ]
+    set_monitor_channels(monitor_id, rows)?
+}
+
+@derive(sql.Row)
+priv struct PolicyOutboxTestRow {
+    priv event: str,
+    priv message: str,
+    priv event_ts: i64,
+}
+
+test "policy round-trips, zero disables and invalid references or cycles are rejected" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_policy()?
+        init_policy()?
+        let a = insert_monitor(policy_test_input("A", "http", "http://a.test/"), 1i64, 2i64)?
+        let b = insert_monitor(policy_test_input("B", "http", "http://b.test/"), 1i64, 2i64)?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 1i64)?
+
+        let before: std.json.Writer = std.json.Writer.new()
+        before.begin_object()
+        write_policy(mut before, a.id)?
+        before.end_object()
+        assert before.finish() == "{\"policy\":{\"dependency\":0,\"channel\":0,\"delay_sec\":0,\"cooldown_sec\":0}}"
+
+        save_policy(a.id, b.id, ch.id, 120i64, 60i64)?
+        let after: std.json.Writer = std.json.Writer.new()
+        after.begin_object()
+        write_policy(mut after, a.id)?
+        after.end_object()
+        assert after.finish() == "{\"policy\":{\"dependency\":${b.id},\"channel\":${ch.id},\"delay_sec\":120,\"cooldown_sec\":60}}"
+
+        let cycle_rejected: bool = try {
+            save_policy(b.id, a.id, 0i64, 0i64, 0i64)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert cycle_rejected
+        let self_rejected: bool = try {
+            save_policy(a.id, a.id, 0i64, 0i64, 0i64)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert self_rejected
+        let missing_monitor_rejected: bool = try {
+            save_policy(9999i64, 0i64, 0i64, 0i64, 0i64)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert missing_monitor_rejected
+        let missing_dep_rejected: bool = try {
+            save_policy(a.id, 9999i64, 0i64, 0i64, 0i64)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert missing_dep_rejected
+        let missing_channel_rejected: bool = try {
+            save_policy(a.id, 0i64, 9999i64, 0i64, 0i64)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert missing_channel_rejected
+
+        save_policy(a.id, 0i64, 0i64, 0i64, 0i64)?
+        let cleared: std.json.Writer = std.json.Writer.new()
+        cleared.begin_object()
+        write_policy(mut cleared, a.id)?
+        cleared.end_object()
+        assert cleared.finish() == "{\"policy\":{\"dependency\":0,\"channel\":0,\"delay_sec\":0,\"cooldown_sec\":0}}"
+    }
+}
+
+test "dependency suppression preserves silences and outbox dedup" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_policy()?
+        let dep = insert_monitor(policy_test_input("Dependency", "http", "http://dep.test/"), 1i64, 2i64)?
+        let child = insert_monitor(policy_test_input("Child", "http", "http://child.test/"), 1i64, 2i64)?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 1i64)?
+        policy_link_channel(child.id, ch.id)?
+        save_policy(child.id, dep.id, 0i64, 0i64, 0i64)?
+
+        update_monitor_state(dep.id, "down", 5.0, 100i64, 1i64, 200i64)?
+        update_monitor_state(child.id, "down", 5.0, 100i64, 1i64, 200i64)?
+        let suppressed: i64 = enqueue_monitor_alert(
+            child.id,
+            child.name.clone(),
+            "down".clone(),
+            "down".clone(),
+            "child failed".clone(),
+            5.0,
+            101i64,
+        )?
+        assert suppressed == 0i64 && notification_outbox_stats(101i64)?.pending == 0i64
+
+        update_monitor_state(dep.id, "up", 5.0, 110i64, 0i64, 200i64)?
+        save_silence(child.id, 105i64, 115i64)?
+        let silenced: i64 = enqueue_monitor_alert(
+            child.id,
+            child.name.clone(),
+            "down".clone(),
+            "down".clone(),
+            "child failed".clone(),
+            5.0,
+            111i64,
+        )?
+        assert silenced == 0i64
+        save_silence(child.id, 0i64, 0i64)?
+
+        let queued: i64 = enqueue_monitor_alert(
+            child.id,
+            child.name.clone(),
+            "down".clone(),
+            "down".clone(),
+            "child failed".clone(),
+            5.0,
+            120i64,
+        )?
+        assert queued == 1i64
+        let duplicate: i64 = enqueue_monitor_alert(
+            child.id,
+            child.name.clone(),
+            "down".clone(),
+            "down".clone(),
+            "child failed".clone(),
+            5.0,
+            120i64,
+        )?
+        assert duplicate == 0i64
+        assert notification_outbox_stats(120i64)?.pending == 1i64
+
+        // Deleting the dependency stops suppressing future alerts.
+        let _ = delete_monitor(dep.id)?
+        let after_delete: i64 = enqueue_monitor_alert(
+            child.id,
+            child.name.clone(),
+            "up".clone(),
+            "up".clone(),
+            "recovered".clone(),
+            4.0,
+            130i64,
+        )?
+        assert after_delete == 1i64
+    }
+}
+
+test "escalations fire once after delay for open unacknowledged incidents" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_policy()?
+        let m = insert_monitor(policy_test_input("Escalate", "http", "http://esc.test/"), 1i64, 2i64)?
+        let ch = insert_channel("Escalation", "webhook", "{\"url\":\"http://esc.test/hook\"}", true, 1i64)?
+        save_policy(m.id, 0i64, ch.id, 60i64, 0i64)?
+        update_monitor_state(m.id, "down", 25.0, 100i64, 1i64, 200i64)?
+
+        process_escalations(159i64)?
+        assert notification_outbox_stats(159i64)?.pending == 0i64
+        process_escalations(160i64)?
+        assert notification_outbox_stats(160i64)?.pending == 1i64
+        process_escalations(161i64)?
+        assert notification_outbox_stats(161i64)?.pending == 1i64
+
+        let jobs: Vec<NotificationJob> = claim_due_notifications(161i64, 4i64)?
+        assert jobs.len() == 1u64
+        let .Some(job) = jobs.get_view(0) else { assert false; return }
+        assert job.channel_id == ch.id
+        assert job.monitor_id == m.id
+        assert job.event == "escalation"
+        assert std.text.contains(job.message, "unacknowledged")
+    }
+}
+
+test "escalations skip acknowledged closed silenced dependent disabled and zero-policy incidents" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_policy()?
+        let ch = insert_channel("Escalation", "webhook", "{\"url\":\"http://esc.test/hook\"}", true, 1i64)?
+        let off = insert_channel("Off", "webhook", "{\"url\":\"http://esc.test/off\"}", false, 1i64)?
+        let dep = insert_monitor(policy_test_input("Dep", "http", "http://dep.test/"), 1i64, 2i64)?
+        update_monitor_state(dep.id, "down", 1.0, 50i64, 1i64, 200i64)?
+
+        let acked = insert_monitor(policy_test_input("Acked", "http", "http://a.test/"), 1i64, 2i64)?
+        save_policy(acked.id, 0i64, ch.id, 10i64, 0i64)?
+        update_monitor_state(acked.id, "down", 1.0, 100i64, 1i64, 200i64)?
+        let _ = sql.exec("UPDATE incidents SET acknowledged_at=100 WHERE monitor_id=? AND ended_at=0", [sql.int(acked.id)])?
+
+        let closed = insert_monitor(policy_test_input("Closed", "http", "http://c.test/"), 1i64, 2i64)?
+        save_policy(closed.id, 0i64, ch.id, 10i64, 0i64)?
+        update_monitor_state(closed.id, "down", 1.0, 100i64, 1i64, 200i64)?
+        update_monitor_state(closed.id, "up", 1.0, 130i64, 0i64, 200i64)?
+
+        let silenced = insert_monitor(policy_test_input("Silenced", "http", "http://s.test/"), 1i64, 2i64)?
+        save_policy(silenced.id, 0i64, ch.id, 10i64, 0i64)?
+        update_monitor_state(silenced.id, "down", 1.0, 100i64, 1i64, 200i64)?
+        save_silence(silenced.id, 150i64, 250i64)?
+
+        let dependent = insert_monitor(policy_test_input("Dependent", "http", "http://d.test/"), 1i64, 2i64)?
+        save_policy(dependent.id, dep.id, ch.id, 10i64, 0i64)?
+        update_monitor_state(dependent.id, "down", 1.0, 100i64, 1i64, 200i64)?
+
+        let disabled = insert_monitor(policy_test_input("Disabled", "http", "http://off.test/"), 1i64, 2i64)?
+        save_policy(disabled.id, 0i64, off.id, 10i64, 0i64)?
+        update_monitor_state(disabled.id, "down", 1.0, 100i64, 1i64, 200i64)?
+
+        let zero = insert_monitor(policy_test_input("Zero", "http", "http://z.test/"), 1i64, 2i64)?
+        save_policy(zero.id, 0i64, ch.id, 0i64, 0i64)?
+        update_monitor_state(zero.id, "down", 1.0, 100i64, 1i64, 200i64)?
+
+        process_escalations(200i64)?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM notification_outbox", [])? == 0i64
+        process_escalations(300i64)?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM notification_outbox", [])? == 1i64
+        let jobs: Vec<NotificationJob> = claim_due_notifications(300i64, 4i64)?
+        assert jobs.len() == 1u64
+        let .Some(job) = jobs.get_view(0) else { assert false; return }
+        assert job.monitor_id == silenced.id
+        assert job.channel_id == ch.id
+
+        // Once the dependency recovers, its still-open incident can escalate.
+        update_monitor_state(dep.id, "up", 1.0, 310i64, 0i64, 400i64)?
+        process_escalations(320i64)?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM notification_outbox WHERE monitor_id=? AND event='escalation'", [sql.int(dependent.id)])? == 1i64
+    }
+}
+
+test "flapping cooldown suppresses repeat down alerts and emits recovery summaries" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_policy()?
+        let m = insert_monitor(policy_test_input("Flap", "http", "http://flap.test/"), 1i64, 2i64)?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 1i64)?
+        policy_link_channel(m.id, ch.id)?
+        save_policy(m.id, 0i64, 0i64, 0i64, 60i64)?
+
+        let first: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "down".clone(), "down".clone(), "down one".clone(), 1.0, 100i64)?
+        assert first == 1i64
+        let first_up: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "up".clone(), "up".clone(), "recovered".clone(), 1.0, 110i64)?
+        assert first_up == 1i64
+        let repeat_down: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "down".clone(), "down".clone(), "down two".clone(), 1.0, 120i64)?
+        assert repeat_down == 0i64
+        let summary_up: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "up".clone(), "up".clone(), "recovered".clone(), 1.0, 130i64)?
+        assert summary_up == 1i64
+        let duplicate_summary: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "up".clone(), "up".clone(), "recovered".clone(), 1.0, 130i64)?
+        assert duplicate_summary == 0i64
+        let repeat_down_two: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "down".clone(), "down".clone(), "down three".clone(), 1.0, 140i64)?
+        assert repeat_down_two == 0i64
+        let summary_up_two: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "up".clone(), "up".clone(), "recovered".clone(), 1.0, 150i64)?
+        assert summary_up_two == 1i64
+        let after_cooldown: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "down".clone(), "down".clone(), "down four".clone(), 1.0, 200i64)?
+        assert after_cooldown == 1i64
+        let normal_up: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "up".clone(), "up".clone(), "recovered".clone(), 1.0, 210i64)?
+        assert normal_up == 1i64
+
+        let rows: Vec<PolicyOutboxTestRow> = sql.query_as<PolicyOutboxTestRow>(
+            "SELECT event, message, event_ts FROM notification_outbox WHERE monitor_id=? ORDER BY id ASC",
+            [sql.int(m.id)],
+        )?
+        assert rows.len() == 6u64
+        let .Some(r2) = rows.get_view(2) else { assert false; return }
+        assert r2.event == "up" && r2.event_ts == 130i64
+        assert std.text.contains(r2.message, "recovery summary")
+        assert std.text.contains(r2.message, "1 suppressed")
+        let .Some(r3) = rows.get_view(3) else { assert false; return }
+        assert r3.event == "up" && r3.event_ts == 150i64
+        assert std.text.contains(r3.message, "recovery summary")
+        let .Some(r4) = rows.get_view(4) else { assert false; return }
+        assert r4.event == "down" && r4.event_ts == 200i64
+        let .Some(r5) = rows.get_view(5) else { assert false; return }
+        assert r5.event == "up" && r5.event_ts == 210i64
+        assert r5.message == "recovered"
+    }
+}

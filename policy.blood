@@ -1,0 +1,395 @@
+namespace buptime
+
+// Per-monitor alert policy: dependency suppression, delayed escalation for
+// open unacknowledged incidents, and flapping cooldown with recovery summaries.
+
+@derive(sql.Row)
+struct PolicyRow {
+    monitor_id: i64,
+    dependency: i64,
+    channel: i64,
+    delay_sec: i64,
+    cooldown_sec: i64,
+}
+
+@derive(sql.Row)
+struct AlertStateRow {
+    monitor_id: i64,
+    last_down_alert_at: i64,
+    suppressed_count: i64,
+    suppressed_since: i64,
+    last_transition_ts: i64,
+    last_transition_event: str,
+}
+
+@derive(sql.Row)
+priv struct EscalationIncidentRow {
+    priv id: i64,
+    priv monitor_id: i64,
+    priv started_at: i64,
+    priv monitor_name: str,
+    priv monitor_status: str,
+    priv latency_ms: f64,
+}
+
+/// Decision produced by the alert policy for one monitor transition.
+pub struct AlertPolicyPlan {
+    pub allow: bool,
+    pub event: str,
+    pub message: str,
+    pub summary: bool,
+    pub suppressed_count: i64,
+}
+
+pub fn init_policy() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS monitor_policies (
+  monitor_id INTEGER PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE,
+  dependency INTEGER NOT NULL DEFAULT 0,
+  channel INTEGER NOT NULL DEFAULT 0,
+  delay_sec INTEGER NOT NULL DEFAULT 0,
+  cooldown_sec INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS monitor_alert_state (
+  monitor_id INTEGER PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE,
+  last_down_alert_at INTEGER NOT NULL DEFAULT 0,
+  suppressed_count INTEGER NOT NULL DEFAULT 0,
+  suppressed_since INTEGER NOT NULL DEFAULT 0,
+  last_transition_ts INTEGER NOT NULL DEFAULT 0,
+  last_transition_event TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS incident_escalations (
+  incident_id INTEGER PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+  monitor_id INTEGER NOT NULL,
+  channel_id INTEGER NOT NULL DEFAULT 0,
+  escalated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_incident_escalations_monitor ON incident_escalations(monitor_id);
+""")?
+}
+
+priv fn empty_policy() -> PolicyRow {
+    PolicyRow {
+        monitor_id: 0i64,
+        dependency: 0i64,
+        channel: 0i64,
+        delay_sec: 0i64,
+        cooldown_sec: 0i64,
+    }
+}
+
+priv fn empty_alert_state(monitor_id: i64) -> AlertStateRow {
+    AlertStateRow {
+        monitor_id,
+        last_down_alert_at: 0i64,
+        suppressed_count: 0i64,
+        suppressed_since: 0i64,
+        last_transition_ts: 0i64,
+        last_transition_event: "".clone(),
+    }
+}
+
+priv fn load_policy(id: i64) -> Option<PolicyRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<PolicyRow>(
+        "SELECT monitor_id, dependency, channel, delay_sec, cooldown_sec FROM monitor_policies WHERE monitor_id = ?",
+        [sql.int(id)],
+    )?
+}
+
+priv fn load_alert_state(id: i64) -> Option<AlertStateRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<AlertStateRow>(
+        "SELECT monitor_id, last_down_alert_at, suppressed_count, suppressed_since, last_transition_ts, last_transition_event FROM monitor_alert_state WHERE monitor_id = ?",
+        [sql.int(id)],
+    )?
+}
+
+priv fn dependency_would_cycle(monitor_id: i64, dependency: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let cur: i64 = dependency
+    let visited: Vec<i64> = Vec.new()
+    while cur > 0i64 {
+        if cur == monitor_id { return true }
+        for i in 0..visited.len() {
+            if (visited.get_cloned(i) ?? 0i64) == cur { return true }
+        }
+        visited.push(cur)
+        let row_opt: Option<PolicyRow> = load_policy(cur)?
+        let .Some(row) = row_opt else { return false }
+        cur = row.dependency
+    }
+    false
+}
+
+/// Validate and save one monitor alert policy. Zero disables a setting, but
+/// referenced monitors/channels must exist and dependencies must stay acyclic.
+pub fn save_policy(
+    id: i64,
+    dependency: i64,
+    channel: i64,
+    delay_sec: i64,
+    cooldown_sec: i64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if id <= 0i64 || dependency < 0i64 || channel < 0i64 || delay_sec < 0i64 || cooldown_sec < 0i64 {
+        fail sql.Error.Constraint
+    }
+    let monitor_opt: Option<MonitorRow> = get_monitor(id)?
+    if monitor_opt is .None { fail sql.Error.NotFound }
+    if dependency > 0i64 {
+        let dep_opt: Option<MonitorRow> = get_monitor(dependency)?
+        if dep_opt is .None { fail sql.Error.NotFound }
+        if dependency == id { fail sql.Error.Constraint }
+        if dependency_would_cycle(id, dependency)? { fail sql.Error.Constraint }
+    }
+    if channel > 0i64 {
+        let channel_opt: Option<ChannelRow> = get_channel(channel)?
+        if channel_opt is .None { fail sql.Error.NotFound }
+    }
+    if dependency == 0i64 && channel == 0i64 && delay_sec == 0i64 && cooldown_sec == 0i64 {
+        let _ = sql.exec("DELETE FROM monitor_policies WHERE monitor_id = ?", [sql.int(id)])?
+    } else {
+        let _ = sql.exec(
+            "INSERT INTO monitor_policies(monitor_id, dependency, channel, delay_sec, cooldown_sec) VALUES(?,?,?,?,?) ON CONFLICT(monitor_id) DO UPDATE SET dependency=excluded.dependency, channel=excluded.channel, delay_sec=excluded.delay_sec, cooldown_sec=excluded.cooldown_sec",
+            [
+                sql.int(id),
+                sql.int(dependency),
+                sql.int(channel),
+                sql.int(delay_sec),
+                sql.int(cooldown_sec),
+            ],
+        )?
+    }
+}
+
+/// Write the monitor's policy object under the "policy" key. Missing policies
+/// serialize as all zeros.
+pub fn write_policy(mut w: std.json.Writer, id: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let row_opt: Option<PolicyRow> = load_policy(id)?
+    let p: PolicyRow = if row_opt is .Some(row) { row } else { empty_policy() }
+    w.key("policy")
+    w.begin_object()
+    w.field_i64("dependency", p.dependency)
+    w.field_i64("channel", p.channel)
+    w.field_i64("delay_sec", p.delay_sec)
+    w.field_i64("cooldown_sec", p.cooldown_sec)
+    w.end_object()
+}
+
+/// Decide whether a transition alert should be delivered. Suppressed repeat
+/// down alerts during a flapping cooldown increment the recovery summary count.
+fn plan_monitor_alert(
+    monitor_id: i64,
+    event: str,
+    message: str,
+    event_ts: i64,
+) -> AlertPolicyPlan needs { sql.Db } fails { sql.Error } {
+    let policy_opt: Option<PolicyRow> = load_policy(monitor_id)?
+    let p: PolicyRow = if policy_opt is .Some(row) { row } else { empty_policy() }
+    if p.dependency > 0i64 {
+        let dep_opt: Option<MonitorRow> = get_monitor(p.dependency)?
+        if dep_opt is .Some(dep) && dep.last_status != "up" {
+            return AlertPolicyPlan {
+                allow: false,
+                event: event.clone(),
+                message: message.clone(),
+                summary: false,
+                suppressed_count: 0i64,
+            }
+        }
+    }
+    if p.cooldown_sec <= 0i64 {
+        return AlertPolicyPlan {
+            allow: true,
+            event: event.clone(),
+            message: message.clone(),
+            summary: false,
+            suppressed_count: 0i64,
+        }
+    }
+    plan_flapping_alert(monitor_id, event, message, event_ts, p.cooldown_sec)?
+}
+
+priv fn plan_flapping_alert(
+    monitor_id: i64,
+    event: str,
+    message: str,
+    event_ts: i64,
+    cooldown_sec: i64,
+) -> AlertPolicyPlan needs { sql.Db } fails { sql.Error } {
+    if event != "down" && event != "up" {
+        return AlertPolicyPlan {
+            allow: true,
+            event: event.clone(),
+            message: message.clone(),
+            summary: false,
+            suppressed_count: 0i64,
+        }
+    }
+    let state_opt: Option<AlertStateRow> = load_alert_state(monitor_id)?
+    let st: AlertStateRow = if state_opt is .Some(row) { row } else { empty_alert_state(monitor_id) }
+    if st.last_transition_ts == event_ts && st.last_transition_event == event {
+        return AlertPolicyPlan {
+            allow: false,
+            event: event.clone(),
+            message: message.clone(),
+            summary: false,
+            suppressed_count: st.suppressed_count,
+        }
+    }
+    if event == "down" {
+        if st.last_down_alert_at > 0i64
+            && event_ts >= st.last_down_alert_at
+            && event_ts - st.last_down_alert_at < cooldown_sec
+        {
+            let new_count: i64 = st.suppressed_count + 1i64
+            let since: i64 = if st.suppressed_since > 0i64 { st.suppressed_since } else { event_ts }
+            let _ = sql.exec(
+                "INSERT INTO monitor_alert_state(monitor_id, last_down_alert_at, suppressed_count, suppressed_since, last_transition_ts, last_transition_event) VALUES(?,?,?,?,?,?) ON CONFLICT(monitor_id) DO UPDATE SET suppressed_count=excluded.suppressed_count, suppressed_since=excluded.suppressed_since, last_transition_ts=excluded.last_transition_ts, last_transition_event=excluded.last_transition_event",
+                [
+                    sql.int(monitor_id),
+                    sql.int(st.last_down_alert_at),
+                    sql.int(new_count),
+                    sql.int(since),
+                    sql.int(event_ts),
+                    sql.text("down".clone()),
+                ],
+            )?
+            return AlertPolicyPlan {
+                allow: false,
+                event: event.clone(),
+                message: message.clone(),
+                summary: false,
+                suppressed_count: new_count,
+            }
+        }
+        return AlertPolicyPlan {
+            allow: true,
+            event: event.clone(),
+            message: message.clone(),
+            summary: false,
+            suppressed_count: st.suppressed_count,
+        }
+    }
+    if st.suppressed_count > 0i64 {
+        let summary_msg: str = "recovery summary: recovered after ${st.suppressed_count} suppressed alert(s)"
+        return AlertPolicyPlan {
+            allow: true,
+            event: "up".clone(),
+            message: summary_msg,
+            summary: true,
+            suppressed_count: st.suppressed_count,
+        }
+    }
+    AlertPolicyPlan {
+        allow: true,
+        event: event.clone(),
+        message: message.clone(),
+        summary: false,
+        suppressed_count: st.suppressed_count,
+    }
+}
+
+/// Persist flapping state after an alert was actually queued.
+priv fn record_monitor_alert_plan(
+    monitor_id: i64,
+    plan: view AlertPolicyPlan,
+    event_ts: i64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let policy_opt: Option<PolicyRow> = load_policy(monitor_id)?
+    let .Some(p) = policy_opt else { return }
+    if p.cooldown_sec <= 0i64 { return }
+    let state_opt: Option<AlertStateRow> = load_alert_state(monitor_id)?
+    let st: AlertStateRow = if state_opt is .Some(row) { row } else { empty_alert_state(monitor_id) }
+    if plan.summary {
+        let _ = sql.exec(
+            "INSERT INTO monitor_alert_state(monitor_id, last_down_alert_at, suppressed_count, suppressed_since, last_transition_ts, last_transition_event) VALUES(?,?,?,?,?,?) ON CONFLICT(monitor_id) DO UPDATE SET suppressed_count=excluded.suppressed_count, suppressed_since=excluded.suppressed_since, last_transition_ts=excluded.last_transition_ts, last_transition_event=excluded.last_transition_event",
+            [
+                sql.int(monitor_id),
+                sql.int(st.last_down_alert_at),
+                sql.int(0i64),
+                sql.int(0i64),
+                sql.int(event_ts),
+                sql.text("up".clone()),
+            ],
+        )?
+        return
+    }
+    if plan.event == "down" {
+        let _ = sql.exec(
+            "INSERT INTO monitor_alert_state(monitor_id, last_down_alert_at, suppressed_count, suppressed_since, last_transition_ts, last_transition_event) VALUES(?,?,?,?,?,?) ON CONFLICT(monitor_id) DO UPDATE SET last_down_alert_at=excluded.last_down_alert_at, last_transition_ts=excluded.last_transition_ts, last_transition_event=excluded.last_transition_event",
+            [
+                sql.int(monitor_id),
+                sql.int(event_ts),
+                sql.int(st.suppressed_count),
+                sql.int(st.suppressed_since),
+                sql.int(event_ts),
+                sql.text("down".clone()),
+            ],
+        )?
+    } else if plan.event == "up" {
+        let _ = sql.exec(
+            "INSERT INTO monitor_alert_state(monitor_id, last_down_alert_at, suppressed_count, suppressed_since, last_transition_ts, last_transition_event) VALUES(?,?,?,?,?,?) ON CONFLICT(monitor_id) DO UPDATE SET last_transition_ts=excluded.last_transition_ts, last_transition_event=excluded.last_transition_event",
+            [
+                sql.int(monitor_id),
+                sql.int(st.last_down_alert_at),
+                sql.int(st.suppressed_count),
+                sql.int(st.suppressed_since),
+                sql.int(event_ts),
+                sql.text("up".clone()),
+            ],
+        )?
+    }
+}
+
+/// Delay-escalate open unacknowledged incidents to their configured channel.
+/// Silences, dependency suppression, disabled/missing channels, and already
+/// escalated incidents are skipped without duplicating outbox rows.
+pub fn process_escalations(now: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            process_escalations_in_tx(now)?
+        }
+    })?
+}
+
+priv fn process_escalations_in_tx(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<EscalationIncidentRow> = sql.query_as<EscalationIncidentRow>(
+        "SELECT i.id AS id, i.monitor_id AS monitor_id, i.started_at AS started_at, m.name AS monitor_name, m.last_status AS monitor_status, m.last_latency_ms AS latency_ms FROM incidents i JOIN monitors m ON m.id = i.monitor_id JOIN monitor_policies p ON p.monitor_id = i.monitor_id WHERE m.enabled = 1 AND i.ended_at = 0 AND i.acknowledged_at = 0 AND p.channel > 0 AND p.delay_sec > 0 AND i.started_at + p.delay_sec <= ? AND NOT EXISTS (SELECT 1 FROM incident_escalations e WHERE e.incident_id = i.id) ORDER BY i.started_at ASC, i.id ASC",
+        [sql.int(now)],
+    )?
+    let queued: i64 = 0i64
+    for i in 0..rows.len() {
+        let .Some(row) = rows.get_view(i) else { continue }
+        let policy_opt: Option<PolicyRow> = load_policy(row.monitor_id)?
+        let .Some(p) = policy_opt else { continue }
+        if p.channel <= 0i64 || p.delay_sec <= 0i64 { continue }
+        if row.started_at + p.delay_sec > now { continue }
+        if alerts_silenced(row.monitor_id, now)? { continue }
+        if p.dependency > 0i64 {
+            let dep_opt: Option<MonitorRow> = get_monitor(p.dependency)?
+            if dep_opt is .Some(dep) && dep.last_status != "up" { continue }
+        }
+        let channel_opt: Option<ChannelRow> = get_channel(p.channel)?
+        let .Some(ch) = channel_opt else { continue }
+        if ch.enabled == 0i64 { continue }
+        let changed: i64 = sql.exec(
+            "INSERT OR IGNORE INTO incident_escalations(incident_id, monitor_id, channel_id, escalated_at) VALUES(?,?,?,?)",
+            [sql.int(row.id), sql.int(row.monitor_id), sql.int(ch.id), sql.int(now)],
+        )?
+        if changed == 0i64 { continue }
+        let age: i64 = now - row.started_at
+        let msg: str = "open incident unacknowledged for ${age} sec"
+        let key: str = "incident:${row.id}:c${ch.id}:escalation"
+        let n: i64 = enqueue_notification_outbox_row_keyed(
+            key,
+            ch.id,
+            row.monitor_id,
+            "escalation".clone(),
+            row.monitor_name.clone(),
+            row.monitor_status.clone(),
+            msg,
+            row.latency_ms,
+            now,
+        )?
+        queued += n
+    }
+    queued
+}

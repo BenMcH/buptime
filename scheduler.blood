@@ -297,7 +297,6 @@ priv fn propagate_group_ancestors(monitor_id: i64, now: i64) needs { sql.Db, std
         let .Some(ge) = results.get_view(i) else { continue }
         if ge.event.len() > 0 {
             std.sys.Stdio.eprintln("buptime: group ${ge.monitor.id} (${ge.monitor.name}) -> ${ge.monitor.last_status}")
-            dispatch_group_result(ge)
         }
     }
 }
@@ -495,6 +494,7 @@ priv fn scheduler_loop(
     let stale_probes: i64 = 0i64
     let stale_deliveries: i64 = 0i64
     let ticks: i64 = 0i64
+    let last_escalation_scan: i64 = 0
     let last_prune_at: i64 = now_sec()
     let last_health_publish: i64 = 0i64
     let health_dirty: bool = false
@@ -523,6 +523,12 @@ priv fn scheduler_loop(
         }
         let now: i64 = now_sec()
 
+        if now != last_escalation_scan {
+            last_escalation_scan = now
+            try { process_escalations(now)? } catch {
+                err => { std.sys.Stdio.eprintln("buptime: escalation scan failed: ${std.text.show(err)}") }
+            }
+        }
         let due_groups: Vec<MonitorRow> = try {
             list_due_group_monitors(now, MAX_GROUPS_PER_TICK)?
         } catch {
@@ -545,7 +551,6 @@ priv fn scheduler_loop(
             if eval_opt is .Some(ge) {
                 if ge.event.len() > 0 {
                     std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
-                    dispatch_group_result(ge)
                 }
                 if ge.changed {
                     propagate_group_ancestors(m.id, finished)

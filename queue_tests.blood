@@ -259,9 +259,6 @@ test "group evaluation enqueues durable alerts once and skips disabled channels"
         assert e1.event == "down" && e1.monitor.last_status == "down"
         let stats1: OutboxStats = notification_outbox_stats(100i64)?
         assert stats1.pending == 1i64
-        // Re-dispatching the same result must not duplicate the queued alert.
-        dispatch_group_result(e1)
-        assert notification_outbox_stats(100i64)?.pending == 1i64
         let .Some(e2) = evaluate_group_monitor(g.id, 101i64)? else { assert false; return }
         assert e2.event == "" && e2.monitor.last_status == "down"
         assert notification_outbox_stats(101i64)?.pending == 1i64

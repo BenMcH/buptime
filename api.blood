@@ -765,15 +765,8 @@ priv fn handle_logout(rx: [u8], head: http.RequestHead, date: [u8], close: bool,
 // ---- monitors API ----
 
 priv fn evaluate_groups_and_notify(seed_ids: Vec<i64>, now: i64) needs { sql.Db, http.Client, std.sys.Clock } {
-    let results: Vec<GroupEvalResult> = try {
-        evaluate_group_chain(seed_ids, now)?
-    } catch {
-        _ => Vec.new<GroupEvalResult>()
-    }
-    for i in 0..results.len() {
-        let .Some(r) = results.get_view(i) else { continue }
-        dispatch_group_result(r)
-    }
+    // Group evaluation enqueues transition alerts in the same transaction.
+    let _ = try { evaluate_group_chain(seed_ids, now)? } catch { _ => Vec.new<GroupEvalResult>() }
 }
 
 priv fn write_summary(mut w: std.json.Writer, st: view Stats) {
@@ -886,6 +879,9 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     write_stats_bundle_nested(mut w, bundle)
     try { write_days(mut w, id, now, 365)? } catch { _ => { respond_error(mut tx, 500u16, "daily history unavailable", date, close, mode); return } }
     try { write_incidents(mut w, 0i64, id)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
+    let maintenance: Option<MaintenanceWindow> = try { maintenance_window(id)? } catch { _ => .None }
+    if maintenance is .Some(window) && window.end_at > now { write_maintenance(mut w, window) }
+    try { write_policy(mut w, id)? } catch { _ => { respond_error(mut tx, 500u16, "Could not load alert rules", date, close, mode); return } }
     let silence: Option<Silence> = try { monitor_silence(id)? } catch { _ => .None }
     if silence is .Some(window) && window.end_at > now {
         w.field_i64("silence_start", window.start_at)
@@ -1354,7 +1350,10 @@ priv fn handle_public_status(slug_raw: str, q: str, date: [u8], close: bool, mut
         let mid: i64 = ids.get_cloned(i) ?? 0i64
         let m_opt: Option<MonitorRow> = try { get_monitor(mid)? } catch { _ => .None }
         let .Some(m) = m_opt else { any_pending = true; continue }
-        let status: str = if m.enabled == 0 { "paused".clone() }
+        let maintenance: Option<MaintenanceWindow> = try { maintenance_window(mid)? } catch { _ => .None }
+        let planned = if maintenance is .Some(window) { window.start_at <= now && window.end_at > now } else { false }
+        let status: str = if planned { "maintenance".clone() }
+            else if m.enabled == 0 { "paused".clone() }
             else if m.next_check_at > 0 && now > m.next_check_at + m.timeout_ms / 1000 + 30 { "stale".clone() }
             else { m.last_status.clone() }
         if status == "down" { any_down = true }
@@ -1377,6 +1376,7 @@ priv fn handle_public_status(slug_raw: str, q: str, date: [u8], close: bool, mut
         }
         w.end_array()
         w.field_str("status", status)
+        if maintenance is .Some(window) && window.end_at > now { write_maintenance(mut w, window) }
         w.field_f64("latency_ms", m.last_latency_ms)
         w.field_i64("last_checked_at", m.last_checked_at)
         w.key("stats")
@@ -1619,6 +1619,23 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
             respond_json(mut tx, 200u16, "{}", "", date, close, mode)
             return
         }
+        if method is .Post && path == "/api/incidents/update" {
+            let doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+            let id = j_i64(doc.root(), "id") ?? 0i64
+            let notes = j_str(doc.root(), "notes") ?? ""
+            let resolution = j_str(doc.root(), "resolution") ?? ""
+            let update = j_str(doc.root(), "public_update") ?? ""
+            if id <= 0 || notes.len() > 16000 || resolution.len() > 16000 || update.len() > 16000 {
+                respond_error(mut tx, 400u16, "Invalid incident or update too long", date, close, mode)
+                return
+            }
+            try { save_incident_update(id, notes, resolution, update)? } catch {
+                sql.Error.NotFound => { respond_error(mut tx, 404u16, "Incident not found", date, close, mode); return }
+                _ => { respond_error(mut tx, 500u16, "Could not save incident", date, close, mode); return }
+            }
+            respond_json(mut tx, 200u16, "{}", "", date, close, mode)
+            return
+        }
         if method is .Post && path == "/api/incidents/acknowledge" {
             let id: i64 = parse_i64_text(query_get(q, "id") ?? "") ?? 0i64
             let n: i64 = try { sql.exec("UPDATE incidents SET acknowledged_at=? WHERE id=? AND ended_at=0 AND acknowledged_at=0", [sql.int(now_sec()),sql.int(id)])? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
@@ -1701,7 +1718,22 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
                 } else if tail == "notifications" {
                     if method is .Get || method is .Head { handle_monitor_notifications_get(id, date, close, mut tx, mode); return }
                     if method is .Put || method is .Patch || method is .Post { handle_monitor_notifications_put(id, rx, req, date, close, mut tx, mode); return }
-                } else if tail == "silence" && method is .Post {
+                } else if tail == "policy" && method is .Post {
+                    let doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+                    let dependency = j_i64(doc.root(), "dependency") ?? -1i64
+                    let channel = j_i64(doc.root(), "channel") ?? -1i64
+                    let delay = j_i64(doc.root(), "delay_sec") ?? -1i64
+                    let cooldown = j_i64(doc.root(), "cooldown_sec") ?? -1i64
+                    if delay > 604800 || cooldown > 604800 || (channel > 0) != (delay > 0) {
+                        respond_error(mut tx, 400u16, "Set both an escalation channel and a delay. Maximum duration is one week.", date, close, mode)
+                        return
+                    }
+                    try { save_policy(id, dependency, channel, delay, cooldown)? } catch {
+                        _ => { respond_error(mut tx, 400u16, "Check the channel, durations and monitor dependencies for cycles", date, close, mode); return }
+                    }
+                    respond_json(mut tx, 200u16, "{}", "", date, close, mode)
+                    return
+                } else if (tail == "silence" || tail == "maintenance") && method is .Post {
                     let doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
                     let now = now_sec()
                     let start_at = j_i64(doc.root(), "start") ?? now
@@ -1714,7 +1746,12 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
                         respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
                         return
                     }
-                    try { save_silence(id, start_at, end_at)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+                    let message = j_str(doc.root(), "message") ?? ""
+                    if message.len() > 1000 { respond_error(mut tx, 400u16, "Maintenance message too long", date, close, mode); return }
+                    try {
+                        if tail == "maintenance" { save_maintenance(id, start_at, end_at, message)? }
+                        else { save_silence(id, start_at, end_at)? }
+                    } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
                     respond_json(mut tx, 200u16, "{}", "", date, close, mode)
                     return
                 } else if tail == "check" && method is .Post {
