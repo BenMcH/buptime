@@ -243,6 +243,7 @@ pub fn rollup_record_heartbeat(monitor_id: i64, ts: i64, status: str, latency_ms
     let lat_sum: f64 = if lat_n > 0i64 { latency_ms } else { 0.0 }
     let lat_min: f64 = if lat_n > 0i64 { latency_ms } else { 0.0 }
     let lat_max: f64 = if lat_n > 0i64 { latency_ms } else { 0.0 }
+    record_day(monitor_id, ts, up, down)?
     upsert_rollup_bucket(monitor_id, hour_start, up, down, pending, lat_sum, lat_n, lat_min, lat_max)?
 }
 

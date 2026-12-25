@@ -1439,3 +1439,7 @@ td .mono { color: #e9cdd2; }
   .dash-list .mon-actions { justify-content: flex-end; }
   .dash-wallboard .monitor-grid, .dash .monitor-grid.dash-wallboard { grid-template-columns: 1fr; }
 }
+
+.bars[role="slider"] { cursor: crosshair; touch-action: pan-y; }
+.bars .bar.selected { outline: 1px solid var(--text); transform: scaleY(1.1); }
+.day-value { margin-top: 7px; font-variant-numeric: tabular-nums; }

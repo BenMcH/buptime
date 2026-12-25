@@ -1073,3 +1073,22 @@ test "scheduled silence suppresses new alerts only within the requested window" 
         assert !alerts_silenced(m.id, 250)?
     }
 }
+
+test "UTC day counts survive raw pruning and repeated initialization" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Archive", "http", "http://localhost", Vec.new<i64>()), 1, 1)?
+        insert_heartbeat(m.id, 86399, "up", 1.0, 200, "")?
+        insert_heartbeat(m.id, 86400, "down", 1.0, 500, "")?
+        insert_heartbeat(m.id, 86401, "pending", 1.0, 500, "")?
+        let _ = sql.exec("DELETE FROM daily_availability", [])?
+        delete_setting("daily_backfilled")?
+        init_schema()?
+        let _ = prune_heartbeats(200000)?
+        init_schema()?
+        let days = sql.query_as<DailyAvailability>("SELECT day_start,up_count,down_count FROM daily_availability ORDER BY day_start", [])?
+        assert days.len() == 2u64
+        assert days[0].up_count == 1 && days[0].down_count == 0
+        assert days[1].up_count == 0 && days[1].down_count == 1
+    }
+}

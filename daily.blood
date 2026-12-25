@@ -1,0 +1,48 @@
+namespace buptime
+
+// UTC availability archive. Daily counts remain after raw samples expire.
+fn init_daily() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS daily_availability (
+  monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  day_start INTEGER NOT NULL,
+  up_count INTEGER NOT NULL,
+  down_count INTEGER NOT NULL,
+  PRIMARY KEY(monitor_id,day_start)
+);
+""")?
+    if get_setting("daily_backfilled")? is .Some(_) { return }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("INSERT OR IGNORE INTO daily_availability SELECT monitor_id,(hour_start / 86400)*86400,SUM(up_count),SUM(down_count) FROM heartbeat_rollups GROUP BY monitor_id,(hour_start / 86400)*86400", [])?
+            set_setting("daily_backfilled","1")?
+        }
+    })?
+}
+
+fn record_day(id: i64, ts: i64, up: i64, down: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO daily_availability(monitor_id,day_start,up_count,down_count) VALUES(?,?,?,?) ON CONFLICT(monitor_id,day_start) DO UPDATE SET up_count=up_count+excluded.up_count,down_count=down_count+excluded.down_count", [sql.int(id),sql.int((ts / 86400)*86400),sql.int(up),sql.int(down)])?
+}
+
+@derive(sql.Row)
+struct DailyAvailability {
+    day_start: i64,
+    up_count: i64,
+    down_count: i64,
+}
+
+fn write_days(mut w: std.json.Writer, id: i64, now: i64, days: i64) needs { sql.Db } fails { sql.Error } {
+    let today = (now / 86400) * 86400
+    let rows = sql.query_as<DailyAvailability>("SELECT day_start,up_count,down_count FROM daily_availability WHERE monitor_id=? AND day_start>=? AND day_start<=? ORDER BY day_start", [sql.int(id),sql.int(today-(days-1)*86400),sql.int(today)])?
+    w.key("days")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        w.begin_object()
+        w.field_i64("ts", r.day_start)
+        w.field_i64("up", r.up_count)
+        w.field_i64("down", r.down_count)
+        w.end_object()
+    }
+    w.end_array()
+}

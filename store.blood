@@ -183,6 +183,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     ensure_monitor_column("revision", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("check_requested_at", "INTEGER NOT NULL DEFAULT 0")?
     init_stats_schema()?
+    init_daily()?
     init_incidents()?
 }
 
@@ -206,7 +207,7 @@ pub fn set_setting(key: str, value: str) needs { sql.Db } fails { sql.Error } {
     )?
 }
 
-pub fn delete_setting(key: str) needs { sql.Db } fails { sql.Error } {
+priv fn delete_setting(key: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM settings WHERE key = ?", [sql.text(key)])?
 }
 

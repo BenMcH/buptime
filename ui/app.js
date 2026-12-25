@@ -1554,6 +1554,51 @@
 
   // ---------- monitor detail ----------
 
+  function availabilityStrip(days, now) {
+    const today = Math.floor(now / 86400) * 86400;
+    const byDay = new Map((days || []).map(d => [d.ts, d]));
+    let bars = '';
+    for (let i = 89; i >= 0; i--) {
+      const ts = today - i * 86400;
+      const d = byDay.get(ts);
+      const date = new Date(ts * 1000).toISOString().slice(0, 10);
+      const status = !d || !d.up && !d.down ? 'unknown' : d.down ? 'down' : 'up';
+      const title = date + ' UTC · ' + (status === 'unknown' ? 'No completed checks' :
+        fmtPct(100 * d.up / (d.up + d.down), d.up + d.down) + ' · ' + d.down + ' failed of ' + (d.up + d.down));
+      bars += '<span class="bar ' + status + '" data-key="day-' + ts + '" title="' + attr(title) + '"></span>';
+    }
+    return '<div class="pub-history"><div class="bars-head"><span>90 days of availability</span><span>Today</span></div>' +
+      '<div class="bars" tabindex="0" role="slider" aria-label="Daily availability in UTC" aria-valuemin="1" aria-valuemax="90" aria-valuenow="90">' + bars + '</div>' +
+      '<div class="muted small day-value">Red marks days with failed checks. Gray means no data.</div></div>';
+  }
+
+  function bindDays(root) {
+    root.querySelectorAll('.bars[role="slider"]').forEach(el => {
+      const show = n => {
+        n = Math.max(1, Math.min(90, n));
+        const bar = el.children[n-1];
+        if (!bar) return;
+        el.querySelector('.selected')?.classList.remove('selected');
+        bar.classList.add('selected');
+        el.setAttribute('aria-valuenow', n);
+        el.setAttribute('aria-valuetext', bar.title);
+        el.nextElementSibling.textContent = bar.title;
+      };
+      bind(el, 'focus', () => show(Number(el.getAttribute('aria-valuenow'))));
+      bind(el, 'keydown', e => {
+        const n = Number(el.getAttribute('aria-valuenow'));
+        const next = { ArrowLeft: n-1, ArrowDown: n-1, ArrowRight: n+1, ArrowUp: n+1, Home: 1, End: 90 }[e.key];
+        if (next !== undefined) { e.preventDefault(); show(next); }
+      });
+      const select = e => {
+        const rect = el.getBoundingClientRect();
+        show(Math.floor(90 * (e.clientX - rect.left) / rect.width) + 1);
+      };
+      bind(el, 'pointermove', select);
+      bind(el, 'click', select);
+    });
+  }
+
   function chartSvg(points, range, now) {
     const span = { '24h': 86400, '7d': 604800, '14d': 1209600 }[range];
     const step = { '24h': 300, '7d': 1800, '14d': 3600 }[range];
@@ -1716,6 +1761,11 @@
         '<div class="chart-legend"><span><span class="legend-dot" style="background:#ff5573"></span>mean and min–max (ms)</span><span><span class="legend-dot" style="background:#ff4d6d"></span>interval with failures</span><span>' + chart.points.length + ' populated intervals</span></div>' +
       '</section>' +
       '<section class="card glass">' +
+        '<h2 class="section-title">Availability</h2>' +
+        availabilityStrip(detail.days, Math.floor(Date.now()/1000)) +
+        '<p class="muted small">' + (detail.days || []).filter(d => d.up + d.down > 0).length + ' days with completed checks in the last year · ' +
+          (detail.days || []).filter(d => d.down > 0).length + ' days with failures</p>' +
+      '</section><section class="card glass">' +
         '<h2 class="section-title">Notifications for this monitor</h2>' +
         (channels.length === 0
           ? '<p class="muted small">No notification channels configured yet. Create one in <a href="/notifications">Notifications</a>.</p>'
@@ -1746,6 +1796,7 @@
         if (seq === state.routeSeq) await loadMonitorDetail(id, { routeSeq: seq, auto: true });
       } catch (err) { toast(err.message, true); }
     }));
+    bindDays(root);
     bind(document.getElementById('md-silence'), 'click', async () => {
       async function saveWindow(body) {
         try {
@@ -2326,7 +2377,7 @@
       try {
         let data;
         try {
-          const res = await fetch('/api/public/status/' + encodeURIComponent(slug), { headers: { 'Accept': 'application/json' } });
+          const res = await fetch('/api/public/status/' + encodeURIComponent(slug) + '?history=daily', { headers: { 'Accept': 'application/json' } });
           if (publicSeq !== state.routeSeq) return;
           if (res.status === 404) {
             document.title = 'Status page not found — buptime';
@@ -2424,29 +2475,7 @@
             const s24 = (m.stats && m.stats['24h']) || {};
             const s7 = (m.stats && m.stats['7d']) || {};
             const s14 = (m.stats && m.stats['14d']) || {};
-            const barsList = Array.isArray(m.bars) ? m.bars.filter((b) => b && Number.isFinite(Number(b.ts))) : [];
-            let upBars = 0, downBars = 0, pendingBars = 0;
-            const barsHtml = barsList.map((b) => {
-              const bst = b.status === 'up' ? 'up' : b.status === 'down' ? 'down' : 'pending';
-              if (bst === 'up') upBars += 1;
-              else if (bst === 'down') downBars += 1;
-              else pendingBars += 1;
-              const ts = Number(b.ts);
-              const lat = Number(b.latency_ms);
-              const title = new Date(ts * 1000).toLocaleString() + ' · ' + (bst === 'up' ? 'Up' : bst === 'down' ? 'Down' : 'Pending') + (Number.isFinite(lat) && lat > 0 ? ' · ' + fmtMs(lat) : '');
-              return '<span class="bar ' + bst + '" data-key="bar-' + attr(ts) + '" title="' + attr(title) + '"></span>';
-            }).join('');
-            let barsSection = '';
-            if (barsList.length) {
-              const firstTs = Number(barsList[0].ts);
-              const lastTs = Number(barsList[barsList.length - 1].ts);
-              const range = fmtShortStamp(firstTs) + ' – ' + fmtShortStamp(lastTs);
-              const aria = 'Last ' + barsList.length + ' checks: ' + upBars + ' up, ' + downBars + ' down, ' + pendingBars + ' pending';
-              barsSection = '<div class="pub-history">' +
-                '<div class="bars-head"><span>Recent checks</span><span>' + esc(range) + '</span></div>' +
-                '<div class="bars" role="img" aria-label="' + attr(aria) + '">' + barsHtml + '</div>' +
-              '</div>';
-            }
+            const barsSection = availabilityStrip(m.days, generatedAt);
             let groupHtml = '';
             if (m.kind === 'group') {
               const ids = memberIds(m);
@@ -2529,6 +2558,7 @@
           '<span>Updated ' + esc(fmtShortStamp(generatedAt)) + ' · auto-refreshes every 30s</span>' +
         '</footer></div>';
         morphHtml(app, html);
+        bindDays(app);
       } finally {
         drawing = false;
       }

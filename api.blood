@@ -882,6 +882,7 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     w.end_object()
     w.key("stats")
     write_stats_bundle_nested(mut w, bundle)
+    try { write_days(mut w, id, now, 365)? } catch { _ => { respond_error(mut tx, 500u16, "daily history unavailable", date, close, mode); return } }
     try { write_incidents(mut w, 0i64, id)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
     let silence: Option<Silence> = try { monitor_silence(id)? } catch { _ => .None }
     if silence is .Some(window) && window.end_at > now {
@@ -1318,7 +1319,7 @@ priv fn handle_page_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.B
     }
 }
 
-priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+priv fn handle_public_status(slug_raw: str, q: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
     let slug: str = percent_decode(slug_raw.trim().clone())
     let found: Option<StatusPageRow> = try { get_status_page_by_slug(slug)? } catch { _ => .None }
     let .Some(page) = found else { respond_error(mut tx, 404u16, "status page not found", date, close, mode); return }
@@ -1355,7 +1356,7 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
             else { m.last_status.clone() }
         if status == "down" { any_down = true }
         else if status != "up" { any_pending = true }
-        let recent: Vec<HeartbeatRow> = try { list_heartbeats(mid, now - 7 * 86_400, 90u64)? } catch { _ => Vec.new<HeartbeatRow>() }
+        let recent: Vec<HeartbeatRow> = if (query_get(q, "history") ?? "") == "daily" { Vec.new<HeartbeatRow>() } else { try { list_heartbeats(mid, now - 7 * 86_400, 90u64)? } catch { _ => Vec.new<HeartbeatRow>() } }
         w.begin_object()
         w.field_i64("id", m.id)
         w.field_str("name", m.name)
@@ -1381,6 +1382,7 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
         } else {
             write_stats_bundle_nested(mut w, empty_stats_bundle())
         }
+        try { write_days(mut w, mid, now, 90)? } catch { _ => { respond_error(mut tx, 500u16, "daily history unavailable", date, close, mode); return } }
         w.key("bars")
         w.begin_array()
         let j: i64 = recent.len().to_i64() - 1
@@ -1582,7 +1584,7 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
         if (method is .Get || method is .Head) && path.starts_with("/api/public/status/") {
             let prefix: str = "/api/public/status/"
             let slug: str = path[prefix.len()..path.len()].clone()
-            handle_public_status(slug, date, close, mut tx, mode)
+            handle_public_status(slug, q, date, close, mut tx, mode)
             return
         }
         if !path.starts_with("/api/") {
