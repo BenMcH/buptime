@@ -19,15 +19,13 @@ One native binary serves a JSON API, a dark blood-themed installable PWA dashboa
 - **Uptime Kuma import**: CLI imports monitors and up to the last N days of heartbeats (default 14) from a Kuma SQLite database without needing Kuma to be running.
 - **Backup and restore**: `buptime backup` captures a consistent logical snapshot of every application table (including IDs/sequences, monitors, history/rollups, incidents, settings, channels and secrets) into one standalone SQLite database while the service is running and writing in WAL mode. `buptime restore` validates the backup before touching the target, migrates older schemas on a staging copy, requires `--force` for non-empty targets, writes a complete pre-restore safety copy, refuses while a buptime service holds the database lock, cleans stale WAL/SHM sidecars and atomically swaps the restored database into place.
 
-## Upgrading to 0.5.0
+## Upgrading to 0.6.0
 
-Before upgrading, create a standalone backup with `./buptime backup buptime-before-upgrade.db --db buptime.db`. The backup is safe while buptime is running and writing in WAL mode. Upgrade the binary and UI together. If you need to roll back an upgraded database, stop buptime and run `./buptime restore buptime-before-upgrade.db --db buptime.db --force`; restore validates the file on a staging copy, migrates older schemas when needed, writes a pre-restore safety copy and atomically replaces the database. Startup migrates existing databases automatically: push monitors add `push_grace_sec` (default `60`), `push_token` (default empty), and `push_last_heartbeat_at` (default `0`) plus a partial unique index on non-empty tokens; HTTPS certificate monitoring adds `cert_not_after` (default `0`, unavailable), `cert_warn_days` (default `14`), and `cert_alert_state` (default empty). The server also now holds an advisory `<db>.lock` file used by restore to avoid replacing an in-use database. Pruned data cannot be reconstructed.
+Before upgrading, create a standalone backup with `./buptime backup buptime-before-upgrade.db --db buptime.db`. The backup is safe while buptime is running and writing in WAL mode. Upgrade the binary and `ui/` assets together (the published container includes both). If you need to roll back, stop buptime and run `./buptime restore buptime-before-upgrade.db --db buptime.db --force`; restore validates the file on a staging copy, migrates older schemas when needed, writes a pre-restore safety copy and atomically replaces the database. 0.6.0 has no database schema changes.
 
-- **Latency percentiles & analytics**: monitor detail and stats expose p50/p90/p95/p99 latency percentiles from retained completed checks plus failure/pending rates, outage/downtime summaries and slowest-check tables for 24h, 7d and 14d (stats also accepts 30d). Empty sample sets return `null` / `—` rather than zero. Pending checks remain excluded from uptime and latency. Exact percentiles cover only raw heartbeats still inside the retention window; count/average/min/max and daily availability still cover pruned data through rollups.
-- **Push monitors**: create a `push` monitor to receive authenticated heartbeats at `POST /api/push/<token>` from scheduled jobs. Configure the expected interval, grace period and retries; missed heartbeats enter `pending` and then `down` with normal incident and alert handling, and the next valid heartbeat recovers to `up`. Copy the secret URL from the authenticated monitor detail page or rotate it with `POST /api/monitors/:id/push/rotate`. Tokens are omitted from public status views and notifications, but stored recoverably in SQLite so the admin UI can display them. Uptime Kuma `push` monitors are still skipped by the importer; create native push monitors instead.
-- **Certificate expiry**: HTTPS monitors automatically record the leaf certificate expiry and show its state, date and days remaining in the API and monitor detail page. Configure `cert_warn_days` (default 14; `0` disables pre-expiry warnings). Warnings and expiry alerts deliver through existing notification links with `on_down` enabled, are deduplicated per monitor and re-arm after renewal beyond the threshold. Unreachable checks keep the last known expiry; expired certificates still report their real expiry date while the probe fails with `TLS error: certificate expired`. Public status pages expose only derived certificate state and days remaining.
-- **Backup and restore details**: backups are complete standalone SQLite files and include raw secrets (channel tokens/webhooks, HTTP headers, push tokens, password and session hashes), so protect and encrypt them appropriately. Restore replaces the entire database rather than merging rows and requires the service stopped; it refuses while the current buptime service lock is held. See [Backup, restore and upgrades](#backup-restore-and-upgrades) for commands, Docker examples and safety copies.
-- **Diagnostics** are in Settings. Use `/api/ready` for scheduler freshness and `/api/health` for liveness. On machines without a local DNS stub at 127.0.0.53, run `python3 .github/scripts/test-local.py` to supply a loopback DNS fixture to `blood test`.
+- **Stabilized PWA UI**: the frontend is now a React 19 + TypeScript application built with Vite from `web/` into the static `ui/` assets (service worker cache `buptime-shell-v13`). State-driven keyed rendering replaces manual DOM morphing, so background polling no longer clobbers focused inputs, form drafts or open modals. Save buttons lock against double submits, late responses are ignored after dismissal, modals are isolated from refreshes, route-backed modals and back/forward navigation keep scroll state, and optimistic deletes roll back cleanly on error.
+- **Build changes**: UI source and dependencies live in `web/`, `package.json`, and `package-lock.json`; rebuild with `npm ci && npm run build` after UI edits. The Docker image builds the UI in a Node 22 stage before assembling the runtime. Runtime deployments still serve only the built `ui/` directory and need no Node at runtime.
+- **Included 0.5 changes**: if upgrading from 0.4 or earlier, startup applies the 0.5 additive monitor migrations (`push_grace_sec`, `push_token`, `push_last_heartbeat_at`, partial push-token index, `cert_not_after`, `cert_warn_days`, `cert_alert_state`) and the server creates the advisory `<db>.lock` used by restore. Latency percentiles/analytics, push monitors, certificate-expiry monitoring, and backup/restore workflows remain available.
 
 ## Screenshots
 
@@ -158,7 +156,7 @@ The `••••••••` masking in `/api/notifications` and omission from
 
 Prebuilt `linux/amd64` images are published to GitHub Container Registry:
 
-- `ghcr.io/benmch/buptime:0.5.0` (also tagged `0.5` and `latest`)
+- `ghcr.io/benmch/buptime:0.6.0` (also tagged `0.6` and `latest`)
 
 The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets built from `web/` in a Node 22 stage, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
 
@@ -170,7 +168,7 @@ docker run -d --name buptime --restart unless-stopped \
   -v buptime-data:/data \
   -e BUPTIME_ADMIN_PASSWORD='choose-a-long-password' \
   --cap-add=NET_RAW \
-  ghcr.io/benmch/buptime:0.5.0
+  ghcr.io/benmch/buptime:0.6.0
 ```
 
 Open <http://127.0.0.1:8080/>.
@@ -206,7 +204,7 @@ mkdir -p backups
 docker run --rm \
   -v buptime-data:/data \
   -v "$PWD/backups:/backup" \
-  ghcr.io/benmch/buptime:0.5.0 \
+  ghcr.io/benmch/buptime:0.6.0 \
   backup /backup/buptime-backup.db --db /data/buptime.db
 
 # Restore: stop the running service first. restore refuses while it holds /data/buptime.db.lock.
@@ -214,7 +212,7 @@ docker compose stop buptime
 docker run --rm \
   -v buptime-data:/data \
   -v "$PWD/backups:/backup" \
-  ghcr.io/benmch/buptime:0.5.0 \
+  ghcr.io/benmch/buptime:0.6.0 \
   restore /backup/buptime-backup.db --db /data/buptime.db --force
 docker compose start buptime
 ```
@@ -224,7 +222,7 @@ Treat the mounted backup directory as sensitive: backups contain raw channel/web
 ## CI and releases
 
 - `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, UI `npm ci`/typecheck/build with a clean `ui/` diff check, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build (including the Node UI build stage), and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
-- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.5.0`), minor (`0.5`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
+- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.6.0`), minor (`0.6`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
 
 Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
 
@@ -511,7 +509,7 @@ Verification during development used local mock HTTP services, loopback ping, th
 
 ## Roadmap
 
-The v0.5.0 feature release adds latency percentiles and monitoring analytics, push monitors for scheduled jobs, TLS certificate-expiration monitoring, and WAL-safe backup/restore workflows.
+The v0.6.0 release rebuilds the PWA frontend on React 19, TypeScript, and Vite with stabilized polling, forms, modals, routing, and optimistic updates. The 0.5.0 features (latency percentiles and analytics, push monitors, TLS certificate-expiration monitoring, and WAL-safe backup/restore) are included.
 
 - Distributed agents for checks from multiple locations remain planned for a later release.
 

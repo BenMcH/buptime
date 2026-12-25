@@ -171,12 +171,12 @@ jobs:
 
           ### Changes
 
-          - Latency percentiles (p50/p90/p95/p99) and richer monitor analytics with explicit missing-data behavior in the API and monitor detail UI.
-          - Push monitors accept authenticated heartbeats from scheduled jobs, track interval and grace periods, and trigger missed-heartbeat incidents with recovery.
-          - HTTPS monitors track leaf certificate expiry, show remaining days and support deduplicated warning/expiry alerts through existing notification links.
-          - WAL-safe `buptime backup` and validated `buptime restore` workflows with automatic pre-restore safety copies and service-lock protection.
+          - Rebuilt the PWA frontend on React 19, TypeScript, and Vite (source in `web/`, built assets in `ui/`).
+          - Stabilized polling, form drafts, save/double-submit protection, route-backed modals, back/forward navigation, and optimistic deletes with rollback.
+          - Isolated open modals and edited fields from background refresh races, and added a top-level UI error boundary.
+          - Updated the service-worker shell cache to `buptime-shell-v13` and added a Node 22 UI build stage to the container build.
 
-          Create a standalone backup with `buptime backup` before upgrading (safe while running). Startup migrates existing databases automatically. Upgrade the binary and UI together. Backups contain raw secrets and must be protected.
+          Create a standalone backup with `buptime backup` before upgrading (safe while running). 0.6.0 has no database schema changes; earlier upgrades apply automatically. Upgrade the binary and UI together. Backups contain raw secrets and must be protected.
 
           ### Container image
 
