@@ -52,7 +52,7 @@ jobs:
           BLOOD_CPU: generic
         run: |
           blood check
-          blood test
+          python3 .github/scripts/test-local.py
           blood lint
 
       - name: Build release binary

@@ -500,12 +500,13 @@ test "probe_ping and probe_dns work against local services" {
         assert pbad.message.len() > 0
     }
     provide { std.sys.Host, std.os.Libc } {
+        let resolver = std.sys.Env.var("BUPTIME_TEST_DNS") ?? "127.0.0.53".clone()
         let dns_row = blank_monitor()
         dns_row.kind = "dns".clone()
         dns_row.target = "localhost".clone()
         dns_row.timeout_ms = 3000i64
         dns_row.dns_type = "A".clone()
-        dns_row.dns_server = "127.0.0.53".clone()
+        dns_row.dns_server = resolver.clone()
         let dres = probe_dns(dns_row)
         assert dres.ok
         assert dres.latency_ms > 0.0
@@ -513,7 +514,7 @@ test "probe_ping and probe_dns work against local services" {
         kw_row.kind = "dns".clone()
         kw_row.target = "localhost".clone()
         kw_row.timeout_ms = 3000i64
-        kw_row.dns_server = "127.0.0.53".clone()
+        kw_row.dns_server = resolver.clone()
         kw_row.keyword = "127.0.0".clone()
         assert probe_dns(kw_row).ok
         kw_row.keyword = "definitely-not-an-answer".clone()
@@ -524,7 +525,7 @@ test "probe_ping and probe_dns work against local services" {
         nx_row.kind = "dns".clone()
         nx_row.target = "does-not-exist.invalid".clone()
         nx_row.timeout_ms = 3000i64
-        nx_row.dns_server = "127.0.0.53".clone()
+        nx_row.dns_server = resolver.clone()
         let nxres = probe_dns(nx_row)
         assert !nxres.ok
         assert nxres.message == "NXDOMAIN (domain not found)"
