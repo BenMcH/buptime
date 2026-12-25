@@ -1486,7 +1486,7 @@ priv fn handle_static(ui_dir: str, path: str, date: [u8], close: bool, mut tx: s
     let name: str = if path == "/" { "index.html".clone() } else if path == "/index.html" || path == "/sw.js" || path == "/manifest.webmanifest" {
         path[1..path.len()].clone()
     } else if path.starts_with("/status/") || path.starts_with("/s/") ||
-        path == "/monitors" || path.starts_with("/monitors/") ||
+        path == "/incidents" || path == "/monitors" || path.starts_with("/monitors/") ||
         path == "/notifications" || path.starts_with("/notifications/") ||
         path == "/status-pages" || path.starts_with("/status-pages/") ||
         path == "/settings" || path.starts_with("/settings/") {

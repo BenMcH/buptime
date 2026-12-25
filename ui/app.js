@@ -451,7 +451,7 @@
     return value === '7d' || value === '14d' ? value : '24h';
   }
   function isAppPath(path) {
-    return path === '/' || path === '/monitors' || path.startsWith('/monitors/') ||
+    return path === '/' || path === '/incidents' || path === '/monitors' || path.startsWith('/monitors/') ||
       path === '/notifications' || path.startsWith('/notifications/') ||
       path === '/status-pages' || path.startsWith('/status-pages/') ||
       path === '/settings' || path.startsWith('/settings/');
@@ -595,6 +595,7 @@
         '<nav class="topnav" aria-label="Main">' +
           '<span class="nav-puddle" aria-hidden="true"></span>' +
           navLink(active, 'monitors', '/monitors', 'Monitors') +
+          navLink(active, 'incidents', '/incidents', 'Incidents') +
           navLink(active, 'notifications', '/notifications', 'Notifications') +
           navLink(active, 'status-pages', '/status-pages', 'Status pages') +
           navLink(active, 'settings', '/settings', 'Settings') +
@@ -723,6 +724,9 @@
           navigate('/monitors/' + id, { replace: true });
         }
       }
+    } else if (section === 'incidents') {
+      shell('incidents');
+      await loadIncidents(seq);
     } else if (section === 'notifications') {
       shell('notifications');
       const ok = await loadNotifications(seq);
@@ -760,6 +764,40 @@
     } else {
       navigate('/monitors', { replace: true });
     }
+  }
+
+  async function loadIncidents(seq) {
+    const root = viewRoot();
+    try {
+      const [events, options] = await Promise.all([api('/api/incidents'), api('/api/monitors/options')]);
+      if (seq !== state.routeSeq) return;
+      const names = new Map(options.monitors.map(m => [m.id, m.name]));
+      const now = Math.floor(Date.now() / 1000);
+      const rows = events.incidents.map(i => {
+        const label = i.end ? 'Resolved' : i.acknowledged_at ? 'Acknowledged' : 'Open';
+        return '<article class="incident-row ' + (i.end ? 'resolved' : 'ongoing') + '" data-key="event-' + i.id + '">' +
+          '<div class="incident-main"><a class="incident-title" href="/monitors/' + i.monitor_id + '">' +
+          esc(names.get(i.monitor_id) || 'Monitor #' + i.monitor_id) + '</a>' +
+          '<div class="incident-sub">' + esc(fmtTime(i.start)) + (i.end ? ' – ' + esc(fmtTime(i.end)) : '') +
+          ' · ' + esc(fmtDuration(Math.max(0, (i.end || now) - i.start))) + '</div></div>' +
+          '<span class="pill ' + (i.end ? 'up' : 'down') + '">' + label + '</span>' +
+          (!i.end && !i.acknowledged_at ? '<button class="btn sm" data-ack="' + i.id + '">Acknowledge</button>' : '') + '</article>';
+      }).join('');
+      document.title = 'Incidents — buptime';
+      morphHtml(root, '<div class="page-head"><div><h1>Incidents</h1><p class="subtitle">Up to 100 outages, with unconfirmed recoveries first.</p></div></div>' +
+        (rows ? '<div class="incident-list">' + rows + '</div>' : '<div class="empty">No incidents recorded.</div>'));
+      root.querySelectorAll('[data-ack]').forEach(b => bind(b, 'click', async () => {
+        try {
+          await api('/api/incidents/acknowledge?id=' + b.dataset.ack, { method: 'POST' });
+          if (seq === state.routeSeq) await loadIncidents(seq);
+        } catch (err) { toast(err.message, true); }
+      }));
+    } catch (err) {
+      if (seq !== state.routeSeq) return;
+      if (err.status === 401) return boot();
+      if (!root.querySelector('[data-sync-error]')) root.insertAdjacentHTML('afterbegin', '<p class="form-error" data-sync-error role="alert">Incident sync failed. Retrying automatically.</p>');
+    }
+    startPolling(() => loadIncidents(seq), 15000, 'incidents');
   }
 
   // ---------- dashboard ----------
@@ -1038,6 +1076,7 @@
   }
 
   let dashboardRequest = 0;
+  let dashboardLimit = 50;
   async function loadDashboard(routeSeq, options) {
     const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const opts = options || {};
@@ -1159,13 +1198,19 @@
       html += '<div class="empty dash-no-match" data-key="dash-items"><h3>No monitors match</h3><p>Try a different status filter or search term.</p><button class="btn" id="dash-clear-filters" type="button">Clear filters</button></div>';
     } else {
       html += '<div class="monitor-grid dash-' + prefs.view + '" data-key="dash-items">';
-      for (const m of visible) {
+      const limit = prefs.view === 'wallboard' ? visible.length : dashboardLimit;
+      for (const m of visible.slice(0, limit)) {
         html += dashCardHtml(m, states[String(m.id)], now);
       }
       html += '</div>';
+      if (visible.length > limit) html += '<button class="btn ghost" id="dash-more">Show more · ' + limit + ' of ' + visible.length + '</button>';
     }
     html += '</div>';
     morphHtml(root, html);
+    bind(document.getElementById('dash-more'), 'click', () => {
+      dashboardLimit += 50;
+      renderDashboardView(root);
+    });
 
     bind(document.getElementById('refresh-btn'), 'click', () => loadDashboard());
     bind(document.getElementById('add-monitor-btn'), 'click', () => showMonitorForm(null, '/monitors'));
