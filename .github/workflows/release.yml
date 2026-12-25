@@ -169,6 +169,15 @@ jobs:
 
           Lightweight self-hosted uptime monitor built with Blood 0.0.22.
 
+          ### Changes
+
+          - Compact, searchable dashboard with status filters, wallboards and incremental refresh.
+          - Persistent incident timeline, acknowledgements, scheduled alert silences and daily availability history.
+          - Range-aware latency charts, independent notification workers and scheduler readiness checks.
+          - Public status responses omit targets, ports, DNS configuration and unpublished group member IDs.
+
+          Back up SQLite before upgrading. Startup migrates existing databases and backfills daily counts from retained hourly rollups.
+
           ### Container image
 
           - Image: `ghcr.io/benmch/buptime:@@TAG@@` (also tagged `@@MAJOR_MINOR@@` and `latest`)

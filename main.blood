@@ -1,6 +1,6 @@
 namespace buptime
 
-priv const USAGE: str = "buptime 0.2.2 — lightweight uptime monitor\n\nusage:\n  buptime [options]\n  buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]\n\noptions:\n  --port N             listen port (default 8080)\n  --host ADDR          listen IPv4 address (default 0.0.0.0)\n  --db PATH            SQLite database path (default buptime.db)\n  --ui-dir DIR         static UI directory (default ui)\n  --retention-days N   heartbeat retention in days (default 14, env BUPTIME_RETENTION_DAYS)\n  --version            print version\n  --help               show this help\n"
+priv const USAGE: str = "buptime 0.3.0 — lightweight uptime monitor\n\nusage:\n  buptime [options]\n  buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]\n\noptions:\n  --port N             listen port (default 8080)\n  --host ADDR          listen IPv4 address (default 0.0.0.0)\n  --db PATH            SQLite database path (default buptime.db)\n  --ui-dir DIR         static UI directory (default ui)\n  --retention-days N   heartbeat retention in days (default 14, env BUPTIME_RETENTION_DAYS)\n  --version            print version\n  --help               show this help\n"
 
 priv fn parse_port(s: str) -> Option<u16> {
     if parse_u64_text(s) is .Some(n) && n >= 1u64 && n <= 65535u64 {
