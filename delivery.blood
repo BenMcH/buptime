@@ -1,0 +1,42 @@
+namespace buptime
+
+@derive(sql.Row)
+struct DeliveryRow {
+    id: i64,
+    monitor_id: i64,
+    channel_id: i64,
+    event: str,
+    state: str,
+    event_ts: i64,
+    attempts: i64,
+    next_attempt_at: i64,
+    last_error: str,
+}
+
+fn write_deliveries(mut w: std.json.Writer) needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<DeliveryRow>("SELECT id,monitor_id,channel_id,event,state,event_ts,attempts,next_attempt_at,last_error FROM notification_outbox WHERE state!='delivered' ORDER BY id DESC LIMIT 100", [])?
+    w.key("deliveries")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        w.begin_object()
+        w.field_i64("id", r.id)
+        w.field_i64("monitor_id", r.monitor_id)
+        w.field_i64("channel_id", r.channel_id)
+        w.field_str("event", r.event)
+        w.field_str("state", r.state)
+        w.field_i64("event_ts", r.event_ts)
+        w.field_i64("attempts", r.attempts)
+        w.field_i64("next_attempt_at", r.next_attempt_at)
+        w.field_str("last_error", r.last_error)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// A conditional transition prevents a double-click from rescheduling an
+// in-flight or delivered notification. Preserve the existing attempt log.
+fn retry_delivery(id: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql.exec("UPDATE notification_outbox SET state='pending',attempts=0,next_attempt_at=?,updated_at=?,last_error='' WHERE id=? AND state='dead' AND channel_id IN (SELECT id FROM notification_channels WHERE enabled=1) AND monitor_id IN (SELECT id FROM monitors)", [sql.int(now),sql.int(now),sql.int(id)])?
+    n == 1
+}

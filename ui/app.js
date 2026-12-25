@@ -1875,6 +1875,7 @@
     if (opts.auto && hasPendingEdits(root)) return false;
     document.title = 'Notifications — buptime';
     state.channels = withoutPending(chData.channels || [], state.pendingDeletes.channels);
+    state.deliveries = evData.deliveries || [];
     state.events = (evData.events || []).filter((ev) => !state.pendingDeletes.channels.has(Number(ev.channel_id)));
     state.monitors = withoutPending(monData.monitors || [], state.pendingDeletes.monitors);
     renderNotificationsView(root);
@@ -1907,6 +1908,18 @@
           '</div></div>';
       }
     }
+    if (state.deliveries?.length) {
+      html += '<section class="card glass" style="margin-top:20px"><h2 class="section-title">Delivery queue</h2>' +
+        state.deliveries.map(job => {
+          const label = job.state === 'dead' ? 'Failed' : job.state === 'in_flight' ? 'Sending' : 'Scheduled ' + fmtTime(job.next_attempt_at);
+          const canRetry = job.state === 'dead' && monNames[job.monitor_id] && state.channels.some(ch => ch.id === job.channel_id && ch.enabled);
+          return '<div class="channel-row" data-key="job-' + job.id + '"><div><strong>' +
+            esc(monNames[job.monitor_id] || 'Deleted monitor') + ' · ' + esc(job.event) + ' → ' + esc(chNames[job.channel_id] || 'Deleted channel') + '</strong>' +
+            '<div class="muted small">' + esc(fmtTime(job.event_ts)) + ' · ' + esc(label) + ' · Attempts ' + job.attempts +
+            (job.last_error ? ' · ' + esc(job.last_error) : '') + '</div></div>' +
+            (canRetry ? '<button class="btn sm" data-retry="' + job.id + '">Retry</button>' : '') + '</div>';
+        }).join('') + '</section>';
+    }
     html += '<section class="card glass" style="margin-top:20px"><h2 class="section-title">Recent delivery attempts</h2>' +
       '<div class="table-wrap"><table><thead><tr><th>Time</th><th>Channel</th><th>Monitor</th><th>Event</th><th>Result</th><th>Error</th></tr></thead><tbody>' +
       (state.events.length === 0 ? '<tr><td colspan="6" class="muted">No notification attempts logged yet.</td></tr>' :
@@ -1920,6 +1933,16 @@
         ).join('')) +
       '</tbody></table></div></section>';
     morphHtml(root, html);
+    root.querySelectorAll('[data-retry]').forEach(b => bind(b, 'click', async () => {
+      if (!confirm('Send this historical alert again using the current channel configuration?')) return;
+      const seq = state.routeSeq;
+      b.disabled = true;
+      try {
+        await api('/api/notifications/retry?id=' + b.dataset.retry, { method: 'POST' });
+        if (seq === state.routeSeq) await loadNotifications(seq);
+      } catch (err) { toast(err.message, true); }
+      finally { b.disabled = false; }
+    }));
     bind(document.getElementById('add-channel-btn'), 'click', () => showChannelForm(null, '/notifications'));
     bind(document.getElementById('empty-channel-btn'), 'click', () => showChannelForm(null, '/notifications'));
     root.querySelectorAll('[data-action="test"]').forEach((b) => bind(b, 'click', async () => {

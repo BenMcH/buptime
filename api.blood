@@ -1218,6 +1218,7 @@ priv fn handle_events_list(q: str, date: [u8], close: bool, mut tx: std.bytes.By
     let rows: Vec<NotificationEventRow> = try { list_notification_events(lim)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
+    try { write_deliveries(mut w)? } catch { _ => { respond_error(mut tx, 500u16, "delivery queue unavailable", date, close, mode); return } }
     w.key("events")
     w.begin_array()
     for i in 0..rows.len() {
@@ -1607,6 +1608,13 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
             try { write_incidents(mut w, 0i64, 0i64)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
             w.end_object()
             respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+            return
+        }
+        if method is .Post && path == "/api/notifications/retry" {
+            let id: i64 = parse_i64_text(query_get(q, "id") ?? "") ?? 0i64
+            let queued = try { retry_delivery(id, now_sec())? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+            if !queued { respond_error(mut tx, 409u16, "Delivery no longer failed, monitor removed or channel unavailable", date, close, mode); return }
+            respond_json(mut tx, 200u16, "{}", "", date, close, mode)
             return
         }
         if method is .Post && path == "/api/incidents/acknowledge" {
