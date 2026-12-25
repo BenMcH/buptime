@@ -349,7 +349,8 @@ priv fn full_hour_start(since_ts: i64) -> i64 {
 
 pub fn stats_bundle_for_monitors(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> needs { sql.Db } fails { sql.Error } {
     let out: Vec<StatsBundle> = Vec.with_capacity(ids.len())
-    if ids.len() == 0u64 {
+    if ids.len() <= 24u64 {
+        for i in 0..ids.len() { out.push(stats_bundle_for_monitor(ids.get_cloned(i) ?? 0i64, now)?) }
         return out
     }
     let id_map: Map<i64, u64> = Map.new()

@@ -1037,14 +1037,17 @@
     bind(document.getElementById('add-monitor-btn'), 'click', () => showMonitorForm(null, '/monitors'));
   }
 
+  let dashboardRequest = 0;
   async function loadDashboard(routeSeq, options) {
     const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const opts = options || {};
     const root = viewRoot();
     if (!root) return;
     let data;
-    try { data = await api('/api/dashboard'); } catch (err) {
-      if (seq !== state.routeSeq) return;
+    const request = ++dashboardRequest;
+    const incremental = opts.auto && dashSync.seq === seq && Date.now() - dashSync.fullAt < 60000;
+    try { data = await api('/api/dashboard' + (incremental ? '?since=' + dashSync.since : '')); } catch (err) {
+      if (seq !== state.routeSeq || request !== dashboardRequest) return;
       if (err && err.status === 401) { await boot(); return; }
       if (opts.auto && hasPendingEdits(root)) return;
       const message = err && err.message ? err.message : 'request failed';
@@ -1053,10 +1056,19 @@
       else renderDashboardError(root, message);
       return;
     }
-    if (seq !== state.routeSeq) return;
+    if (seq !== state.routeSeq || request !== dashboardRequest) return;
     if (opts.auto && hasPendingEdits(root)) return;
     document.title = 'Monitors — buptime';
-    state.monitors = withoutPending(data && Array.isArray(data.monitors) ? data.monitors : [], state.pendingDeletes.monitors);
+    if (data.delta) {
+      const byId = new Map(state.monitors.map(m => [m.id, m]));
+      if (byId.size !== data.total || data.monitors.some(m => !byId.has(m.id))) return loadDashboard(seq);
+      for (const update of data.monitors) Object.assign(byId.get(update.id), update);
+    } else {
+      state.monitors = withoutPending(data.monitors, state.pendingDeletes.monitors);
+      dashSync.fullAt = Date.now();
+      dashSync.seq = seq;
+    }
+    dashSync.since = data.generated_at;
     dashSync.error = '';
     dashSync.lastOk = Math.floor(Date.now() / 1000);
     dashSync.loaded = true;

@@ -473,3 +473,23 @@ test "stats bundles filter subset IDs in SQL and preserve request order" {
         assert stats_bundle_for_monitors(none_ids, now)?.len() == 0u64
     }
 }
+
+test "dashboard counts completed samples and keeps partial boundaries exact" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(stats_input("Dashboard"), 1, 1)?
+        let now = 2_000_000i64
+        insert_heartbeat(m.id, now - 604801, "down", 5.0, 500, "")?
+        insert_heartbeat(m.id, now - 604800, "up", 5.0, 200, "")?
+        insert_heartbeat(m.id, now - 86401, "up", 5.0, 200, "")?
+        insert_heartbeat(m.id, now - 86400, "down", 5.0, 500, "")?
+        insert_heartbeat(m.id, now - 100, "pending", 5.0, 500, "")?
+        insert_heartbeat(m.id, now, "up", 5.0, 200, "")?
+        let ids = Vec.new<i64>()
+        ids.push(m.id)
+        let results = dashboard_stats(ids, now)?
+        let .Some(b) = results.get_view(0) else { assert false; return }
+        assert b.s24.sample_count == 2u64 && b.s24.uptime_pct == 50.0
+        assert b.s7.sample_count == 4u64 && b.s7.uptime_pct == 75.0
+    }
+}

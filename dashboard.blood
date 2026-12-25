@@ -1,0 +1,72 @@
+namespace buptime
+
+@derive(sql.Row)
+priv struct UptimeRow {
+    priv monitor_id: i64,
+    priv hour_start: i64,
+    priv up_count: i64,
+    priv down_count: i64,
+}
+
+@derive(sql.Row)
+priv struct EdgeRow {
+    priv monitor_id: i64,
+    priv status: str,
+}
+
+// Only completed check counts are displayed on the overview. Keep the
+// partial hour at each cutoff exact, including after retention changes.
+pub fn dashboard_stats(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<StatsBundle> = Vec.with_capacity(ids.len())
+    if ids.len() == 0u64 { return out }
+    let index: Map<i64,u64> = Map.new()
+    for i in 0..ids.len() {
+        index.insert(ids.get_cloned(i) ?? 0i64, i)
+        out.push(empty_stats_bundle())
+    }
+    let day: i64 = now - 86400
+    let week: i64 = now - 604800
+    let first: i64 = ((week + 3599) / 3600) * 3600
+    let rows = sql.query_as<UptimeRow>("SELECT monitor_id,hour_start,up_count,down_count FROM heartbeat_rollups WHERE hour_start>=?", [sql.int(first)])?
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        let .Some(j) = index.lookup(r.monitor_id) else { continue }
+        out[j].s7.up_count += r.up_count.to_u64()
+        out[j].s7.down_count += r.down_count.to_u64()
+        if r.hour_start >= day {
+            out[j].s24.up_count += r.up_count.to_u64()
+            out[j].s24.down_count += r.down_count.to_u64()
+        }
+    }
+    for k in 0..2u64 {
+        let cutoff: i64 = if k == 0u64 { day } else { week }
+        let until: i64 = ((cutoff + 3599) / 3600) * 3600
+        if until == cutoff { continue }
+        let edges = sql.query_as<EdgeRow>("SELECT monitor_id,status FROM heartbeats WHERE ts>=? AND ts<?", [sql.int(cutoff),sql.int(until)])?
+        for i in 0..edges.len() {
+            let .Some(r) = edges.get_view(i) else { continue }
+            let .Some(j) = index.lookup(r.monitor_id) else { continue }
+            if k == 0u64 {
+                if r.status == "up" { out[j].s24.up_count += 1u64 }
+                if r.status == "down" { out[j].s24.down_count += 1u64 }
+            } else {
+                if r.status == "up" { out[j].s7.up_count += 1u64 }
+                if r.status == "down" { out[j].s7.down_count += 1u64 }
+            }
+        }
+    }
+    for item in mut out {
+        item.s24 = uptime_only(item.s24.up_count, item.s24.down_count)
+        item.s7 = uptime_only(item.s7.up_count, item.s7.down_count)
+    }
+    out
+}
+
+priv fn uptime_only(up: u64, down: u64) -> Stats {
+    let st = zero_stats()
+    st.up_count = up
+    st.down_count = down
+    st.sample_count = up + down
+    if up + down > 0u64 { st.uptime_pct = up.to_f64() * 100.0 / (up + down).to_f64() }
+    st
+}
