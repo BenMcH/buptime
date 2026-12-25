@@ -340,8 +340,10 @@ test "import_into_db maps monitors, imports window heartbeats and reuses monitor
 test "scheduler jitter stays bounded" {
     let off = jitter_offset(12345i64, 60i64)
     assert off >= 0i64 && off <= 12i64
-    let next = next_check_at(1000i64, 60i64, 7i64)
-    assert next >= 1060i64 && next <= 1072i64
+    assert next_check_at(1000, 60, 1000) == 1060
+    assert next_check_at(1015, 60, 1000) == 1060
+    assert next_check_at(1120, 60, 1000) == 1180
+    assert probe_capacity("65") == 16u64 && probe_capacity("4") == 4u64
     let initial = initial_check_at(1000i64, 60i64, 9i64)
     assert initial >= 1000i64 && initial <= 1012i64
 }

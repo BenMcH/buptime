@@ -226,6 +226,7 @@ pub fn main() -> u8 needs {
     let sched_db: str = db_path.clone()
     let srv_ret: i64 = retention
     let sched_ret: i64 = retention
+    let capacity = probe_capacity(std.sys.Env.var("BUPTIME_PROBE_WORKERS") ?? "16")
     let srv_env: Option<str> = env_pw.clone()
 
     provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
@@ -234,7 +235,7 @@ pub fn main() -> u8 needs {
                 run_http(srv_host, port, srv_db, srv_ui, srv_ret, srv_env)
             }
             let t2: std.tasks.Task<(), std.tasks.NoError> = fork {
-                run_scheduler(sched_db, sched_ret)
+                run_scheduler(sched_db, sched_ret, capacity)
             }
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t1)
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t2)

@@ -928,7 +928,7 @@ priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u
     let root = doc.root()
     let input: MonitorInput = try { parse_monitor_input(root, old, false)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
     let now: i64 = now_sec()
-    let next: i64 = next_check_at(now, input.interval_sec, id)
+    let next: i64 = initial_check_at(now, input.interval_sec, id)
     let updated: Option<MonitorRow> = try { update_monitor(id, input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     if updated is .Some(row) {
         let final_row: MonitorRow = if row.kind == "group" {

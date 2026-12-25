@@ -123,7 +123,7 @@ priv fn evaluate_group_monitor_in_tx(group_id: i64, now: i64) -> Option<GroupEva
     } else {
         "".clone()
     }
-    let next: i64 = next_check_at(now, group.interval_sec, group.id)
+    let next: i64 = next_check_at(now, group.interval_sec, group.next_check_at)
     insert_heartbeat_in_tx(group_id, now, new_status.clone(), max_latency, 0i64, message.clone())?
     update_monitor_state(group_id, new_status.clone(), max_latency, now, new_failures, next)?
     if event.len() > 0 {

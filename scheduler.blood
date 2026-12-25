@@ -9,8 +9,11 @@ priv fn scheduler_sleep(ms: i64) needs { std.tasks.Tasks } {
     }
 }
 
-/// Maximum number of network probes allowed to run concurrently.
-priv const MAX_CONCURRENT_PROBES: u64 = 16u64
+/// Bound resources even when configuration is malformed.
+fn probe_capacity(value: str) -> u64 {
+    let n = try { std.text.parse_i64(value)? } catch { _ => 16i64 }
+    if n >= 1 && n <= 64 { n.to_u64() } else { 16u64 }
+}
 
 /// Maximum group evaluations handled per scheduler tick (bounded fairness).
 priv const MAX_GROUPS_PER_TICK: i64 = 64i64
@@ -39,10 +42,12 @@ pub fn initial_check_at(now: i64, interval_sec: i64, id: i64) -> i64 {
     now + jitter_offset(now + id * 7919, interval_sec)
 }
 
-/// Next check time after a completed probe (interval plus jitter).
-pub fn next_check_at(now: i64, interval_sec: i64, id: i64) -> i64 {
+/// Initial jitter spreads work. Keep future checks on their original grid
+/// even when a slow probe misses one or more scheduled intervals.
+fn next_check_at(now: i64, interval_sec: i64, due: i64) -> i64 {
     let interval: i64 = if interval_sec < 5 { 5 } else { interval_sec }
-    now + interval + jitter_offset(now + id * 104729, interval)
+    if due <= 0 || due > now { return now + interval }
+    due + ((now - due) / interval + 1) * interval
 }
 
 /// Pure state-machine result after one probe completes.
@@ -155,7 +160,7 @@ pub fn apply_probe_completion(comp: view ProbeCompletion) -> ProbeApplyResult ne
                 m.consecutive_failures,
                 comp.ok,
             )
-            let next: i64 = next_check_at(comp.finished_at, m.interval_sec, m.id)
+            let next: i64 = next_check_at(comp.finished_at, m.interval_sec, m.next_check_at)
             // Preserve a manual check requested while this probe was in flight.
             if meta.check_requested_at > comp.check_requested_at {
                 next = comp.finished_at
@@ -409,6 +414,7 @@ priv fn scheduler_wait(wake: std.sync.Channel<u8>, wait_ms: i64) {
 }
 
 priv fn publish_scheduler_health(
+    capacity: u64,
     now: i64,
     started_at: i64,
     ticks: i64,
@@ -430,7 +436,12 @@ priv fn publish_scheduler_health(
     w.field_i64("last_tick_at", now)
     w.field_i64("tick_ms", SCHEDULER_TICK_MS)
     w.field_i64("ticks", ticks)
-    w.field_i64("probe_capacity", MAX_CONCURRENT_PROBES.to_i64())
+    w.field_i64("probe_capacity", capacity.to_i64())
+    let lag: i64 = try {
+        let row = sql.query_one<IdRow>("SELECT COALESCE(MIN(next_check_at), ?) AS id FROM monitors WHERE enabled=1 AND next_check_at>0 AND next_check_at<?", [sql.int(now),sql.int(now)])?
+        now - row.id
+    } catch { _ => -1i64 }
+    w.field_i64("oldest_due_sec", lag)
     w.field_i64("probes_in_flight", probes_in_flight)
     w.field_i64("delivery_capacity", MAX_CONCURRENT_DELIVERIES.to_i64())
     w.field_i64("deliveries_in_flight", deliveries_in_flight)
@@ -464,6 +475,7 @@ pub fn scheduler_health_json() -> str needs { sql.Db } {
 }
 
 priv fn scheduler_loop(
+    capacity: u64,
     probe_jobs: std.sync.Channel<ProbeJob>,
     probe_done: std.sync.Channel<ProbeCompletion>,
     notify_jobs: std.sync.Channel<NotificationJob>,
@@ -541,7 +553,7 @@ priv fn scheduler_loop(
             }
         }
 
-        let free_slots: i64 = MAX_CONCURRENT_PROBES.to_i64() - probe_in_flight.len().to_i64()
+        let free_slots: i64 = capacity.to_i64() - probe_in_flight.len().to_i64()
         if free_slots > 0i64 {
             let exclude_ids: Vec<i64> = probe_in_flight.items()
             let due: Vec<MonitorSnapshot> = try {
@@ -555,7 +567,7 @@ priv fn scheduler_loop(
             for snap in move due {
                 let MonitorSnapshot { monitor, revision, check_requested_at } = snap
                 if probe_in_flight.contains(monitor.id) { continue }
-                if probe_in_flight.len().to_i64() >= MAX_CONCURRENT_PROBES.to_i64() { break }
+                if probe_in_flight.len().to_i64() >= capacity.to_i64() { break }
                 let monitor_id: i64 = monitor.id
                 let job: ProbeJob = ProbeJob {
                     monitor,
@@ -594,6 +606,7 @@ priv fn scheduler_loop(
             || (health_dirty && now_after > last_health_publish)
         if health_due {
             publish_scheduler_health(
+                capacity,
                 now_after,
                 started_at,
                 ticks,
@@ -607,18 +620,11 @@ priv fn scheduler_loop(
             health_dirty = false
         }
 
-        let wait_ms: i64 = SCHEDULER_TICK_MS
-        let next_wake: i64 = try { next_scheduler_wake_at(now_after)? } catch { _ => 0i64 }
-        if next_wake > now_after {
-            let diff_ms: i64 = (next_wake - now_after) * 1000i64
-            if diff_ms < wait_ms { wait_ms = diff_ms }
-        }
-        if wait_ms < SCHEDULER_MIN_WAIT_MS { wait_ms = SCHEDULER_MIN_WAIT_MS }
-        scheduler_wait(wake, wait_ms)
+        scheduler_wait(wake, SCHEDULER_TICK_MS)
     }
 }
 
-pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
+pub fn run_scheduler(db_path: str, retention_default: i64, capacity: u64) -> () needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Clock,
@@ -631,7 +637,7 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
     std.tasks.Tasks,
     http.Client,
 } {
-    let probe_jobs: std.sync.Channel<ProbeJob> = std.sync.Channel.new<ProbeJob>(MAX_CONCURRENT_PROBES)
+    let probe_jobs: std.sync.Channel<ProbeJob> = std.sync.Channel.new<ProbeJob>(capacity)
     let probe_done: std.sync.Channel<ProbeCompletion> = std.sync.Channel.new<ProbeCompletion>(0u64)
     let notify_jobs: std.sync.Channel<NotificationJob> = std.sync.Channel.new<NotificationJob>(MAX_CONCURRENT_DELIVERIES)
     let notify_done: std.sync.Channel<DeliveryCompletion> = std.sync.Channel.new<DeliveryCompletion>(0u64)
@@ -641,7 +647,7 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
             Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let wi: u64 = 0u64
-        while wi < MAX_CONCURRENT_PROBES {
+        while wi < capacity {
             let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
                 probe_worker(probe_jobs, probe_done, wake)
             }
@@ -671,6 +677,7 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
                     }
                     prune_once(retention_default)
                     scheduler_loop(
+                        capacity,
                         probe_jobs,
                         probe_done,
                         notify_jobs,

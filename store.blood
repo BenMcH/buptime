@@ -180,6 +180,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     ensure_monitor_column("dns_type", "TEXT NOT NULL DEFAULT 'A'")?
     ensure_monitor_column("dns_server", "TEXT NOT NULL DEFAULT ''")?
     ensure_monitor_column("headers", "TEXT NOT NULL DEFAULT '[]'")?
+    ensure_monitor_column("manual_pending", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("revision", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("check_requested_at", "INTEGER NOT NULL DEFAULT 0")?
     init_stats_schema()?
@@ -344,7 +345,7 @@ pub fn list_due_probe_snapshots(now: i64, exclude_ids: Vec<i64>, limit: i64) -> 
         }
         q.push(")")
     }
-    q.push(" ORDER BY next_check_at ASC, id ASC LIMIT ?")
+    q.push(" ORDER BY manual_pending DESC, next_check_at ASC, id ASC LIMIT ?")
     params.push(sql.int(limit))
     let rows: Vec<MonitorSnapshotRow> = sql.query_as<MonitorSnapshotRow>(q, params.view_of())?
     let out: Vec<MonitorSnapshot> = Vec.with_capacity(rows.len())
@@ -362,24 +363,6 @@ pub fn list_due_group_monitors(now: i64, limit: i64) -> Vec<MonitorRow> needs { 
         "SELECT ${MONITOR_COLS} FROM monitors WHERE enabled = 1 AND kind = 'group' AND next_check_at <= ? ORDER BY next_check_at ASC, id ASC LIMIT ?",
         [sql.int(now), sql.int(limit)],
     )?
-}
-
-/// Earliest future scheduler work (monitor due time or notification retry).
-/// Returns 0 when there is no future work (due/in-flight work wakes on completion).
-pub fn next_scheduler_wake_at(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    let m_opt: Option<IdRow> = sql.query_opt<IdRow>(
-        "SELECT COALESCE(MIN(next_check_at), 0) AS id FROM monitors WHERE enabled = 1 AND next_check_at > ?",
-        [sql.int(now)],
-    )?
-    let o_opt: Option<IdRow> = sql.query_opt<IdRow>(
-        "SELECT COALESCE(MIN(next_attempt_at), 0) AS id FROM notification_outbox WHERE state = 'pending' AND next_attempt_at > ?",
-        [sql.int(now)],
-    )?
-    let m_next: i64 = if m_opt is .Some(r) { r.id } else { 0i64 }
-    let o_next: i64 = if o_opt is .Some(r) { r.id } else { 0i64 }
-    if m_next <= 0i64 { o_next }
-    else if o_next <= 0i64 || m_next <= o_next { m_next }
-    else { o_next }
 }
 
 @derive(sql.Row)
@@ -543,7 +526,7 @@ pub fn update_monitor_state(
     next_check_at: i64,
 ) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "UPDATE monitors SET last_status=?, last_latency_ms=?, last_checked_at=?, consecutive_failures=?, next_check_at=? WHERE id=?",
+        "UPDATE monitors SET last_status=?, last_latency_ms=?, last_checked_at=?, consecutive_failures=?, next_check_at=?, manual_pending=0 WHERE id=?",
         [
             sql.text(last_status),
             sql.real(last_latency_ms),
@@ -808,7 +791,7 @@ pub fn set_status_page_monitors(page_id: i64, monitor_ids: Vec<i64>) needs { sql
 
 pub fn set_monitor_due(id: i64, due_at: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "UPDATE monitors SET next_check_at = ?, check_requested_at = check_requested_at + 1 WHERE id = ?",
+        "UPDATE monitors SET next_check_at = ?, manual_pending=1, check_requested_at = check_requested_at + 1 WHERE id = ?",
         [sql.int(due_at), sql.int(id)],
     )?
 }
