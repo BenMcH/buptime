@@ -321,3 +321,155 @@ test "list_heartbeats preserves newest-first id DESC ties at limit boundaries" {
         }
     }
 }
+
+priv fn stats_json_i64(n: std.json.DocNode, key: str) -> i64 {
+    if n.get(key) is .Some(v) {
+        if v.as_i64() is .Some(i) { i }
+        else if v.as_f64() is .Some(f) { f.to_i64() }
+        else { 0i64 }
+    } else {
+        0i64
+    }
+}
+
+priv fn stats_json_f64(n: std.json.DocNode, key: str) -> f64 {
+    if n.get(key) is .Some(v) {
+        if v.as_f64() is .Some(f) { f }
+        else if v.as_i64() is .Some(i) { i.to_f64() }
+        else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+priv fn stats_json_str(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+test "history_json buckets 24h by 5m with status priority and latency stats" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(stats_input("History24".clone()), 100i64, 160i64)?
+        let now: i64 = 1_000_000i64
+        insert_heartbeat(m.id, now - 86_400i64 - 1i64, "up", 999.0, 200i64, "")?
+        insert_heartbeat(m.id, now + 1i64, "up", 999.0, 200i64, "")?
+        insert_heartbeat(m.id, 999_950i64, "up", 10.0, 200i64, "")?
+        insert_heartbeat(m.id, 999_960i64, "pending", 5.0, 0i64, "retry")?
+        insert_heartbeat(m.id, 999_320i64, "down", 4.0, 500i64, "err")?
+        insert_heartbeat(m.id, 999_330i64, "up", 8.0, 200i64, "")?
+        insert_heartbeat(m.id, 999_340i64, "pending", 6.0, 0i64, "retry")?
+        insert_heartbeat(m.id, 998_710i64, "pending", 3.0, 0i64, "retry")?
+        insert_heartbeat(m.id, 998_720i64, "pending", 4.0, 0i64, "retry")?
+        let doc: std.json.Doc = std.json.Doc.parse(history_json(m.id, 24i64, now)?)?
+        let root = doc.root()
+        let .Some(points) = root.get("points") else { assert false; return }
+        assert points.is_array()
+        assert points.len() == 3u64
+        let it = points.elems()
+        let .Some(p0) = it.next(points) else { assert false; return }
+        assert stats_json_i64(p0, "ts") == 998_700i64
+        assert stats_json_str(p0, "status") == "pending"
+        assert stats_near(stats_json_f64(p0, "latency_ms"), 0.0)
+        assert stats_near(stats_json_f64(p0, "min_ms"), 0.0)
+        assert stats_near(stats_json_f64(p0, "max_ms"), 0.0)
+        assert stats_json_i64(p0, "up") == 0i64
+        assert stats_json_i64(p0, "down") == 0i64
+        assert stats_json_i64(p0, "pending") == 2i64
+        let .Some(p1) = it.next(points) else { assert false; return }
+        assert stats_json_i64(p1, "ts") == 999_300i64
+        assert stats_json_str(p1, "status") == "down"
+        assert stats_near(stats_json_f64(p1, "latency_ms"), 6.0)
+        assert stats_near(stats_json_f64(p1, "min_ms"), 4.0)
+        assert stats_near(stats_json_f64(p1, "max_ms"), 8.0)
+        assert stats_json_i64(p1, "up") == 1i64
+        assert stats_json_i64(p1, "down") == 1i64
+        assert stats_json_i64(p1, "pending") == 1i64
+        let .Some(p2) = it.next(points) else { assert false; return }
+        assert stats_json_i64(p2, "ts") == 999_900i64
+        assert stats_json_str(p2, "status") == "up"
+        assert stats_near(stats_json_f64(p2, "latency_ms"), 10.0)
+        assert stats_near(stats_json_f64(p2, "min_ms"), 10.0)
+        assert stats_near(stats_json_f64(p2, "max_ms"), 10.0)
+        assert stats_json_i64(p2, "up") == 1i64
+        assert stats_json_i64(p2, "down") == 0i64
+        assert stats_json_i64(p2, "pending") == 1i64
+        assert it.next(points) is .None
+    }
+}
+
+test "history_json uses 30m and 1h buckets across the full 7d and 14d ranges" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m7 = insert_monitor(stats_input("History7".clone()), 100i64, 160i64)?
+        let m14 = insert_monitor(stats_input("History14".clone()), 100i64, 160i64)?
+        let empty_m = insert_monitor(stats_input("HistoryEmpty".clone()), 100i64, 160i64)?
+        let now: i64 = 2_000_000i64
+        let start7: i64 = now - 168i64 * 3600i64
+        insert_heartbeat(m7.id, start7, "up", 5.0, 200i64, "")?
+        insert_heartbeat(m7.id, start7 - 1i64, "up", 9.0, 200i64, "")?
+        insert_heartbeat(m7.id, now + 1i64, "up", 9.0, 200i64, "")?
+        let start14: i64 = now - 336i64 * 3600i64
+        insert_heartbeat(m14.id, start14, "down", 7.0, 500i64, "err")?
+        insert_heartbeat(m14.id, start14 + 10i64, "up", 11.0, 200i64, "")?
+        insert_heartbeat(m14.id, start14 - 1i64, "up", 99.0, 200i64, "")?
+        let doc7: std.json.Doc = std.json.Doc.parse(history_json(m7.id, 168i64, now)?)?
+        let .Some(points7) = doc7.root().get("points") else { assert false; return }
+        assert points7.len() == 1u64
+        let it7 = points7.elems()
+        let .Some(p7) = it7.next(points7) else { assert false; return }
+        assert stats_json_i64(p7, "ts") == (start7 / 1800i64) * 1800i64
+        assert stats_json_str(p7, "status") == "up"
+        assert stats_json_i64(p7, "up") == 1i64
+        assert stats_near(stats_json_f64(p7, "latency_ms"), 5.0)
+        let doc14: std.json.Doc = std.json.Doc.parse(history_json(m14.id, 336i64, now)?)?
+        let .Some(points14) = doc14.root().get("points") else { assert false; return }
+        assert points14.len() == 1u64
+        let it14 = points14.elems()
+        let .Some(p14) = it14.next(points14) else { assert false; return }
+        assert stats_json_i64(p14, "ts") == (start14 / 3600i64) * 3600i64
+        assert stats_json_str(p14, "status") == "down"
+        assert stats_json_i64(p14, "up") == 1i64
+        assert stats_json_i64(p14, "down") == 1i64
+        assert stats_near(stats_json_f64(p14, "latency_ms"), 9.0)
+        assert stats_near(stats_json_f64(p14, "min_ms"), 7.0)
+        assert stats_near(stats_json_f64(p14, "max_ms"), 11.0)
+        let doc_empty: std.json.Doc = std.json.Doc.parse(history_json(empty_m.id, 336i64, now)?)?
+        let .Some(points_empty) = doc_empty.root().get("points") else { assert false; return }
+        assert points_empty.is_array()
+        assert points_empty.len() == 0u64
+    }
+}
+
+test "stats bundles filter subset IDs in SQL and preserve request order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m1 = insert_monitor(stats_input("SubsetOne".clone()), 100i64, 160i64)?
+        let m2 = insert_monitor(stats_input("SubsetTwo".clone()), 100i64, 160i64)?
+        let m3 = insert_monitor(stats_input("SubsetExcluded".clone()), 100i64, 160i64)?
+        let now: i64 = 2_000_000i64
+        insert_heartbeat(m1.id, now - 86_400i64 + 10i64, "up", 10.0, 200i64, "")?
+        insert_heartbeat(m1.id, now - 3i64 * 86_400i64 + 20i64, "up", 20.0, 200i64, "")?
+        insert_heartbeat(m2.id, now - 100i64, "down", 2.0, 500i64, "err")?
+        insert_heartbeat(m2.id, now - 9i64 * 86_400i64 + 30i64, "pending", 3.0, 0i64, "retry")?
+        insert_heartbeat(m3.id, now - 50i64, "down", 500.0, 500i64, "err")?
+        insert_heartbeat(m3.id, now - 2i64 * 86_400i64, "down", 500.0, 500i64, "err")?
+        let ids: Vec<i64> = Vec.new()
+        ids.push(m2.id)
+        ids.push(m1.id)
+        let bundles: Vec<StatsBundle> = stats_bundle_for_monitors(ids, now)?
+        assert bundles.len() == 2u64
+        let b_m2: StatsBundle = stats_bundle_for_monitor(m2.id, now)?
+        let b_m1: StatsBundle = stats_bundle_for_monitor(m1.id, now)?
+        let .Some(got0) = bundles.get_view(0) else { assert false; return }
+        let .Some(got1) = bundles.get_view(1) else { assert false; return }
+        assert stats_close(got0.s24, b_m2.s24)
+        assert stats_close(got0.s7, b_m2.s7)
+        assert stats_close(got0.s14, b_m2.s14)
+        assert stats_close(got1.s24, b_m1.s24)
+        assert stats_close(got1.s7, b_m1.s7)
+        assert stats_close(got1.s14, b_m1.s14)
+        assert got1.s14.up_count == 2u64 && got1.s14.down_count == 0u64
+        let none_ids: Vec<i64> = Vec.new()
+        assert stats_bundle_for_monitors(none_ids, now)?.len() == 0u64
+    }
+}

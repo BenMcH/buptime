@@ -714,7 +714,7 @@
           shell('monitors');
           const m = await loadMonitorDetail(id, { routeSeq: seq });
           if (seq !== state.routeSeq || !m) return;
-          openMonitorForm(m, { fallback: '/monitors/' + id });
+          await editFromDetail(m, seq, '/monitors/' + id);
         } else if (parts.length === 2) {
           shell('monitors');
           await loadMonitorDetail(id, { routeSeq: seq });
@@ -885,12 +885,31 @@
     });
   }
 
+  const checking = new Set();
   async function probeNow(id) {
+    id = Number(id);
+    if (checking.has(id)) return;
+    checking.add(id);
+    const seq = state.routeSeq;
+    const url = '/api/monitors/' + id;
     try {
-      await api('/api/monitors/' + id + '/check', { method: 'POST' });
-      toast('Check scheduled — results appear in a moment');
-      setTimeout(() => { if (state.poll) state.poll(); }, 1800);
+      const before = (await api(url)).monitor;
+      await api(url + '/check', { method: 'POST' });
+      toast('Check scheduled for ' + before.name);
+      const until = Date.now() + before.timeout_ms + 10000;
+      while (seq === state.routeSeq && Date.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (seq !== state.routeSeq) return;
+        const current = (await api(url)).monitor;
+        if (current.last_checked_at > before.last_checked_at) {
+          toast(current.name + ' · ' + current.last_status + ' · ' + fmtMs(current.last_latency_ms), current.last_status === 'down');
+          if (state.poll && !state.modal) state.poll();
+          return;
+        }
+      }
+      if (seq === state.routeSeq) toast('Still waiting for ' + before.name + '. Results will refresh automatically.');
     } catch (err) { toast(err.message, true); }
+    finally { checking.delete(id); }
   }
 
   // ---------- monitor form ----------
@@ -1096,81 +1115,44 @@
 
   // ---------- monitor detail ----------
 
-  function chartSvg(heartbeats) {
-    if (!heartbeats || heartbeats.length === 0) return '';
-    const W = 800, H = 190, padL = 44, padR = 14, padT = 14, padB = 24;
-    const pts = [];
-    let maxLat = 0;
-    for (const h of heartbeats) {
-      if (h.status !== 'pending') {
-        const l = Math.max(0, Number(h.latency_ms) || 0);
-        if (l > maxLat) maxLat = l;
-        pts.push({ x: h.ts, y: l, s: h.status });
-      }
-    }
-    if (pts.length === 0) return '<div class="muted small" style="padding:16px">No completed checks in this range.</div>';
-    const minX = pts[0].x, maxX = pts[pts.length - 1].x;
-    const spanX = Math.max(1, maxX - minX);
-    const scaleY = Math.max(maxLat, 1);
-    const xOf = (x) => padL + ((x - minX) / spanX) * (W - padL - padR);
-    const yOf = (y) => H - padB - (y / scaleY) * (H - padT - padB);
-    const coords = pts.map((p) => ({ x: xOf(p.x), y: yOf(p.y), s: p.s }));
-    // Catmull-Rom through the samples so the latency trace reads as a
-    // continuous vessel instead of a jagged polyline.
-    function curvePath(points, closeToBaseline) {
-      if (points.length === 0) return '';
-      let d = 'M' + points[0].x.toFixed(1) + ',' + points[0].y.toFixed(1);
-      for (let i = 0; i < points.length - 1; i++) {
-        const p0 = points[i - 1] || points[i];
-        const p1 = points[i];
-        const p2 = points[i + 1];
-        const p3 = points[i + 2] || p2;
-        const c1x = p1.x + (p2.x - p0.x) / 6;
-        const c1y = p1.y + (p2.y - p0.y) / 6;
-        const c2x = p2.x - (p3.x - p1.x) / 6;
-        const c2y = p2.y - (p3.y - p1.y) / 6;
-        d += ' C' + c1x.toFixed(1) + ',' + c1y.toFixed(1) + ' ' + c2x.toFixed(1) + ',' + c2y.toFixed(1) + ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1);
-      }
-      if (closeToBaseline) {
-        d += ' L' + points[points.length - 1].x.toFixed(1) + ',' + (H - padB) + ' L' + points[0].x.toFixed(1) + ',' + (H - padB) + ' Z';
-      }
-      return d;
-    }
-    const linePath = curvePath(coords, false);
-    const areaPath = curvePath(coords, true);
-    let grid = '';
+  function chartSvg(points, range, now) {
+    const span = { '24h': 86400, '7d': 604800, '14d': 1209600 }[range];
+    const step = { '24h': 300, '7d': 1800, '14d': 3600 }[range];
+    const start = now - span;
+    const samples = points.filter(p => p.up + p.down > 0);
+    if (!samples.length) return '<p class="muted">No completed checks in this range.</p>';
+    const max = Math.max(1, ...samples.map(p => p.max_ms));
+    const x = t => 48 + 732 * Math.max(0, Math.min(1, (t - start) / span));
+    const y = ms => 161 - 145 * ms / max;
+    let svg = '<svg class="chart-svg" viewBox="0 0 800 190" role="img" aria-label="Average latency and min–max range over ' + range + '">';
     for (let i = 0; i <= 3; i++) {
-      const val = (scaleY * i) / 3;
-      const y = yOf(val);
-      grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="rgba(255,110,130,.13)" stroke-width="1" stroke-dasharray="2 5"/>';
-      grid += '<text x="' + (padL - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end" fill="#bb9aa0" font-size="10">' + esc(Math.round(val)) + '</text>';
+      const value = max * i / 3;
+      svg += '<path stroke="#bb9aa033" d="M48 ' + y(value) + 'h732"/><text fill="#bb9aa0" font-size="11" text-anchor="end" x="43" y="' + (y(value)+4) + '">' + Math.round(value) + '</text>';
     }
-    let dots = '';
-    for (const p of coords) {
-      const cx = p.x.toFixed(1), cy = p.y.toFixed(1);
-      if (p.s === 'down') {
-        dots += '<circle cx="' + cx + '" cy="' + cy + '" r="6" fill="rgba(255,45,84,.2)"/>' +
-          '<circle cx="' + cx + '" cy="' + cy + '" r="3.4" fill="#ff2f54" stroke="#4a0410" stroke-width="1.2"/>' +
-          '<circle cx="' + cx + '" cy="' + cy + '" r="1.1" fill="rgba(255,220,224,.8)"/>';
-      } else {
-        dots += '<circle cx="' + cx + '" cy="' + cy + '" r="2.1" fill="#ff9aab" stroke="#ff2f54" stroke-width="0.8"/>';
-      }
+    let prev;
+    for (const p of samples) {
+      const cx = (x(p.ts) + x(p.ts + step)) / 2, cy = y(p.latency_ms);
+      const color = p.down ? '#ff5069' : '#ffa2b1';
+      const label = fmtTime(Math.max(start, p.ts)) + ' · avg ' + fmtMs(p.latency_ms) + ' · min ' + fmtMs(p.min_ms) + ' · max ' + fmtMs(p.max_ms) + ' · ' + p.down + ' down of ' + (p.up+p.down);
+      svg += '<g><title>' + esc(label) + '</title>';
+      if (p.down) svg += '<rect x="' + x(p.ts) + '" width="' + Math.max(2, x(p.ts+step)-x(p.ts)) + '" y="16" height="145" fill="#ff204566"/>';
+      if (prev && p.ts - prev.ts === step) svg += '<path stroke="' + color + '" fill="none" stroke-width="1.6" d="M' + prev.cx + ' ' + prev.cy + 'L' + cx + ' ' + cy + '"/>';
+      svg += '<path stroke="' + color + '" opacity=".45" d="M' + cx + ' ' + y(p.min_ms) + 'V' + y(p.max_ms) + '"/><circle cx="' + cx + '" cy="' + cy + '" r="1.6" fill="' + color + '"/></g>';
+      prev = { cx, cy, ts: p.ts };
     }
-    const minLabel = new Date(minX * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const maxLabel = new Date(maxX * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    return '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="Latency history">' +
-      '<defs>' +
-        '<linearGradient id="lg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="rgba(225,29,63,.42)"/><stop offset=".65" stop-color="rgba(122,12,32,.16)"/><stop offset="1" stop-color="rgba(122,12,32,0)"/></linearGradient>' +
-        '<filter id="vesselGlow" x="-10%" y="-30%" width="120%" height="160%"><feGaussianBlur stdDeviation="3.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>' +
-      '</defs>' +
-      grid +
-      '<path d="' + areaPath + '" fill="url(#lg)"/>' +
-      '<path d="' + linePath + '" fill="none" stroke="#5d0717" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>' +
-      '<path d="' + linePath + '" fill="none" stroke="#ff5674" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" filter="url(#vesselGlow)"/>' +
-      dots +
-      '<text x="' + padL + '" y="' + (H - 6) + '" fill="#bb9aa0" font-size="10">' + esc(minLabel) + '</text>' +
-      '<text x="' + (W - padR) + '" y="' + (H - 6) + '" text-anchor="end" fill="#bb9aa0" font-size="10">' + esc(maxLabel) + '</text>' +
-      '</svg>';
+    return svg + '<text x="48" y="184" font-size="12" fill="#bb9aa0">' + esc(fmtShortStamp(start)) + '</text><text text-anchor="end" x="780" y="184" font-size="12" fill="#bb9aa0">' + esc(fmtShortStamp(now)) + '</text></svg>';
+  }
+
+  let detailCache;
+  let detailRequest = 0;
+  async function editFromDetail(m, seq, fallback) {
+    try {
+      const options = await api('/api/monitors/options');
+      if (seq !== state.routeSeq) return;
+      state.monitors = options.monitors;
+      if (fallback) openMonitorForm(m, { fallback });
+      else showMonitorForm(m, location.pathname + location.search);
+    } catch (err) { toast(err.message, true); }
   }
 
   async function loadMonitorDetail(id, opts) {
@@ -1182,20 +1164,31 @@
     const route = parseRoute();
     const range = options.range || normalizeRange(route.query.get('range'));
     state.detailRange = range;
-    let detail, hbData, chanData, monData;
+    const request = ++detailRequest;
+    let detail, hbData, chanData, monData, chart;
+    const url = '/api/monitors/' + id;
     try {
-      const results = await Promise.all([
-        api('/api/monitors/' + id),
-        api('/api/monitors/' + id + '/heartbeats?range=' + encodeURIComponent(range) + '&limit=500'),
-        api('/api/notifications'),
-        api('/api/monitors')
+      detail = await api(url);
+      if (seq !== state.routeSeq || request !== detailRequest) return null;
+      const stamp = detail.monitor.last_checked_at;
+      const cache = options.auto && detailCache && detailCache.id === id && detailCache.seq === seq && detailCache.range === range && Date.now() - detailCache.at < 60000 ? detailCache : null;
+      const unchanged = cache && cache.stamp === stamp;
+      [hbData, chart, chanData, monData] = await Promise.all([
+        unchanged ? cache.hbData : api(url + '/heartbeats?range=' + range + '&limit=60'),
+        unchanged ? cache.chart : api(url + '/history?range=' + range),
+        cache ? cache.chanData : api('/api/notifications'),
+        detail.monitor.kind === 'group' ? api('/api/monitors/options') : { monitors: [] }
       ]);
-      detail = results[0]; hbData = results[1]; chanData = results[2]; monData = results[3];
+      if (seq !== state.routeSeq || request !== detailRequest) return null;
+      detailCache = { id, seq, stamp, range, at: cache ? cache.at : Date.now(), hbData, chart, chanData };
     } catch (err) {
-      if (seq !== state.routeSeq) return null;
+      if (seq !== state.routeSeq || request !== detailRequest) return null;
       if (err.status === 401) { await boot(); return null; }
-      if (options.auto) return null;
-      morphHtml(root, '<div class="empty"><h3>Monitor not found</h3><p>' + esc(err.message) + '</p><a class="btn" href="/monitors">Back to monitors</a></div>');
+      if (options.auto) {
+        if (!root.querySelector('[data-sync-error]')) root.insertAdjacentHTML('afterbegin', '<p role="alert" class="form-error" data-sync-error>Refresh failed. Showing the last known result.</p>');
+        return null;
+      }
+      morphHtml(root, '<div class="empty"><h3>Could not load monitor</h3><p>' + esc(err.message) + '</p><a class="btn" href="/monitors">Back to monitors</a></div>');
       return null;
     }
     if (seq !== state.routeSeq) return null;
@@ -1250,7 +1243,7 @@
           (m.notes ? '<p class="muted small" style="white-space:pre-wrap;margin:8px 0 0">' + esc(m.notes) + '</p>' : '') +
         '</div>' +
         '<div class="row">' +
-          (!m.enabled ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
+          (!m.enabled || m.kind === 'group' ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
           '<button class="btn" id="md-edit">Edit</button>' +
           '<button class="btn danger" id="md-delete">Delete</button>' +
         '</div>' +
@@ -1278,8 +1271,8 @@
             ['24h', '7d', '14d'].map((r) => '<button type="button" data-range="' + r + '" class="' + (state.detailRange === r ? 'active' : '') + '">' + r + '</button>').join('') +
           '</div>' +
         '</div>' +
-        '<div class="chart-wrap">' + chartSvg(heartbeats) + '</div>' +
-        '<div class="chart-legend"><span><span class="legend-dot" style="background:#ff5573"></span>latency (ms)</span><span><span class="legend-dot" style="background:#ff4d6d"></span>down check</span><span>' + heartbeats.length + ' probes</span></div>' +
+        '<div class="chart-wrap">' + chartSvg(chart.points, range, Math.floor(Date.now()/1000)) + '</div>' +
+        '<div class="chart-legend"><span><span class="legend-dot" style="background:#ff5573"></span>mean and min–max (ms)</span><span><span class="legend-dot" style="background:#ff4d6d"></span>interval with failures</span><span>' + chart.points.length + ' populated intervals</span></div>' +
       '</section>' +
       '<section class="card glass">' +
         '<h2 class="section-title">Notifications for this monitor</h2>' +
@@ -1314,7 +1307,7 @@
     }));
     const checkBtn = document.getElementById('md-check');
     bind(checkBtn, 'click', () => probeNow(id));
-    bind(document.getElementById('md-edit'), 'click', () => showMonitorForm(m, location.pathname + location.search));
+    bind(document.getElementById('md-edit'), 'click', () => editFromDetail(m, seq));
     bind(document.getElementById('md-delete'), 'click', () => deleteMonitor(id, { navigate: true }));
     root.querySelectorAll('[data-range]').forEach((b) => bind(b, 'click', () => {
       const next = b.dataset.range;
@@ -1353,7 +1346,7 @@
       const results = await Promise.all([
         api('/api/notifications'),
         api('/api/notifications/events?limit=50'),
-        api('/api/monitors')
+        api('/api/monitors/options')
       ]);
       chData = results[0]; evData = results[1]; monData = results[2];
     } catch (err) {
@@ -1597,7 +1590,7 @@
     if (!root) return false;
     let pgData, monData;
     try {
-      const results = await Promise.all([api('/api/status-pages'), api('/api/monitors')]);
+      const results = await Promise.all([api('/api/status-pages'), api('/api/monitors/options')]);
       pgData = results[0]; monData = results[1];
     } catch (err) {
       if (seq !== state.routeSeq) return false;

@@ -1,0 +1,64 @@
+namespace buptime
+
+// Heartbeat history chart points, bucketed in SQLite so the API only serializes
+// aggregated rows for the requested monitor and range.
+@derive(sql.Row)
+priv struct HistoryBucketRow {
+    priv bucket_ts: i64,
+    priv up_count: i64,
+    priv down_count: i64,
+    priv pending_count: i64,
+    priv latency_sum: f64,
+    priv latency_count: i64,
+    priv min_ms: f64,
+    priv max_ms: f64,
+}
+
+priv fn history_bucket_seconds(hours: i64) -> i64 {
+    if hours <= 24i64 { 300i64 }
+    else if hours <= 168i64 { 1800i64 }
+    else { 3600i64 }
+}
+
+pub fn history_json(id: i64, hours: i64, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let bucket_sec: i64 = history_bucket_seconds(hours)
+    let since_ts: i64 = now - hours * 3600i64
+    let rows: Vec<HistoryBucketRow> = sql.query_as<HistoryBucketRow>(
+        "SELECT (ts / ?) * ? AS bucket_ts, SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) AS up_count, SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END) AS down_count, SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count, COALESCE(SUM(CASE WHEN status != 'pending' THEN latency_ms ELSE 0.0 END), 0.0) AS latency_sum, SUM(CASE WHEN status != 'pending' THEN 1 ELSE 0 END) AS latency_count, COALESCE(MIN(CASE WHEN status != 'pending' THEN latency_ms END), 0.0) AS min_ms, COALESCE(MAX(CASE WHEN status != 'pending' THEN latency_ms END), 0.0) AS max_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts <= ? GROUP BY bucket_ts ORDER BY bucket_ts ASC",
+        [sql.int(bucket_sec), sql.int(bucket_sec), sql.int(id), sql.int(since_ts), sql.int(now)],
+    )?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("points")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        let status: str = if r.down_count > 0i64 {
+            "down"
+        } else if r.up_count > 0i64 {
+            "up"
+        } else {
+            "pending"
+        }
+        let latency_ms: f64 = if r.latency_count > 0i64 {
+            r.latency_sum / r.latency_count.to_f64()
+        } else {
+            0.0
+        }
+        let min_ms: f64 = if r.latency_count > 0i64 { r.min_ms } else { 0.0 }
+        let max_ms: f64 = if r.latency_count > 0i64 { r.max_ms } else { 0.0 }
+        w.begin_object()
+        w.field_i64("ts", r.bucket_ts)
+        w.field_str("status", status)
+        w.field_f64("latency_ms", latency_ms)
+        w.field_f64("min_ms", min_ms)
+        w.field_f64("max_ms", max_ms)
+        w.field_i64("up", r.up_count)
+        w.field_i64("down", r.down_count)
+        w.field_i64("pending", r.pending_count)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

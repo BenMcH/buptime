@@ -1629,6 +1629,19 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
                     if method is .Get || method is .Head { handle_monitor_detail(id, date, close, mut tx, mode); return }
                     if method is .Put || method is .Patch { handle_monitor_update(id, rx, req, date, close, mut tx, mode); return }
                     if method is .Delete { handle_monitor_delete(id, date, close, mut tx, mode); return }
+                } else if tail == "history" && (method is .Get || method is .Head) {
+                    let range = query_get(q, "range") ?? "24h".clone()
+                    if range != "24h" && range != "7d" && range != "14d" {
+                        respond_error(mut tx, 400u16, "Expected 24h, 7d or 14d", date, close, mode)
+                        return
+                    }
+                    if (try { get_monitor(id)? } catch { _ => .None }) is .None {
+                        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+                        return
+                    }
+                    let body = try { history_json(id, stats_range_hours(range), now_sec())? } catch { _ => { respond_error(mut tx, 500u16, "history unavailable", date, close, mode); return } }
+                    respond_json(mut tx, 200u16, body, "", date, close, mode)
+                    return
                 } else if tail == "heartbeats" && (method is .Get || method is .Head) {
                     handle_monitor_heartbeats(id, q, date, close, mut tx, mode)
                     return
