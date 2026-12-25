@@ -1,0 +1,164 @@
+namespace buptime
+
+// Push (dead-man's-switch) monitors: scheduled jobs authenticate heartbeats
+// with a per-monitor secret token. No network probe is ever performed.
+
+/// Result of periodically evaluating one push monitor deadline.
+pub struct PushEvalResult {
+    pub monitor: MonitorRow
+    pub event: str
+    pub message: str
+    pub changed: bool
+}
+
+/// Result of accepting one authenticated push heartbeat.
+pub struct PushHeartbeatResult {
+    pub monitor_id: i64
+    pub monitor_name: str
+    pub prev_status: str
+    pub new_status: str
+    pub event: str
+    pub changed: bool
+}
+
+/// Effective deadline window after a heartbeat: interval plus grace, with the
+/// same minimum interval used by the rest of the scheduler.
+pub fn push_window_sec(interval_sec: i64, grace_sec: i64) -> i64 {
+    let interval: i64 = if interval_sec < 5 { 5 } else { interval_sec }
+    let grace: i64 = if grace_sec < 0 { 0 } else if grace_sec > 86400 { 86400 } else { grace_sec }
+    interval + grace
+}
+
+/// Unix timestamp at which a push monitor becomes overdue. A never-pushed
+/// monitor uses its creation time as the baseline.
+pub fn push_deadline(last_heartbeat_at: i64, created_at: i64, interval_sec: i64, grace_sec: i64) -> i64 {
+    let base: i64 = if last_heartbeat_at > 0 { last_heartbeat_at } else { created_at }
+    base + push_window_sec(interval_sec, grace_sec)
+}
+
+/// Whether now is still inside the inclusive heartbeat deadline window.
+/// Exactly at the deadline is on time; one second later is overdue.
+pub fn push_is_fresh(last_heartbeat_at: i64, created_at: i64, interval_sec: i64, grace_sec: i64, now: i64) -> bool {
+    now <= push_deadline(last_heartbeat_at, created_at, interval_sec, grace_sec)
+}
+
+/// Generate a high-entropy 256-bit hex push token using the existing CSPRNG.
+pub fn generate_push_token() -> Option<str> needs { std.sys.Random } {
+    try { .Some(random_token()?) } catch { _ => .None }
+}
+
+/// Evaluate a due push monitor at an explicit timestamp. Fresh, on-time
+/// monitors are rescheduled to their deadline without writing a heartbeat.
+/// Missed heartbeats apply retry/pending/down transitions, persist a heartbeat
+/// row, update incidents and enqueue transition alerts exactly once.
+pub fn evaluate_push_monitor(monitor_id: i64, now: i64) -> Option<PushEvalResult> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<PushEvalResult> {
+        provide { sql.InTx(tx.id()) } {
+            let .Some(m) = get_monitor(monitor_id)? else { return .None }
+            if m.kind != "push" || m.enabled != 1 { return .None }
+            let deadline: i64 = push_deadline(m.push_last_heartbeat_at, m.created_at, m.interval_sec, m.push_grace_sec)
+            if push_is_fresh(m.push_last_heartbeat_at, m.created_at, m.interval_sec, m.push_grace_sec, now) {
+                if m.next_check_at != deadline {
+                    let _ = sql.exec("UPDATE monitors SET next_check_at = ? WHERE id = ?", [sql.int(deadline), sql.int(monitor_id)])?
+                }
+                let fresh: Option<MonitorRow> = get_monitor(monitor_id)?
+                if fresh is .Some(row) {
+                    return .Some(PushEvalResult {
+                        monitor: row,
+                        event: "".clone(),
+                        message: "".clone(),
+                        changed: false,
+                    })
+                }
+                return .None
+            }
+            let prev_status: str = m.last_status.clone()
+            let tr: ProbeTransition = transition_after_probe(prev_status.clone(), m.retries, m.consecutive_failures, false)
+            let overdue: i64 = now - deadline
+            let window: i64 = push_window_sec(m.interval_sec, m.push_grace_sec)
+            let message: str = if tr.new_status == "pending" {
+                "missed heartbeat: overdue by ${overdue}s (retry ${tr.new_failures}/${m.retries})"
+            } else if tr.event == "down" {
+                "missed heartbeat: no push received within ${window}s"
+            } else {
+                "missed heartbeat: still overdue by ${overdue}s"
+            }
+            let interval: i64 = if m.interval_sec < 5 { 5 } else { m.interval_sec }
+            let next: i64 = now + interval
+            insert_heartbeat_in_tx(monitor_id, now, tr.new_status.clone(), 0.0, 0i64, message.clone())?
+            update_monitor_state(monitor_id, tr.new_status.clone(), 0.0, now, tr.new_failures, next)?
+            if tr.event.len() > 0 {
+                let alert_msg: str = if tr.event == "down" {
+                    if message.len() > 0 { message.clone() } else { "monitor is down".clone() }
+                } else {
+                    "recovered".clone()
+                }
+                let _ = enqueue_monitor_alert_in_tx(
+                    monitor_id,
+                    m.name.clone(),
+                    tr.event.clone(),
+                    tr.new_status.clone(),
+                    alert_msg,
+                    0.0,
+                    now,
+                )?
+            }
+            let fresh: Option<MonitorRow> = get_monitor(monitor_id)?
+            if fresh is .Some(row) {
+                .Some(PushEvalResult {
+                    monitor: row,
+                    event: tr.event.clone(),
+                    message,
+                    changed: tr.new_status != prev_status,
+                })
+            } else {
+                .None
+            }
+        }
+    })?
+}
+
+/// Accept an authenticated push heartbeat. Unknown, empty, disabled and
+/// non-push tokens return None with no writes. A valid heartbeat moves the
+/// monitor to up, clears failures, records a received/recovery heartbeat,
+/// closes any incident and enqueues the normal recovery transition alert.
+pub fn receive_push_heartbeat(token: str, now: i64) -> Option<PushHeartbeatResult> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<PushHeartbeatResult> {
+        provide { sql.InTx(tx.id()) } {
+            let .Some(m) = get_enabled_push_monitor_by_token(token)? else { return .None }
+            let prev_status: str = m.last_status.clone()
+            let tr: ProbeTransition = transition_after_probe(prev_status.clone(), m.retries, m.consecutive_failures, true)
+            let message: str = if tr.event == "up" {
+                "heartbeat received; recovered".clone()
+            } else {
+                "heartbeat received".clone()
+            }
+            let next: i64 = now + push_window_sec(m.interval_sec, m.push_grace_sec)
+            insert_heartbeat_in_tx(m.id, now, "up".clone(), 0.0, 0i64, message)?
+            update_monitor_state(m.id, "up".clone(), 0.0, now, 0i64, next)?
+            let _ = sql.exec(
+                "UPDATE monitors SET push_last_heartbeat_at = ? WHERE id = ?",
+                [sql.int(now), sql.int(m.id)],
+            )?
+            if tr.event.len() > 0 {
+                let _ = enqueue_monitor_alert_in_tx(
+                    m.id,
+                    m.name.clone(),
+                    tr.event.clone(),
+                    "up".clone(),
+                    "recovered".clone(),
+                    0.0,
+                    now,
+                )?
+            }
+            .Some(PushHeartbeatResult {
+                monitor_id: m.id,
+                monitor_name: m.name.clone(),
+                prev_status: prev_status.clone(),
+                new_status: "up".clone(),
+                event: tr.event.clone(),
+                changed: prev_status != "up",
+            })
+        }
+    })?
+}

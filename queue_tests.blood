@@ -16,6 +16,8 @@ priv fn queue_test_input(name: str, kind: str, target: str, enabled: bool) -> Mo
         dns_type: "A".clone(),
         dns_server: "".clone(),
         headers: "[]".clone(),
+        push_grace_sec: 60i64,
+        push_token: "".clone(),
         notes: "".clone(),
         member_ids: Vec.new<i64>(),
     }

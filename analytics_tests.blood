@@ -16,6 +16,8 @@ priv fn analytics_test_input(name: str) -> MonitorInput {
         dns_type: "A".clone(),
         dns_server: "".clone(),
         headers: "[]".clone(),
+        push_grace_sec: 60i64,
+        push_token: "".clone(),
         notes: "".clone(),
         member_ids: Vec.new<i64>(),
     }

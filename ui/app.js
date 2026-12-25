@@ -89,6 +89,7 @@
     if (kind === 'ping') return 'PING';
     if (kind === 'dns') return 'DNS';
     if (kind === 'group') return 'GROUP';
+    if (kind === 'push') return 'PUSH';
     return String(kind || '').toUpperCase();
   }
   function memberIds(m) {
@@ -107,6 +108,10 @@
     if (m.kind === 'group') {
       const ids = memberIds(m);
       return 'Group · ' + ids.length + ' monitor' + (ids.length === 1 ? '' : 's');
+    }
+    if (m.kind === 'push') {
+      const grace = Number(m.push_grace_sec) > 0 ? ' + ' + m.push_grace_sec + 's grace' : '';
+      return 'Push · every ' + (m.interval_sec || 60) + 's' + grace;
     }
     return m.target || '';
   }
@@ -1118,7 +1123,7 @@
     const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
     const id = attr(m.id);
     const name = attr(m.name);
-    const canCheck = m.kind !== 'group';
+    const canCheck = m.kind !== 'group' && m.kind !== 'push';
     const checkDisabled = !st.enabled;
     const selected = dashSelection.has(Number(m.id));
     const selectMode = dashSelectMode;
@@ -1862,11 +1867,11 @@
     openModalRoute(modalPath, base, () => openMonitorForm(monitor, { fallback: base }));
   }
   function openMonitorForm(monitor, modalOpts) {
-    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', headers: [], notes: '', member_ids: [] };
+    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', headers: [], push_grace_sec: 60, notes: '', member_ids: [] };
     const isEdit = !!(monitor && monitor.id);
     const opts = modalOpts || {};
     const kinds = [
-      ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query'], ['group', 'Group']
+      ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query'], ['group', 'Group'], ['push', 'Push heartbeat']
     ];
     const dnsTypes = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'PTR'];
     const initialHeaders = Array.isArray(m.headers) ? m.headers.filter((h) => h && typeof h.name === 'string') : [];
@@ -1902,8 +1907,11 @@
           '</select></div>' +
           '<div class="field" id="mf-port-wrap"' + (m.kind === 'tcp' ? '' : ' style="display:none"') + '><label for="mf-port">TCP port</label><input id="mf-port" type="number" min="1" max="65535" value="' + (m.port ? m.port : '') + '"></div>' +
         '</div>' +
-        '<div class="field" id="mf-target-wrap"' + (m.kind === 'group' ? ' style="display:none"' : '') + '><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" value="' + attr(m.target) + '">' +
+        '<div class="field" id="mf-target-wrap"' + (m.kind === 'group' || m.kind === 'push' ? ' style="display:none"' : '') + '><label for="mf-target">Target</label><input id="mf-target" type="text" required maxlength="2048" value="' + attr(m.target) + '">' +
           '<span class="hint" id="mf-target-hint">Full URL for HTTP(S).</span></div>' +
+        '<div class="field" id="mf-push-wrap"' + (m.kind === 'push' ? '' : ' style="display:none"') + '>' +
+          '<span class="hint">Push monitors do not probe the network. Save the monitor, then POST to its secret push URL from your scheduled job. The URL is shown on the monitor detail page and only on authenticated admin responses.</span>' +
+        '</div>' +
         '<div id="mf-dns-wrap"' + (m.kind === 'dns' ? '' : ' style="display:none"') + '>' +
           '<div class="grid-2">' +
             '<div class="field"><label for="mf-dns-type">DNS record type</label><select id="mf-dns-type">' +
@@ -1919,9 +1927,10 @@
           '<div class="picker-list" id="mf-group-members" role="group" aria-label="Group members">' + memberRows + '</div>' +
         '</div>' +
         '<div class="grid-3">' +
-          '<div class="field"><label for="mf-interval">Interval (s)</label><input id="mf-interval" type="number" min="5" max="86400" required value="' + attr(m.interval_sec) + '"></div>' +
-          '<div class="field"><label for="mf-timeout">Timeout (ms)</label><input id="mf-timeout" type="number" min="200" max="60000" required value="' + attr(m.timeout_ms) + '"></div>' +
-          '<div class="field"><label for="mf-retries">Retries before down</label><input id="mf-retries" type="number" min="0" max="10" required value="' + attr(m.retries) + '"></div>' +
+          '<div class="field"><label for="mf-interval" id="mf-interval-label">Interval (s)</label><input id="mf-interval" type="number" min="5" max="86400" required value="' + attr(m.interval_sec) + '"></div>' +
+          '<div class="field" id="mf-timeout-field"><label for="mf-timeout">Timeout (ms)</label><input id="mf-timeout" type="number" min="200" max="60000" required value="' + attr(m.timeout_ms) + '"></div>' +
+          '<div class="field" id="mf-grace-field"' + (m.kind === 'push' ? '' : ' style="display:none"') + '><label for="mf-grace">Grace period (s)</label><input id="mf-grace" type="number" min="0" max="86400" value="' + attr(Number.isFinite(Number(m.push_grace_sec)) ? Number(m.push_grace_sec) : 60) + '"><span class="hint">Allowed lateness after the interval.</span></div>' +
+          '<div class="field"><label for="mf-retries" id="mf-retries-label">Retries before down</label><input id="mf-retries" type="number" min="0" max="10" required value="' + attr(m.retries) + '"></div>' +
         '</div>' +
         '<div id="mf-http-wrap">' +
           '<div class="grid-2">' +
@@ -1955,6 +1964,11 @@
     const keywordWrap = body.querySelector('#mf-keyword-wrap');
     const keywordLabel = body.querySelector('#mf-keyword-label');
     const groupWrap = body.querySelector('#mf-group-wrap');
+    const pushWrap = body.querySelector('#mf-push-wrap');
+    const pushGraceField = body.querySelector('#mf-grace-field');
+    const timeoutField = body.querySelector('#mf-timeout-field');
+    const intervalLabel = body.querySelector('#mf-interval-label');
+    const retriesLabel = body.querySelector('#mf-retries-label');
     const headersList = body.querySelector('#mf-headers');
     body.querySelector('#mf-add-header').addEventListener('click', () => {
       headersList.insertAdjacentHTML('beforeend', headerRowHtml({ name: '', value: '' }));
@@ -1975,13 +1989,19 @@
       const isDns = kind === 'dns';
       const isPing = kind === 'ping';
       const isGroup = kind === 'group';
+      const isPush = kind === 'push';
       portWrap.style.display = tcp ? '' : 'none';
-      targetWrap.style.display = isGroup ? 'none' : '';
-      targetEl.required = !isGroup;
+      targetWrap.style.display = (isGroup || isPush) ? 'none' : '';
+      targetEl.required = !isGroup && !isPush;
       dnsWrap.style.display = isDns ? '' : 'none';
       httpWrap.style.display = isHttp ? '' : 'none';
-      keywordWrap.style.display = (isPing || isGroup) ? 'none' : '';
+      keywordWrap.style.display = (isPing || isGroup || isPush) ? 'none' : '';
       groupWrap.style.display = isGroup ? '' : 'none';
+      pushWrap.style.display = isPush ? '' : 'none';
+      pushGraceField.style.display = isPush ? '' : 'none';
+      timeoutField.style.display = isPush ? 'none' : '';
+      intervalLabel.textContent = isPush ? 'Expected heartbeat interval (s)' : 'Interval (s)';
+      retriesLabel.textContent = isPush ? 'Missed checks before down' : 'Retries before down';
       keywordLabel.textContent = isDns ? 'Expected answer substring (optional)' : 'Keyword in body (optional)';
       if (isHttp) {
         targetEl.placeholder = kind === 'https' ? 'https://example.com/health' : 'http://example.com/health';
@@ -2007,6 +2027,7 @@
       const isHttp = kind === 'http' || kind === 'https';
       const isDns = kind === 'dns';
       const isGroup = kind === 'group';
+      const isPush = kind === 'push';
       const pickedMembers = [];
       body.querySelectorAll('.mf-member').forEach((cb) => {
         if (cb.checked) pickedMembers.push(Number(cb.value));
@@ -2022,11 +2043,12 @@
       const payload = {
         name: body.querySelector('#mf-name').value.trim(),
         kind,
-        target: isGroup ? '' : targetEl.value.trim(),
+        target: (isGroup || isPush) ? '' : targetEl.value.trim(),
         port: kind === 'tcp' ? Number(body.querySelector('#mf-port').value || 0) : 0,
         interval_sec: Number(body.querySelector('#mf-interval').value || 60),
-        timeout_ms: Number(body.querySelector('#mf-timeout').value || 10000),
+        timeout_ms: isPush ? 10000 : Number(body.querySelector('#mf-timeout').value || 10000),
         retries: Number(body.querySelector('#mf-retries').value || 0),
+        push_grace_sec: Number(body.querySelector('#mf-grace').value || 0),
         enabled: body.querySelector('#mf-enabled').checked,
         method: isHttp ? body.querySelector('#mf-method').value : 'GET',
         expected_status: isHttp ? Number(body.querySelector('#mf-status').value || 0) : 0,
@@ -2224,6 +2246,30 @@
         '</div>' + rows +
       '</section>';
     }
+    let pushHtml = '';
+    if (m.kind === 'push') {
+      const tokenPath = m.push_url || (m.push_token ? '/api/push/' + m.push_token : '');
+      const fullUrl = tokenPath ? ((location.origin && location.origin !== 'null' ? location.origin : '') + tokenPath) : '';
+      const grace = Number(m.push_grace_sec) || 0;
+      const lastHeartbeat = Number(m.push_last_heartbeat_at) > 0 ? fmtRelative(m.push_last_heartbeat_at) : 'never';
+      pushHtml = '<section class="card glass push-card" aria-labelledby="md-push-title">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:6px">' +
+          '<h2 class="section-title" id="md-push-title" style="margin:0">Heartbeat endpoint</h2>' +
+          '<span class="pill pending">SECRET</span>' +
+        '</div>' +
+        '<p class="muted small">Have your scheduled job send an HTTP <span class="mono">POST</span> to this URL on each run. buptime expects a heartbeat at least every ' + esc(m.interval_sec) + 's' +
+          (grace > 0 ? ' plus a ' + esc(grace) + 's grace period' : '') + '. Missing it triggers the normal down incident and alerts; the next valid heartbeat recovers the monitor.</p>' +
+        (fullUrl
+          ? '<div class="push-url-row"><code class="push-url" id="md-push-url">' + esc(fullUrl) + '</code>' +
+            '<button class="btn sm" id="md-copy-push" type="button">Copy URL</button></div>'
+          : '<p class="form-error">No push token is available for this monitor.</p>') +
+        '<div class="row" style="margin-top:10px">' +
+          '<button class="btn ghost sm" id="md-rotate-push" type="button">Regenerate token</button>' +
+          '<span class="muted small">Last heartbeat: ' + esc(lastHeartbeat) + '</span>' +
+        '</div>' +
+        '<p class="muted small" style="margin:10px 0 0">Anyone with this URL can send heartbeats. Keep it secret, use HTTPS when jobs run over a network, and regenerate it if it may have leaked. The token is stored in SQLite and returned only on authenticated admin requests.</p>' +
+      '</section>';
+    }
     let analyticsHtml = '';
     if (an) {
       const sel = stats[range] || {};
@@ -2271,14 +2317,17 @@
           '<div class="muted small" style="margin-top:4px">' +
             (m.kind === 'group'
               ? 'Aggregates ' + ids.length + ' monitor' + (ids.length === 1 ? '' : 's') + ' · down if any member is down'
-              : 'Every ' + esc(m.interval_sec) + 's · timeout ' + esc(m.timeout_ms) + 'ms · retries ' + esc(m.retries) +
-                (m.kind === 'dns' ? ' · record ' + esc((m.dns_type || 'A').toUpperCase()) + (m.dns_server ? ' · resolver ' + esc(m.dns_server) : ' · system resolver') : '') +
-                (m.keyword ? (m.kind === 'dns' ? ' · expected answer "' : ' · keyword "') + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '')) +
+              : m.kind === 'push'
+                ? 'Heartbeat every ' + esc(m.interval_sec) + 's' + (Number(m.push_grace_sec) > 0 ? ' + ' + esc(m.push_grace_sec) + 's grace' : '') + ' · retries ' + esc(m.retries) +
+                  ' · last heartbeat ' + esc(Number(m.push_last_heartbeat_at) > 0 ? fmtRelative(m.push_last_heartbeat_at) : 'never')
+                : 'Every ' + esc(m.interval_sec) + 's · timeout ' + esc(m.timeout_ms) + 'ms · retries ' + esc(m.retries) +
+                  (m.kind === 'dns' ? ' · record ' + esc((m.dns_type || 'A').toUpperCase()) + (m.dns_server ? ' · resolver ' + esc(m.dns_server) : ' · system resolver') : '') +
+                  (m.keyword ? (m.kind === 'dns' ? ' · expected answer "' : ' · keyword "') + esc(m.keyword) + '"' : '') + (m.expected_status ? ' · expect HTTP ' + esc(m.expected_status) : '')) +
             ' · last checked ' + esc(fmtRelative(m.last_checked_at)) + '</div>' +
           (m.notes ? '<p class="muted small" style="white-space:pre-wrap;margin:8px 0 0">' + esc(m.notes) + '</p>' : '') +
         '</div>' +
         '<div class="row">' +
-          (!m.enabled || m.kind === 'group' ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
+          (!m.enabled || m.kind === 'group' || m.kind === 'push' ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
           '<button class="btn" id="md-maintenance">' + (detail.maintenance_end ? 'Cancel maintenance' : 'Maintenance') + '</button>' +
           '<button class="btn" id="md-silence">' + (detail.silence_end ? 'Cancel silence' : 'Silence alerts') + '</button>' +
           '<button class="btn" id="md-edit">Edit</button>' +
@@ -2288,6 +2337,7 @@
       maintenanceNotice(detail) +
       (detail.silence_end ? '<p class="muted">Alerts silenced from ' + esc(fmtTime(detail.silence_start)) + ' until ' + esc(fmtTime(detail.silence_end)) + '</p>' : '') +
       groupHtml +
+      pushHtml +
       ((detail.incidents || []).length ? '<section class="card glass"><h2 class="section-title">Incidents</h2>' +
         detail.incidents.slice(0, 5).map(i => '<div class="incident-row ' + (i.end ? 'resolved' : 'ongoing') + '">' +
           '<div class="incident-main">' + esc(fmtShortStamp(i.start)) + ' · ' + esc(fmtDuration((i.end || Math.floor(Date.now()/1000)) - i.start)) +
@@ -2355,6 +2405,40 @@
       } catch (err) { toast(err.message, true); }
     }));
     bindDays(root);
+    bind(document.getElementById('md-copy-push'), 'click', async () => {
+      const el = document.getElementById('md-push-url');
+      const text = el ? (el.textContent || '') : '';
+      if (!text) return;
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        }
+      } catch (_) {}
+      if (!copied) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand('copy');
+          ta.remove();
+        } catch (_) { copied = false; }
+      }
+      toast(copied ? 'Push URL copied' : 'Could not copy push URL', !copied);
+    });
+    bind(document.getElementById('md-rotate-push'), 'click', async () => {
+      if (!confirm('Regenerate this push token? The old push URL will stop working immediately.')) return;
+      try {
+        await api(url + '/push/rotate', { method: 'POST' });
+        toast('Push token regenerated');
+        if (seq === state.routeSeq) await loadMonitorDetail(id, { routeSeq: seq });
+      } catch (err) { toast(err.message, true); }
+    });
     bind(document.getElementById('md-policy'), 'click', async () => {
       try {
         const { monitors } = await api('/api/monitors/options');

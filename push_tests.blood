@@ -1,0 +1,392 @@
+namespace buptime
+
+priv fn push_test_input(name: str, interval_sec: i64, grace_sec: i64, retries: i64, token: str) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: "push".clone(),
+        target: "".clone(),
+        port: 0i64,
+        interval_sec,
+        timeout_ms: 2000i64,
+        retries,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        push_grace_sec: grace_sec,
+        push_token: token.clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+    }
+}
+
+priv fn push_link_test_channel(monitor_id: i64, channel_id: i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MonitorChannelRow> = [
+        MonitorChannelRow {
+            monitor_id,
+            channel_id,
+            on_down: 1i64,
+            on_up: 1i64,
+        },
+    ]
+    set_monitor_channels(monitor_id, rows)?
+}
+
+@derive(sql.Row)
+priv struct PushOutboxTestRow {
+    priv event: str,
+    priv message: str,
+}
+
+priv fn push_outbox_events() -> Vec<PushOutboxTestRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<PushOutboxTestRow>(
+        "SELECT event, message FROM notification_outbox ORDER BY id ASC",
+        [],
+    )?
+}
+
+test "push grace deadline is inclusive and token generation is 256-bit hex" {
+    assert push_window_sec(60, 30) == 90i64
+    assert push_deadline(0i64, 1000i64, 60, 30) == 1090i64
+    assert push_deadline(1500i64, 1000i64, 60, 30) == 1590i64
+    assert push_is_fresh(0i64, 1000i64, 60, 30, 1089i64)
+    assert push_is_fresh(0i64, 1000i64, 60, 30, 1090i64)
+    assert !push_is_fresh(0i64, 1000i64, 60, 30, 1091i64)
+    provide { std.sys.Random.Live } {
+        let .Some(first) = generate_push_token() else { assert false; return }
+        let .Some(second) = generate_push_token() else { assert false; return }
+        assert first.len() == 64u64
+        assert first != second
+        let bs: [u8] = first
+        for i in 0..bs.len() {
+            let b: u8 = bs[i]
+            let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+            assert ok
+        }
+    }
+}
+
+test "push missed heartbeat transitions down once, records incident and recovers on late heartbeat" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(push_test_input("Nightly backup", 60i64, 30i64, 0i64, "push-token-1"), 1000i64, 1090i64)?
+        assert m.kind == "push"
+        assert m.target == ""
+        assert m.push_grace_sec == 30i64
+        assert m.push_token == "push-token-1"
+        assert list_due_probe_snapshots(1090i64, Vec.new<i64>(), 10i64)?.len() == 0u64
+        assert list_due_push_monitors(1090i64, 10i64)?.len() == 1u64
+        let ch = insert_channel("Ops hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 900i64)?
+        push_link_test_channel(m.id, ch.id)?
+
+        // Before and exactly at the deadline a never-pushed monitor stays pending.
+        let .Some(e0) = evaluate_push_monitor(m.id, 1089i64)? else { assert false; return }
+        assert !e0.changed && e0.monitor.last_status == "pending"
+        let .Some(e1) = evaluate_push_monitor(m.id, 1090i64)? else { assert false; return }
+        assert !e1.changed && e1.monitor.last_status == "pending"
+        assert list_heartbeats(m.id, 0i64, 100u64)?.len() == 0u64
+        assert push_outbox_events()?.len() == 0u64
+
+        // One second past the deadline is a missed heartbeat -> down + incident + alert.
+        let .Some(missed) = evaluate_push_monitor(m.id, 1091i64)? else { assert false; return }
+        assert missed.changed
+        assert missed.event == "down"
+        assert std.text.contains(missed.message, "missed heartbeat")
+        assert missed.monitor.last_status == "down"
+        assert missed.monitor.consecutive_failures == 1i64
+        assert missed.monitor.next_check_at == 1151i64
+        let hbs1: Vec<HeartbeatRow> = list_heartbeats(m.id, 0i64, 100u64)?
+        assert hbs1.len() == 1u64
+        let .Some(hb1) = hbs1.get_view(0) else { assert false; return }
+        assert hb1.status == "down" && std.text.contains(hb1.message, "missed heartbeat")
+        let incidents1: Vec<IncidentRow> = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        assert incidents1.len() == 1u64
+        let .Some(inc1) = incidents1.get_view(0) else { assert false; return }
+        assert inc1.started_at == 1091i64 && inc1.ended_at == 0i64
+        assert std.text.contains(inc1.failure_reason, "missed heartbeat")
+        let events1: Vec<PushOutboxTestRow> = push_outbox_events()?
+        assert events1.len() == 1u64
+        let .Some(al1) = events1.get_view(0) else { assert false; return }
+        assert al1.event == "down" && std.text.contains(al1.message, "missed heartbeat")
+
+        // Continuously missed evaluations do not duplicate incidents or down alerts.
+        let .Some(still) = evaluate_push_monitor(m.id, 1151i64)? else { assert false; return }
+        assert !still.changed && still.event == "" && still.monitor.last_status == "down"
+        assert still.monitor.consecutive_failures == 2i64
+        assert list_heartbeats(m.id, 0i64, 100u64)?.len() == 2u64
+        let incidents2: Vec<IncidentRow> = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        assert incidents2.len() == 1u64
+        let .Some(inc2) = incidents2.get_view(0) else { assert false; return }
+        assert inc2.failed_checks == 2i64
+        assert push_outbox_events()?.len() == 1u64
+
+        // A late valid heartbeat recovers, clears failures, closes the incident and alerts once.
+        let .Some(recovered) = receive_push_heartbeat("push-token-1", 1200i64)? else { assert false; return }
+        assert recovered.event == "up" && recovered.changed
+        assert recovered.prev_status == "down" && recovered.new_status == "up"
+        let .Some(up_row) = get_monitor(m.id)? else { assert false; return }
+        assert up_row.last_status == "up"
+        assert up_row.consecutive_failures == 0i64
+        assert up_row.push_last_heartbeat_at == 1200i64
+        assert up_row.next_check_at == 1290i64
+        let hbs3: Vec<HeartbeatRow> = list_heartbeats(m.id, 0i64, 100u64)?
+        assert hbs3.len() == 3u64
+        let .Some(hb3) = hbs3.get_view(0) else { assert false; return }
+        assert hb3.status == "up" && std.text.contains(hb3.message, "recovered")
+        let incidents3: Vec<IncidentRow> = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        let .Some(inc3) = incidents3.get_view(0) else { assert false; return }
+        assert inc3.ended_at == 1200i64
+        let events3: Vec<PushOutboxTestRow> = push_outbox_events()?
+        assert events3.len() == 2u64
+        let .Some(al_down) = events3.get_view(0) else { assert false; return }
+        let .Some(al_up) = events3.get_view(1) else { assert false; return }
+        assert al_down.event == "down"
+        assert al_up.event == "up" && al_up.message == "recovered"
+
+        // A normal on-time heartbeat while already up writes a heartbeat without alerting.
+        let .Some(steady) = receive_push_heartbeat("push-token-1", 1210i64)? else { assert false; return }
+        assert steady.event == "" && !steady.changed
+        assert list_heartbeats(m.id, 0i64, 100u64)?.len() == 4u64
+        assert push_outbox_events()?.len() == 2u64
+    }
+}
+
+test "push on-time heartbeat marks up, reschedules the deadline and does not alert" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(push_test_input("On-time job", 60i64, 30i64, 0i64, "on-time-token"), 1000i64, 1090i64)?
+        let ch = insert_channel("Ops hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 900i64)?
+        push_link_test_channel(m.id, ch.id)?
+        let .Some(first) = receive_push_heartbeat("on-time-token", 1040i64)? else { assert false; return }
+        assert first.prev_status == "pending" && first.new_status == "up"
+        assert first.event == "" && first.changed
+        let .Some(row) = get_monitor(m.id)? else { assert false; return }
+        assert row.last_status == "up" && row.consecutive_failures == 0i64
+        assert row.push_last_heartbeat_at == 1040i64
+        assert row.next_check_at == 1130i64
+        let hbs: Vec<HeartbeatRow> = list_heartbeats(m.id, 0i64, 100u64)?
+        assert hbs.len() == 1u64
+        let .Some(hb) = hbs.get_view(0) else { assert false; return }
+        assert hb.status == "up" && hb.message == "heartbeat received"
+        assert push_outbox_events()?.len() == 0u64
+
+        // Exactly at the new deadline is still fresh; one second later is missed.
+        let .Some(exact) = evaluate_push_monitor(m.id, 1130i64)? else { assert false; return }
+        assert !exact.changed && exact.monitor.last_status == "up"
+        assert list_heartbeats(m.id, 0i64, 100u64)?.len() == 1u64
+        let .Some(late) = evaluate_push_monitor(m.id, 1131i64)? else { assert false; return }
+        assert late.changed && late.event == "down" && late.monitor.last_status == "down"
+        assert list_heartbeats(m.id, 0i64, 100u64)?.len() == 2u64
+        assert push_outbox_events()?.len() == 1u64
+    }
+}
+
+test "push retries hold missed heartbeats pending before down and pending recovery does not alert up" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(push_test_input("Hourly sync", 60i64, 30i64, 2i64, "retry-token"), 1000i64, 1090i64)?
+        let ch = insert_channel("Ops hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 900i64)?
+        push_link_test_channel(m.id, ch.id)?
+
+        let .Some(p1) = evaluate_push_monitor(m.id, 1091i64)? else { assert false; return }
+        assert p1.monitor.last_status == "pending" && p1.event == "" && !p1.changed
+        assert p1.monitor.consecutive_failures == 1i64
+        assert std.text.contains(p1.message, "retry 1/2")
+        let .Some(p2) = evaluate_push_monitor(m.id, 1151i64)? else { assert false; return }
+        assert p2.monitor.last_status == "pending" && p2.event == ""
+        assert p2.monitor.consecutive_failures == 2i64
+        assert std.text.contains(p2.message, "retry 2/2")
+        assert sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?.len() == 0u64
+        assert push_outbox_events()?.len() == 0u64
+
+        let .Some(down) = evaluate_push_monitor(m.id, 1211i64)? else { assert false; return }
+        assert down.monitor.last_status == "down" && down.event == "down" && down.changed
+        assert down.monitor.consecutive_failures == 3i64
+        let incidents: Vec<IncidentRow> = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        assert incidents.len() == 1u64
+        let .Some(inc) = incidents.get_view(0) else { assert false; return }
+        assert inc.started_at == 1211i64
+        assert inc.first_failure_at == 1091i64
+        assert inc.failed_checks == 3i64
+        assert std.text.contains(inc.failure_reason, "missed heartbeat")
+        assert push_outbox_events()?.len() == 1u64
+
+        let .Some(again) = evaluate_push_monitor(m.id, 1271i64)? else { assert false; return }
+        assert !again.changed && again.event == ""
+        assert again.monitor.consecutive_failures == 4i64
+        assert push_outbox_events()?.len() == 1u64
+        let incidents2: Vec<IncidentRow> = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        let .Some(inc2) = incidents2.get_view(0) else { assert false; return }
+        assert inc2.failed_checks == 4i64
+
+        let .Some(up) = receive_push_heartbeat("retry-token", 1280i64)? else { assert false; return }
+        assert up.event == "up"
+        let .Some(row) = get_monitor(m.id)? else { assert false; return }
+        assert row.last_status == "up" && row.consecutive_failures == 0i64
+        let incidents3: Vec<IncidentRow> = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        let .Some(inc3) = incidents3.get_view(0) else { assert false; return }
+        assert inc3.ended_at == 1280i64
+
+        // A pending retry recovered before down clears failures without an up alert.
+        let early = insert_monitor(push_test_input("Early retry", 60i64, 30i64, 2i64, "early-token"), 2000i64, 2090i64)?
+        push_link_test_channel(early.id, ch.id)?
+        let .Some(ep) = evaluate_push_monitor(early.id, 2091i64)? else { assert false; return }
+        assert ep.monitor.last_status == "pending" && ep.monitor.consecutive_failures == 1i64
+        let .Some(back) = receive_push_heartbeat("early-token", 2100i64)? else { assert false; return }
+        assert back.prev_status == "pending" && back.new_status == "up" && back.event == ""
+        let .Some(early_row) = get_monitor(early.id)? else { assert false; return }
+        assert early_row.last_status == "up" && early_row.consecutive_failures == 0i64
+        let events: Vec<PushOutboxTestRow> = push_outbox_events()?
+        assert events.len() == 2u64
+    }
+}
+
+test "push rejects missing invalid disabled and non-push tokens and omits secrets from public output" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(push_test_input("Backup", 60i64, 30i64, 0i64, "secret-token-abc"), 1000i64, 1090i64)?
+        let dis_input = push_test_input("Disabled push", 60i64, 30i64, 0i64, "disabled-token")
+        dis_input.enabled = false
+        let disabled = insert_monitor(dis_input, 1000i64, 1090i64)?
+        let http_input = push_test_input("Not push", 60i64, 30i64, 0i64, "http-token")
+        http_input.kind = "http".clone()
+        http_input.target = "http://example.test/".clone()
+        let http_row = insert_monitor(http_input, 1000i64, 1060i64)?
+
+        assert receive_push_heartbeat("", 1010i64)? is .None
+        assert receive_push_heartbeat("unknown-token", 1010i64)? is .None
+        assert receive_push_heartbeat("disabled-token", 1010i64)? is .None
+        assert receive_push_heartbeat("http-token", 1010i64)? is .None
+        assert list_heartbeats(m.id, 0i64, 100u64)?.len() == 0u64
+        assert list_heartbeats(disabled.id, 0i64, 100u64)?.len() == 0u64
+        assert list_heartbeats(http_row.id, 0i64, 100u64)?.len() == 0u64
+
+        // API-level missing/invalid token responses are generic 401s.
+        let date: [u8] = "Thu, 01 Jan 1970 00:00:00 GMT"
+        let tx_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        handle_push_heartbeat("not-a-real-token", date, true, mut tx_bad, http.BodyMode.Full)
+        let out_bad: str = std.text.from_utf8_lossy(tx_bad.view_of())
+        assert std.text.contains(out_bad, "401")
+        assert std.text.contains(out_bad, "invalid push token")
+        assert !std.text.contains(out_bad, "Backup")
+        let tx_missing: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        handle_push_heartbeat("", date, true, mut tx_missing, http.BodyMode.Full)
+        let out_missing: str = std.text.from_utf8_lossy(tx_missing.view_of())
+        assert std.text.contains(out_missing, "401")
+
+        // Admin monitor JSON carries the token/URL; public status output never does.
+        let .Some(admin_row) = get_monitor(m.id)? else { assert false; return }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        write_monitor_fields(mut w, admin_row)
+        w.end_object()
+        let admin_json: str = w.finish()
+        assert std.text.contains(admin_json, "secret-token-abc")
+        assert std.text.contains(admin_json, "/api/push/secret-token-abc")
+        assert std.text.contains(admin_json, "push_grace_sec")
+
+        let page = insert_status_page("ops".clone(), "Ops".clone(), "".clone(), "".clone(), "#c8102e".clone(), true, 1000i64)?
+        let mids: Vec<i64> = [m.id]
+        set_status_page_monitors(page.id, mids)?
+        let tx_pub: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        handle_public_status("ops", "", date, true, mut tx_pub, http.BodyMode.Full)
+        let public_out: str = std.text.from_utf8_lossy(tx_pub.view_of())
+        assert std.text.contains(public_out, "200")
+        assert std.text.contains(public_out, "\"kind\":\"push\"")
+        assert !std.text.contains(public_out, "secret-token-abc")
+        assert !std.text.contains(public_out, "/api/push/")
+        assert !std.text.contains(public_out, "push_token")
+        assert !std.text.contains(public_out, "push_url")
+
+        // Rotation invalidates the old token and accepts the new one.
+        let .Some(rotated) = set_monitor_push_token(m.id, "rotated-token-xyz", 1100i64)? else { assert false; return }
+        assert rotated.push_token == "rotated-token-xyz"
+        assert receive_push_heartbeat("secret-token-abc", 1110i64)? is .None
+        let .Some(ok) = receive_push_heartbeat("rotated-token-xyz", 1110i64)? else { assert false; return }
+        assert ok.monitor_id == m.id && ok.new_status == "up"
+    }
+}
+
+test "push monitor input defaults validate and preserve tokens while old databases migrate" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        // Simulate an existing database created before push columns existed.
+        sql.exec_script("""
+CREATE TABLE monitors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  port INTEGER NOT NULL DEFAULT 0,
+  interval_sec INTEGER NOT NULL DEFAULT 60,
+  timeout_ms INTEGER NOT NULL DEFAULT 10000,
+  retries INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  method TEXT NOT NULL DEFAULT 'GET',
+  expected_status INTEGER NOT NULL DEFAULT 0,
+  keyword TEXT NOT NULL DEFAULT '',
+  dns_type TEXT NOT NULL DEFAULT 'A',
+  dns_server TEXT NOT NULL DEFAULT '',
+  headers TEXT NOT NULL DEFAULT '[]',
+  notes TEXT NOT NULL DEFAULT '',
+  last_status TEXT NOT NULL DEFAULT 'pending',
+  last_latency_ms REAL NOT NULL DEFAULT 0,
+  last_checked_at INTEGER NOT NULL DEFAULT 0,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  next_check_at INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0,
+  check_requested_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+INSERT INTO monitors(name, kind, target, created_at, updated_at)
+VALUES('Legacy', 'http', 'http://legacy.test/', 100, 100);
+""")?
+        init_schema()?
+        init_schema()?
+        let .Some(legacy) = get_monitor(1i64)? else { assert false; return }
+        assert legacy.name == "Legacy" && legacy.kind == "http"
+        assert legacy.push_grace_sec == 60i64
+        assert legacy.push_token == ""
+        assert legacy.push_last_heartbeat_at == 0i64
+
+        let blank = blank_monitor()
+        let doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"Job\",\"kind\":\"push\",\"target\":\"ignored\"}")?
+        let input: MonitorInput = parse_monitor_input(doc.root(), blank, true)?
+        assert input.kind == "push" && input.target == ""
+        assert input.interval_sec == 60i64 && input.push_grace_sec == 60i64
+        assert input.push_token == "" && input.headers == "[]" && input.member_ids.len() == 0u64
+
+        let valid_doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"Job\",\"kind\":\"push\",\"push_grace_sec\":15}")?
+        let valid_input: MonitorInput = parse_monitor_input(valid_doc.root(), blank, true)?
+        assert valid_input.push_grace_sec == 15i64
+
+        let too_big: bool = try {
+            let d: std.json.Doc = std.json.Doc.parse("{\"name\":\"Job\",\"kind\":\"push\",\"push_grace_sec\":86401}")?
+            let _ = parse_monitor_input(d.root(), blank, true)?
+            false
+        } catch { _ => true }
+        assert too_big
+        let negative: bool = try {
+            let d: std.json.Doc = std.json.Doc.parse("{\"name\":\"Job\",\"kind\":\"push\",\"push_grace_sec\":-1}")?
+            let _ = parse_monitor_input(d.root(), blank, true)?
+            false
+        } catch { _ => true }
+        assert negative
+
+        let old_input = push_test_input("Stored push", 60i64, 45i64, 0i64, "keep-me")
+        let old = insert_monitor(old_input, 1000i64, 1105i64)?
+        let update_doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"Renamed\"}")?
+        let update_input: MonitorInput = parse_monitor_input(update_doc.root(), old, false)?
+        assert update_input.kind == "push" && update_input.target == ""
+        assert update_input.push_token == "keep-me"
+        assert update_input.push_grace_sec == 45i64
+
+        let switch_doc: std.json.Doc = std.json.Doc.parse("{\"kind\":\"http\",\"target\":\"http://example.test/\"}")?
+        let switch_input: MonitorInput = parse_monitor_input(switch_doc.root(), old, false)?
+        assert switch_input.kind == "http" && switch_input.push_token == ""
+        assert switch_input.target == "http://example.test/"
+    }
+}

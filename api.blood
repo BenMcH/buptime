@@ -283,12 +283,12 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     } else {
         old.kind.clone()
     }
-    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" || kind_raw == "ping" || kind_raw == "dns" || kind_raw == "group" {
+    let kind: str = if kind_raw == "http" || kind_raw == "https" || kind_raw == "tcp" || kind_raw == "ping" || kind_raw == "dns" || kind_raw == "group" || kind_raw == "push" {
         kind_raw
     } else {
-        fail ApiError { status: 400u16, message: "kind must be http, https, tcp, ping, dns or group" }
+        fail ApiError { status: 400u16, message: "kind must be http, https, tcp, ping, dns, group or push" }
     }
-    let target: str = if kind == "group" {
+    let target: str = if kind == "group" || kind == "push" {
         "".clone()
     } else {
         let target_raw: str = if j_str(root, "target") is .Some(s) {
@@ -334,6 +334,20 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     }
     if interval_sec < 5 || interval_sec > 86400 {
         fail ApiError { status: 400u16, message: "interval_sec must be 5..86400" }
+    }
+    let push_grace_sec: i64 = if root.get("push_grace_sec") is .Some(v) {
+        if v.is_null() {
+            60i64
+        } else {
+            j_i64(root, "push_grace_sec") ?? (fail ApiError { status: 400u16, message: "push_grace_sec must be an integer" })
+        }
+    } else if is_create || old.kind != "push" {
+        60i64
+    } else {
+        old.push_grace_sec
+    }
+    if push_grace_sec < 0 || push_grace_sec > 86400 {
+        fail ApiError { status: 400u16, message: "push_grace_sec must be 0..86400" }
     }
     let timeout_ms: i64 = if root.get("timeout_ms") is .Some(_) {
         j_i64(root, "timeout_ms") ?? (fail ApiError { status: 400u16, message: "timeout_ms must be an integer" })
@@ -455,6 +469,11 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
         }
         Vec.new<i64>()
     }
+    let push_token: str = if kind == "push" && !is_create && old.kind == "push" && old.push_token.len() > 0 {
+        old.push_token.clone()
+    } else {
+        "".clone()
+    }
     MonitorInput {
         name,
         kind: kind.clone(),
@@ -470,6 +489,8 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
         dns_type: if kind == "dns" { dns_type } else { "A".clone() },
         dns_server: if kind == "dns" { dns_server } else { "".clone() },
         headers,
+        push_grace_sec,
+        push_token,
         notes,
         member_ids,
     }
@@ -610,6 +631,12 @@ priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) needs {
             w.end_array()
         },
     }
+    w.field_i64("push_grace_sec", m.push_grace_sec)
+    let push_token_out: str = if m.kind == "push" { m.push_token.clone() } else { "".clone() }
+    let push_url_out: str = if push_token_out.len() > 0 { "/api/push/${push_token_out}" } else { "".clone() }
+    w.field_str("push_token", push_token_out)
+    w.field_str("push_url", push_url_out)
+    w.field_i64("push_last_heartbeat_at", if m.kind == "push" { m.push_last_heartbeat_at } else { 0i64 })
     w.field_str("notes", m.notes)
     w.field_str("last_status", m.last_status)
     w.field_f64("last_latency_ms", m.last_latency_ms)
@@ -802,6 +829,29 @@ priv fn handle_logout(rx: [u8], head: http.RequestHead, date: [u8], close: bool,
     respond_json(mut tx, 200u16, "{\"ok\":true}", clear_session_cookie(), date, close, mode)
 }
 
+/// Public push heartbeat endpoint. Requires no session cookie: possession of
+/// the per-monitor secret token is the credential. Missing, unknown, disabled
+/// and non-push tokens all return the same 401 without leaking existence.
+priv fn handle_push_heartbeat(token: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+    let now: i64 = now_sec()
+    let result_opt: Option<PushHeartbeatResult> = try {
+        receive_push_heartbeat(token, now)?
+    } catch {
+        _ => {
+            respond_error(mut tx, 500u16, "storage error", date, close, mode)
+            return
+        },
+    }
+    let .Some(result) = result_opt else {
+        respond_error(mut tx, 401u16, "invalid push token", date, close, mode)
+        return
+    }
+    if result.changed {
+        let _ = try { evaluate_group_ancestors(result.monitor_id, now)? } catch { _ => Vec.new<GroupEvalResult>() }
+    }
+    respond_json(mut tx, 200u16, "{\"ok\":true}", "", date, close, mode)
+}
+
 // ---- monitors API ----
 
 priv fn evaluate_groups_and_notify(seed_ids: Vec<i64>, now: i64) needs { sql.Db, http.Client, std.sys.Clock } {
@@ -879,6 +929,10 @@ priv fn handle_monitors_list(path: str, q: str, date: [u8], close: bool, mut tx:
                 for j in 0..members.len() { w.i64(members.get_cloned(j) ?? 0i64) }
                 w.end_array()
             }
+            if m.kind == "push" {
+                w.field_i64("push_grace_sec", m.push_grace_sec)
+                w.field_i64("push_last_heartbeat_at", m.push_last_heartbeat_at)
+            }
         }
         if bundles.get_view(i) is .Some(b) {
             w.key("stats")
@@ -945,13 +999,22 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
 }
 
-priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
+priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } {
     let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
     let root = doc.root()
     let blank: MonitorRow = blank_monitor()
     let input: MonitorInput = try { parse_monitor_input(root, blank, true)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    if input.kind == "push" && input.push_token.len() == 0 {
+        let token_opt: Option<str> = generate_push_token()
+        let .Some(token) = token_opt else { respond_error(mut tx, 500u16, "could not generate push token", date, close, mode); return }
+        input.push_token = token
+    }
     let now: i64 = now_sec()
-    let next: i64 = initial_check_at(now, input.interval_sec, now)
+    let next: i64 = if input.kind == "push" {
+        push_deadline(0i64, now, input.interval_sec, input.push_grace_sec)
+    } else {
+        initial_check_at(now, input.interval_sec, now)
+    }
     let inserted: MonitorRow = try { insert_monitor(input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     let row: MonitorRow = if inserted.kind == "group" && inserted.enabled != 0 {
         let seeds: Vec<i64> = Vec.new()
@@ -971,14 +1034,27 @@ priv fn handle_monitor_create(rx: [u8], req: http.WireRequest, date: [u8], close
     respond_json(mut tx, 201u16, w.finish(), "", date, close, mode)
 }
 
-priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
+priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, std.sys.Random, http.Client } {
     let existing: Option<MonitorRow> = try { get_monitor(id)? } catch { _ => .None }
     let .Some(old) = existing else { respond_error(mut tx, 404u16, "monitor not found", date, close, mode); return }
     let doc: std.json.Doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
     let root = doc.root()
     let input: MonitorInput = try { parse_monitor_input(root, old, false)? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+    if input.kind == "push" && input.push_token.len() == 0 {
+        let token_opt: Option<str> = generate_push_token()
+        let .Some(token) = token_opt else { respond_error(mut tx, 500u16, "could not generate push token", date, close, mode); return }
+        input.push_token = token
+    }
     let now: i64 = now_sec()
-    let next: i64 = initial_check_at(now, input.interval_sec, id)
+    let next: i64 = if input.kind == "push" {
+        let was_push: bool = old.kind == "push"
+        let last_hb: i64 = if was_push { old.push_last_heartbeat_at } else { 0i64 }
+        let baseline_created: i64 = if was_push { old.created_at } else { now }
+        let deadline: i64 = push_deadline(last_hb, baseline_created, input.interval_sec, input.push_grace_sec)
+        if deadline < now { now } else { deadline }
+    } else {
+        initial_check_at(now, input.interval_sec, id)
+    }
     let updated: Option<MonitorRow> = try { update_monitor(id, input, now, next)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     if updated is .Some(row) {
         let final_row: MonitorRow = if row.kind == "group" {
@@ -1010,6 +1086,27 @@ priv fn handle_monitor_update(id: i64, rx: [u8], req: http.WireRequest, date: [u
     } else {
         respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
     }
+}
+
+priv fn handle_monitor_rotate_push_token(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let found: Option<MonitorRow> = try { get_monitor(id)? } catch { _ => .None }
+    let .Some(m) = found else { respond_error(mut tx, 404u16, "monitor not found", date, close, mode); return }
+    if m.kind != "push" {
+        respond_error(mut tx, 400u16, "only push monitors have a push token", date, close, mode)
+        return
+    }
+    let token_opt: Option<str> = generate_push_token()
+    let .Some(token) = token_opt else { respond_error(mut tx, 500u16, "could not generate push token", date, close, mode); return }
+    let updated: Option<MonitorRow> = try { set_monitor_push_token(id, token, now_sec())? } catch { _ => .None }
+    let .Some(row) = updated else { respond_error(mut tx, 500u16, "storage error", date, close, mode); return }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("monitor")
+    w.begin_object()
+    write_monitor_fields(mut w, row)
+    w.end_object()
+    w.end_object()
+    respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
 }
 
 priv fn handle_monitor_delete(id: i64, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock, http.Client } {
@@ -1143,6 +1240,7 @@ priv fn handle_monitor_check_now(id: i64, date: [u8], close: bool, mut tx: std.b
     }
     if found is .Some(m) {
         if m.enabled == 0 { respond_error(mut tx, 409u16, "Resume monitoring before requesting a check", date, close, mode); return }
+        if m.kind == "push" { respond_error(mut tx, 409u16, "Push monitors receive heartbeats; there is no probe to run", date, close, mode); return }
     }
     let now: i64 = now_sec()
     try { set_monitor_due(id, now)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
@@ -1646,6 +1744,16 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
             handle_public_status(slug, q, date, close, mut tx, mode)
             return
         }
+        if path == "/api/push" || path.starts_with("/api/push/") {
+            if method is .Post {
+                let prefix: str = "/api/push/"
+                let token: str = if path.len() > prefix.len() { path[prefix.len()..path.len()].clone() } else { "".clone() }
+                handle_push_heartbeat(token, date, close, mut tx, mode)
+            } else {
+                respond_error(mut tx, 405u16, "method not allowed", date, close, mode)
+            }
+            return
+        }
         if !path.starts_with("/api/") {
             if method is .Get || method is .Head {
                 handle_static(ui_dir, path, date, close, mut tx, mode)
@@ -1812,6 +1920,9 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
                     return
                 } else if tail == "check" && method is .Post {
                     handle_monitor_check_now(id, date, close, mut tx, mode)
+                    return
+                } else if tail == "push/rotate" && method is .Post {
+                    handle_monitor_rotate_push_token(id, date, close, mut tx, mode)
                     return
                 }
             }

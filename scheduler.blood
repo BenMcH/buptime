@@ -18,6 +18,9 @@ fn probe_capacity(value: str) -> u64 {
 /// Maximum group evaluations handled per scheduler tick (bounded fairness).
 priv const MAX_GROUPS_PER_TICK: i64 = 64i64
 
+/// Maximum push deadline evaluations handled per scheduler tick.
+priv const MAX_PUSH_PER_TICK: i64 = 64i64
+
 /// Default scheduler wakeup interval and latency bound.
 priv const SCHEDULER_TICK_MS: i64 = 100i64
 
@@ -145,7 +148,7 @@ pub fn apply_probe_completion(comp: view ProbeCompletion) -> ProbeApplyResult ne
         provide { sql.InTx(tx.id()) } {
             let m_opt: Option<MonitorRow> = get_monitor(comp.monitor_id)?
             let .Some(m) = m_opt else { return stale_probe_result(comp.monitor_id) }
-            if m.enabled != 1 || m.kind == "group" {
+            if m.enabled != 1 || m.kind == "group" || m.kind == "push" {
                 return stale_probe_result(comp.monitor_id)
             }
             let meta_opt: Option<MonitorMeta> = get_monitor_meta(comp.monitor_id)?
@@ -553,6 +556,34 @@ priv fn scheduler_loop(
                     std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
                 }
                 if ge.changed {
+                    propagate_group_ancestors(m.id, finished)
+                }
+            }
+        }
+        let due_push: Vec<MonitorRow> = try {
+            list_due_push_monitors(now, MAX_PUSH_PER_TICK)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
+                Vec.new<MonitorRow>()
+            },
+        }
+        for m in move due_push {
+            health_dirty = true
+            let finished: i64 = now_sec()
+            let eval_opt: Option<PushEvalResult> = try {
+                evaluate_push_monitor(m.id, finished)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("buptime: failed to evaluate push monitor ${m.id}: ${std.text.show(err)}")
+                    .None
+                },
+            }
+            if eval_opt is .Some(pe) {
+                if pe.event.len() > 0 {
+                    std.sys.Stdio.eprintln("buptime: push monitor ${m.id} (${m.name}) -> ${pe.monitor.last_status}")
+                }
+                if pe.changed {
                     propagate_group_ancestors(m.id, finished)
                 }
             }

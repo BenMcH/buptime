@@ -1100,6 +1100,27 @@ td .mono { color: #e9cdd2; }
 .group-member-row { text-decoration: none; transition: border-color .18s, transform .18s; }
 .group-member-row:hover { border-color: var(--border-strong); text-decoration: none; transform: translateY(-1px); }
 .group-member-row .pill { flex: none; }
+
+/* push heartbeat endpoint and secret URL copy affordance */
+.push-url-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0 4px; }
+.push-url-row .push-url {
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(8, 2, 4, 0.58);
+  color: #f5d6db;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+.push-url-row .btn { flex: none; min-height: 40px; }
 .token-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .kind-badge { font-size: .7rem; text-transform: uppercase; letter-spacing: .07em; padding: 2px 7px; border-radius: 999px; background: rgba(255,90,110,.1); border: 1px solid var(--border); color: #ffcfd6; }
 .pwd-toggle { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 10px; padding: 6px 9px; cursor: pointer; font-size: .78rem; }

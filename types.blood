@@ -27,6 +27,9 @@ pub struct MonitorRow {
     pub dns_type: str
     pub dns_server: str
     pub headers: str
+    pub push_grace_sec: i64
+    pub push_token: str
+    pub push_last_heartbeat_at: i64
     pub notes: str
     pub last_status: str
     pub last_latency_ms: f64
@@ -179,6 +182,8 @@ pub struct MonitorInput {
     pub dns_type: str,
     pub dns_server: str,
     pub headers: str,
+    pub push_grace_sec: i64,
+    pub push_token: str,
     pub notes: str,
     pub member_ids: Vec<i64>,
 }
@@ -233,6 +238,9 @@ pub fn blank_monitor() -> MonitorRow {
         dns_type: "A".clone(),
         dns_server: "".clone(),
         headers: "[]".clone(),
+        push_grace_sec: 60i64,
+        push_token: "".clone(),
+        push_last_heartbeat_at: 0i64,
         notes: "",
         last_status: "pending",
         last_latency_ms: 0.0,

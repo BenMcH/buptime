@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS monitors (
   dns_type TEXT NOT NULL DEFAULT 'A',
   dns_server TEXT NOT NULL DEFAULT '',
   headers TEXT NOT NULL DEFAULT '[]',
+  push_grace_sec INTEGER NOT NULL DEFAULT 60,
+  push_token TEXT NOT NULL DEFAULT '',
+  push_last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
   notes TEXT NOT NULL DEFAULT '',
   last_status TEXT NOT NULL DEFAULT 'pending',
   last_latency_ms REAL NOT NULL DEFAULT 0,
@@ -154,7 +157,7 @@ priv struct IdPosRow {
     priv monitor_id: i64,
 }
 
-const MONITOR_COLS: str = "id, name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at"
+const MONITOR_COLS: str = "id, name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, push_grace_sec, push_token, push_last_heartbeat_at, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at"
 const HEARTBEAT_COLS: str = "id, monitor_id, ts, status, latency_ms, status_code, message"
 const CHANNEL_COLS: str = "id, name, kind, config, enabled, created_at, updated_at"
 const PAGE_COLS: str = "id, slug, title, description, logo_url, accent_color, visible, created_at, updated_at"
@@ -182,9 +185,13 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     ensure_monitor_column("dns_type", "TEXT NOT NULL DEFAULT 'A'")?
     ensure_monitor_column("dns_server", "TEXT NOT NULL DEFAULT ''")?
     ensure_monitor_column("headers", "TEXT NOT NULL DEFAULT '[]'")?
+    ensure_monitor_column("push_grace_sec", "INTEGER NOT NULL DEFAULT 60")?
+    ensure_monitor_column("push_token", "TEXT NOT NULL DEFAULT ''")?
+    ensure_monitor_column("push_last_heartbeat_at", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("manual_pending", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("revision", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("check_requested_at", "INTEGER NOT NULL DEFAULT 0")?
+    let _ = sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_monitors_push_token ON monitors(push_token) WHERE push_token <> ''", [])?
     init_stats_schema()?
     init_daily()?
     init_incidents()?
@@ -280,6 +287,9 @@ priv struct MonitorSnapshotRow {
     priv dns_type: str
     priv dns_server: str
     priv headers: str
+    priv push_grace_sec: i64
+    priv push_token: str
+    priv push_last_heartbeat_at: i64
     priv notes: str
     priv last_status: str
     priv last_latency_ms: f64
@@ -317,6 +327,9 @@ priv fn snapshot_from_row(r: view MonitorSnapshotRow) -> MonitorSnapshot {
             dns_type: r.dns_type.clone(),
             dns_server: r.dns_server.clone(),
             headers: r.headers.clone(),
+            push_grace_sec: r.push_grace_sec,
+            push_token: r.push_token.clone(),
+            push_last_heartbeat_at: r.push_last_heartbeat_at,
             notes: r.notes.clone(),
             last_status: r.last_status.clone(),
             last_latency_ms: r.last_latency_ms,
@@ -336,7 +349,7 @@ priv fn snapshot_from_row(r: view MonitorSnapshotRow) -> MonitorSnapshot {
 /// backlog cannot monopolize a scheduler tick.
 pub fn list_due_probe_snapshots(now: i64, exclude_ids: Vec<i64>, limit: i64) -> Vec<MonitorSnapshot> needs { sql.Db } fails { sql.Error } {
     if limit <= 0i64 { return Vec.new<MonitorSnapshot>() }
-    let q: str = "SELECT ${MONITOR_COLS}, revision, check_requested_at FROM monitors WHERE enabled = 1 AND kind != 'group' AND next_check_at <= ?".clone()
+    let q: str = "SELECT ${MONITOR_COLS}, revision, check_requested_at FROM monitors WHERE enabled = 1 AND kind NOT IN ('group', 'push') AND next_check_at <= ?".clone()
     let params: Vec<sql.Val> = Vec.with_capacity(exclude_ids.len() + 2u64)
     params.push(sql.int(now))
     if exclude_ids.len() > 0u64 {
@@ -364,6 +377,16 @@ pub fn list_due_group_monitors(now: i64, limit: i64) -> Vec<MonitorRow> needs { 
     if limit <= 0i64 { return Vec.new<MonitorRow>() }
     sql.query_as<MonitorRow>(
         "SELECT ${MONITOR_COLS} FROM monitors WHERE enabled = 1 AND kind = 'group' AND next_check_at <= ? ORDER BY next_check_at ASC, id ASC LIMIT ?",
+        [sql.int(now), sql.int(limit)],
+    )?
+}
+
+/// Due push monitors ordered by due time. Push monitors evaluate deadlines on
+/// the scheduler thread without network probes.
+pub fn list_due_push_monitors(now: i64, limit: i64) -> Vec<MonitorRow> needs { sql.Db } fails { sql.Error } {
+    if limit <= 0i64 { return Vec.new<MonitorRow>() }
+    sql.query_as<MonitorRow>(
+        "SELECT ${MONITOR_COLS} FROM monitors WHERE enabled = 1 AND kind = 'push' AND next_check_at <= ? ORDER BY next_check_at ASC, id ASC LIMIT ?",
         [sql.int(now), sql.int(limit)],
     )?
 }
@@ -456,6 +479,9 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
                 sql.text(input.dns_type.clone()),
                 sql.text(input.dns_server.clone()),
                 sql.text(input.headers.clone()),
+                sql.int(input.push_grace_sec),
+                sql.text(input.push_token.clone()),
+                sql.int(0i64),
                 sql.text(input.notes.clone()),
                 sql.text("pending"),
                 sql.real(0.0),
@@ -466,7 +492,7 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
                 sql.int(now),
             ]
             let row: MonitorRow = sql.returning_one<MonitorRow>(
-                "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
+                "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, push_grace_sec, push_token, push_last_heartbeat_at, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
                 params,
             )?
             if input.kind == "group" {
@@ -495,13 +521,16 @@ pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64
                 sql.text(input.dns_type.clone()),
                 sql.text(input.dns_server.clone()),
                 sql.text(input.headers.clone()),
+                sql.int(input.push_grace_sec),
+                sql.text(input.push_token.clone()),
+                sql.text(input.kind.clone()),
                 sql.text(input.notes.clone()),
                 sql.int(next_check_at),
                 sql.int(now),
                 sql.int(id),
             ]
             let updated: Option<MonitorRow> = sql.returning_opt<MonitorRow>(
-                "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, notes=?, next_check_at=?, updated_at=?, revision=revision+1 WHERE id=? RETURNING ${MONITOR_COLS}",
+                "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, push_grace_sec=?, push_token=?, push_last_heartbeat_at=CASE WHEN kind='push' AND ?='push' THEN push_last_heartbeat_at ELSE 0 END, notes=?, next_check_at=?, updated_at=?, revision=revision+1 WHERE id=? RETURNING ${MONITOR_COLS}",
                 params,
             )?
             if updated is .Some(_) {
@@ -815,6 +844,23 @@ pub fn find_monitor_identity(name: str, kind: str, target: str) -> Option<Monito
     sql.query_opt<MonitorRow>(
         "SELECT ${MONITOR_COLS} FROM monitors WHERE name = ? AND kind = ? AND target = ? LIMIT 1",
         [sql.text(name), sql.text(kind), sql.text(target)],
+    )?
+}
+
+/// Resolve an enabled push monitor by its secret token. Empty, unknown,
+/// non-push and disabled tokens all return None with no distinction exposed.
+pub fn get_enabled_push_monitor_by_token(token: str) -> Option<MonitorRow> needs { sql.Db } fails { sql.Error } {
+    if token.len() == 0 { return .None }
+    sql.query_opt<MonitorRow>(
+        "SELECT ${MONITOR_COLS} FROM monitors WHERE push_token = ? AND kind = 'push' AND enabled = 1 LIMIT 1",
+        [sql.text(token)],
+    )?
+}
+
+pub fn set_monitor_push_token(id: i64, token: str, now: i64) -> Option<MonitorRow> needs { sql.Db } fails { sql.Error } {
+    sql.returning_opt<MonitorRow>(
+        "UPDATE monitors SET push_token=?, updated_at=?, revision=revision+1 WHERE id=? AND kind='push' RETURNING ${MONITOR_COLS}",
+        [sql.text(token), sql.int(now), sql.int(id)],
     )?
 }
 
