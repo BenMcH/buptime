@@ -776,7 +776,14 @@ priv fn evaluate_groups_and_notify(seed_ids: Vec<i64>, now: i64) needs { sql.Db,
     }
 }
 
-priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
+priv fn write_summary(mut w: std.json.Writer, st: view Stats) {
+    w.begin_object()
+    w.field_u64("samples", st.up_count + st.down_count)
+    w.field_f64("uptime_pct", st.uptime_pct)
+    w.end_object()
+}
+
+priv fn handle_monitors_list(path: str, date: [u8], close: bool, mut tx: std.bytes.Bytes, mode: http.BodyMode) needs { sql.Db, std.sys.Clock } {
     let rows: Vec<MonitorRow> = try { list_monitors()? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
     let now: i64 = now_sec()
     let ids: Vec<i64> = Vec.with_capacity(rows.len())
@@ -784,7 +791,12 @@ priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, m
         let .Some(m) = rows.get_view(i) else { continue }
         ids.push(m.id)
     }
-    let bundles: Vec<StatsBundle> = try { stats_bundle_for_monitors(ids, now)? } catch { _ => Vec.new<StatsBundle>() }
+    let options_only: bool = path == "/api/monitors/options"
+    let bundles: Vec<StatsBundle> = if options_only {
+        Vec.new<StatsBundle>()
+    } else {
+        try { stats_bundle_for_monitors(ids, now)? } catch { _ => { respond_error(mut tx, 500u16, "statistics unavailable", date, close, mode); return } }
+    }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("monitors")
@@ -792,12 +804,44 @@ priv fn handle_monitors_list(date: [u8], close: bool, mut tx: std.bytes.Bytes, m
     for i in 0..rows.len() {
         let .Some(m) = rows.get_view(i) else { continue }
         w.begin_object()
-        write_monitor_fields(mut w, m)
-        w.key("stats")
-        if bundles.get_view(i) is .Some(b) {
-            write_stats_bundle_nested(mut w, b)
+        if path == "/api/monitors" {
+            write_monitor_fields(mut w, m)
         } else {
-            write_stats_bundle_nested(mut w, empty_stats_bundle())
+            w.field_i64("id", m.id)
+            w.field_str("name", m.name)
+            w.field_str("kind", m.kind)
+            w.field_str("target", m.target)
+            w.field_i64("port", m.port)
+            w.field_bool("enabled", m.enabled != 0)
+            w.field_str("last_status", m.last_status)
+            w.field_i64("last_checked_at", m.last_checked_at)
+            w.field_i64("interval_sec", m.interval_sec)
+            w.field_i64("next_check_at", m.next_check_at)
+            w.field_f64("last_latency_ms", m.last_latency_ms)
+            if m.kind == "dns" {
+                w.field_str("dns_type", m.dns_type)
+                w.field_str("dns_server", m.dns_server)
+            }
+            if m.kind == "group" {
+                let members: Vec<i64> = try { list_group_member_ids(m.id)? } catch { _ => Vec.new<i64>() }
+                w.key("member_ids")
+                w.begin_array()
+                for j in 0..members.len() { w.i64(members.get_cloned(j) ?? 0i64) }
+                w.end_array()
+            }
+        }
+        if bundles.get_view(i) is .Some(b) {
+            w.key("stats")
+            if path == "/api/dashboard" {
+                w.begin_object()
+                w.key("24h")
+                write_summary(mut w, b.s24)
+                w.key("7d")
+                write_summary(mut w, b.s7)
+                w.end_object()
+            } else {
+                write_stats_bundle_nested(mut w, b)
+            }
         }
         w.end_object()
     }
@@ -1018,6 +1062,9 @@ priv fn handle_monitor_check_now(id: i64, date: [u8], close: bool, mut tx: std.b
     if found is .None {
         respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
         return
+    }
+    if found is .Some(m) {
+        if m.enabled == 0 { respond_error(mut tx, 409u16, "Resume monitoring before requesting a check", date, close, mode); return }
     }
     let now: i64 = now_sec()
     try { set_monitor_due(id, now)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
@@ -1510,8 +1557,8 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
             return
         }
 
-        if (method is .Get || method is .Head) && path == "/api/monitors" {
-            handle_monitors_list(date, close, mut tx, mode)
+        if (method is .Get || method is .Head) && (path == "/api/monitors" || path == "/api/dashboard" || path == "/api/monitors/options") {
+            handle_monitors_list(path, date, close, mut tx, mode)
             return
         }
         if method is .Post && path == "/api/monitors" {
