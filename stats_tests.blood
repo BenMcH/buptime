@@ -75,7 +75,7 @@ priv fn stats_close(a: Stats, b: Stats) -> bool {
 }
 
 test "stats rollups match raw stats across ranges and buckets" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("Rollup".clone()), 100i64, 160i64)?
         let now: i64 = 1_000_000i64
@@ -117,7 +117,7 @@ test "stats rollups match raw stats across ranges and buckets" {
 }
 
 test "stats rollup prune keeps raw stats exact at hour boundaries" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("Prune".clone()), 100i64, 160i64)?
         insert_heartbeat(m.id, 35_900i64, "up", 10.0, 200i64, "")?
@@ -140,7 +140,7 @@ test "stats rollup prune keeps raw stats exact at hour boundaries" {
 }
 
 test "stats rollup backfill migrates existing heartbeat rows" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("Backfill".clone()), 100i64, 160i64)?
         let _ = sql.exec("INSERT INTO heartbeats(monitor_id, ts, status, latency_ms, status_code, message) VALUES(?,?,?,?,?,?)", [sql.int(m.id), sql.int(40_100i64), sql.text("up"), sql.real(8.0), sql.int(200i64), sql.text("")])?
@@ -161,7 +161,7 @@ priv struct RollupCountTestRow {
 }
 
 test "stats bundles preserve monitor order and delete cascades rollups" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m1 = insert_monitor(stats_input("First".clone()), 100i64, 160i64)?
         let m2 = insert_monitor(stats_input("Second".clone()), 100i64, 160i64)?
@@ -198,7 +198,7 @@ priv fn stats_table_count(table: str) -> i64 needs { sql.Db } fails { sql.Error 
 }
 
 test "heartbeat insert rolls back heartbeat and rollup together on failure" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("AtomicInsert".clone()), 100i64, 160i64)?
         let trigger_sql: str = "CREATE TRIGGER fail_rollup_insert BEFORE INSERT ON heartbeat_rollups WHEN NEW.monitor_id = ${m.id} AND NEW.hour_start = 36000 BEGIN SELECT RAISE(ABORT, 'injected rollup failure'); END"
@@ -221,7 +221,7 @@ test "heartbeat insert rolls back heartbeat and rollup together on failure" {
 }
 
 test "heartbeat prune rolls back heartbeats and rollups together on failure" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("AtomicPrune".clone()), 100i64, 160i64)?
         insert_heartbeat(m.id, 35_900i64, "up", 10.0, 200i64, "")?
@@ -249,7 +249,7 @@ test "heartbeat prune rolls back heartbeats and rollups together on failure" {
 }
 
 test "stats rebuild rolls back atomically on failure" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("AtomicRebuild".clone()), 100i64, 160i64)?
         insert_heartbeat(m.id, 40_100i64, "up", 10.0, 200i64, "")?
@@ -284,7 +284,7 @@ test "stats rebuild rolls back atomically on failure" {
 }
 
 test "list_heartbeats preserves newest-first id DESC ties at limit boundaries" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(stats_input("TieOrder".clone()), 100i64, 160i64)?
         insert_heartbeat(m.id, 200i64, "up", 10.0, 200i64, "")?

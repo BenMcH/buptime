@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 
 # --- builder ---------------------------------------------------------------
-# Ubuntu 24.04 provides Clang 18, which matches Blood 0.0.19's requirements.
+# Ubuntu 24.04 provides Clang 18, which meets Blood 0.0.22's Clang 16+ requirement.
 FROM ubuntu:24.04 AS builder
 
-ARG BLOOD_VERSION=0.0.19
-ARG BLOOD_ARCHIVE=blood-0.0.19-linux-x86_64.tar.gz
-ARG BLOOD_SHA256=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+ARG BLOOD_VERSION=0.0.22
+ARG BLOOD_ARCHIVE=blood-0.0.22-linux-x86_64.tar.gz
+ARG BLOOD_SHA256=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BLOOD_CPU=generic

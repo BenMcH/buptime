@@ -21,21 +21,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.blood
-          key: blood-toolchain-0.0.19-linux-x86_64
+          key: blood-toolchain-0.0.22-linux-x86_64
 
-      - name: Install Blood 0.0.19 and Clang
+      - name: Install Blood 0.0.22 and Clang
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.blood/toolchains/v0.0.19/blood" ]; then
+          if [ ! -x "$HOME/.blood/toolchains/v0.0.22/blood" ]; then
             curl -fsSL -o /tmp/blood.tar.gz \
-              "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz"
-            echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  /tmp/blood.tar.gz" | sha256sum -c -
-            mkdir -p "$HOME/.blood/toolchains/v0.0.19"
-            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.19"
+              "https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz"
+            echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  /tmp/blood.tar.gz" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v0.0.22"
+            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.22"
             rm -f /tmp/blood.tar.gz
           fi
           mkdir -p "$HOME/.blood/bin"
-          ln -sfn toolchains/v0.0.19 "$HOME/.blood/default"
+          ln -sfn toolchains/v0.0.22 "$HOME/.blood/default"
           ln -sfn ../default/blood "$HOME/.blood/bin/blood"
           ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
@@ -167,7 +167,7 @@ jobs:
           cat > release-notes.md <<'NOTES'
           ## buptime @@REF_NAME@@
 
-          Lightweight self-hosted uptime monitor built with Blood 0.0.19.
+          Lightweight self-hosted uptime monitor built with Blood 0.0.22.
 
           ### Container image
 
@@ -190,6 +190,10 @@ jobs:
 
           - `buptime-linux-x86_64` — stripped glibc-dynamic binary built with `BLOOD_CPU=generic`, `--opt z --lto full`
           - `buptime-linux-x86_64.sha256` — SHA-256 checksum
+
+          ### Toolchain
+
+          - Built with Blood 0.0.22 and refreshed locked Blood dependencies from the v0.0.22 tag.
           NOTES
           sed -i \
             -e "s|@@REF_NAME@@|${GITHUB_REF_NAME}|g" \
