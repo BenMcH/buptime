@@ -88,7 +88,7 @@ Environment variables:
 
 Prebuilt `linux/amd64` images are published to GitHub Container Registry:
 
-- `ghcr.io/benmch/buptime:0.2.1` (also tagged `0.2` and `latest`)
+- `ghcr.io/benmch/buptime:0.2.2` (also tagged `0.2` and `latest`)
 
 The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
 
@@ -100,7 +100,7 @@ docker run -d --name buptime --restart unless-stopped \
   -v buptime-data:/data \
   -e BUPTIME_ADMIN_PASSWORD='choose-a-long-password' \
   --cap-add=NET_RAW \
-  ghcr.io/benmch/buptime:0.2.1
+  ghcr.io/benmch/buptime:0.2.2
 ```
 
 Open <http://127.0.0.1:8080/>.
@@ -129,7 +129,7 @@ The compose file uses the named volume `buptime-data` for `/data`, publishes por
 ## CI and releases
 
 - `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build, and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
-- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.2.1`), minor (`0.2`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
+- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.2.2`), minor (`0.2`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
 
 Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
 
@@ -229,7 +229,7 @@ The UI is plain HTML/CSS/JS with no CDN, no external fonts, and no build step:
 - Visceral oxblood/crimson design: wet layered panels, a flowing plasma backdrop with vein lattice and slow drips, glossy blood-drop brand mark and status droplets, and a gooey blood puddle that slides between navigation tabs. All motion respects `prefers-reduced-motion`.
 - Mobile-native interaction: path-based URL state (`/monitors`, `/monitors/:id?range=7d`, `/monitors/new`, `/monitors/:id/edit`, `/notifications/new`, `/status-pages/:id/edit`, `/settings`, plus legacy `#/...` redirects), so back/forward/reload and deep links restore the same view and overlays. Modals are route-backed mobile bottom sheets with scroll locking, safe-area padding, focus trapping/restoration, Escape/backdrop dismissal, and scroll-position restoration.
 - Touch details: cards and card content disable accidental text selection/callouts and open monitor details on tap while inputs, textareas, selects and tables remain selectable; interactive targets have >=40px hit areas and 16px inputs prevent mobile focus zoom. Modal bottom sheets and focused fields follow the visual viewport so lower inputs stay visible above the on-screen keyboard. HTTP(S) monitors offer mobile-friendly add/edit/remove request-header rows (stacked layout on narrow screens), with Host override and secret-header guidance in the form. Group monitors offer a scrollable full-row checkbox picker, member list on detail with navigation/status, and the existing notification options.
-- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v6`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing.
+- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v7`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing. Deleting monitors, notification channels or status pages updates the UI optimistically (and keeps them filtered from polling while the request is in flight), rolling back with an error if the server rejects the delete.
 - Views: login/first-run setup, dashboard with summary + monitor cards, group monitor picker, monitor create/edit modal, monitor detail with group members, SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
 - All user-supplied text is HTML-escaped before rendering; inputs are validated server-side.
 - Icons are generated locally in `ui/icons/` (192/512/apple-touch + maskable 512) plus `favicon.svg`.

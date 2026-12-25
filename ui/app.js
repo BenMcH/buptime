@@ -12,6 +12,11 @@
     pollInterval: 0,
     detailRange: '24h',
     publicTimer: null,
+    pendingDeletes: {
+      monitors: new Set(),
+      channels: new Set(),
+      pages: new Set(),
+    },
     route: '',
     navPuddle: null,
     modal: null,
@@ -31,6 +36,11 @@
       .replace(/'/g, '&#39;');
   }
   function attr(value) { return esc(value); }
+  function withoutPending(items, pendingSet) {
+    if (!Array.isArray(items)) return [];
+    if (!pendingSet || pendingSet.size === 0) return items;
+    return items.filter((item) => item && !pendingSet.has(Number(item.id)));
+  }
   function num(value, fallback) {
     const n = Number(value);
     return Number.isFinite(n) ? n : (fallback || 0);
@@ -768,8 +778,13 @@
     if (seq !== state.routeSeq) return;
     if (opts.auto && hasPendingEdits(root)) return;
     document.title = 'Monitors — buptime';
-    state.monitors = data.monitors || [];
-    const monitors = state.monitors;
+    state.monitors = withoutPending(data.monitors || [], state.pendingDeletes.monitors);
+    renderDashboardView(root);
+    startPolling(() => loadDashboard(null, { auto: true }), 10000, 'dashboard');
+  }
+
+  function renderDashboardView(root) {
+    const monitors = state.monitors || [];
     const up = monitors.filter((m) => m.last_status === 'up').length;
     const down = monitors.filter((m) => m.last_status === 'down').length;
     const pending = monitors.length - up - down;
@@ -820,7 +835,7 @@
       const m = state.monitors.find((x) => String(x.id) === b.dataset.id);
       if (m) showMonitorForm(m, '/monitors');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', () => deleteMonitor(Number(b.dataset.id), () => loadDashboard())));
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', () => deleteMonitor(Number(b.dataset.id))));
     root.querySelectorAll('[data-monitor-card]').forEach((card) => {
       const openDetails = () => navigate('/monitors/' + card.dataset.id);
       bind(card, 'click', (e) => {
@@ -836,16 +851,37 @@
         }
       });
     });
-    startPolling(() => loadDashboard(null, { auto: true }), 10000, 'dashboard');
   }
 
-  async function deleteMonitor(id, after) {
+  function deleteMonitor(id, options) {
+    const opts = options || {};
     if (!confirm('Delete this monitor and all of its heartbeats?')) return;
-    try {
-      await api('/api/monitors/' + id, { method: 'DELETE' });
-      toast('Monitor deleted');
-      await after();
-    } catch (err) { toast(err.message, true); }
+    const idNum = Number(id);
+    const pending = state.pendingDeletes.monitors;
+    if (pending.has(idNum)) return;
+    pending.add(idNum);
+    state.monitors = (state.monitors || []).filter((m) => Number(m.id) !== idNum);
+    toast('Monitor deleted');
+    const current = parseRoute();
+    const root = viewRoot();
+    if (opts.navigate) {
+      navigate('/monitors', { replace: true });
+    } else if (root && current.path === '/monitors') {
+      renderDashboardView(root);
+    }
+    api('/api/monitors/' + idNum, { method: 'DELETE', keepalive: true }).then(() => {
+      pending.delete(idNum);
+    }).catch((err) => {
+      pending.delete(idNum);
+      if (err && err.status === 404) return;
+      toast('Delete failed: ' + err.message, true);
+      const route = parseRoute();
+      if (route.path === '/monitors') {
+        loadDashboard();
+      } else if (route.parts[0] === 'monitors') {
+        handleRoute();
+      }
+    });
   }
 
   async function probeNow(id) {
@@ -1266,7 +1302,7 @@
     const checkBtn = document.getElementById('md-check');
     bind(checkBtn, 'click', () => probeNow(id));
     bind(document.getElementById('md-edit'), 'click', () => showMonitorForm(m, location.pathname + location.search));
-    bind(document.getElementById('md-delete'), 'click', () => deleteMonitor(id, () => navigate('/monitors', { replace: true })));
+    bind(document.getElementById('md-delete'), 'click', () => deleteMonitor(id, { navigate: true }));
     root.querySelectorAll('[data-range]').forEach((b) => bind(b, 'click', () => {
       const next = b.dataset.range;
       if (next === range) return;
@@ -1317,11 +1353,17 @@
     if (seq !== state.routeSeq) return false;
     if (opts.auto && hasPendingEdits(root)) return false;
     document.title = 'Notifications — buptime';
-    state.channels = chData.channels || [];
-    state.events = evData.events || [];
-    state.monitors = monData.monitors || [];
-    const chNames = {}; state.channels.forEach((c) => { chNames[c.id] = c.name; });
-    const monNames = {}; state.monitors.forEach((m) => { monNames[m.id] = m.name; });
+    state.channels = withoutPending(chData.channels || [], state.pendingDeletes.channels);
+    state.events = (evData.events || []).filter((ev) => !state.pendingDeletes.channels.has(Number(ev.channel_id)));
+    state.monitors = withoutPending(monData.monitors || [], state.pendingDeletes.monitors);
+    renderNotificationsView(root);
+    startPolling(() => loadNotifications(null, { auto: true }), 15000, 'notifications');
+    return true;
+  }
+
+  function renderNotificationsView(root) {
+    const chNames = {}; (state.channels || []).forEach((c) => { chNames[c.id] = c.name; });
+    const monNames = {}; (state.monitors || []).forEach((m) => { monNames[m.id] = m.name; });
     let html =
       '<div class="page-head"><div><h1>Notifications</h1><p class="subtitle">Alert on state transitions through Discord, ntfy or a generic webhook.</p></div>' +
       '<button class="btn primary" id="add-channel-btn" type="button">+ Add channel</button></div>';
@@ -1372,13 +1414,28 @@
       const ch = state.channels.find((c) => String(c.id) === b.dataset.id);
       if (ch) showChannelForm(ch, '/notifications');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', async () => {
-      if (!confirm('Delete this notification channel?')) return;
-      try { await api('/api/notifications/' + b.dataset.id, { method: 'DELETE' }); toast('Channel deleted'); await loadNotifications(); }
-      catch (err) { toast(err.message, true); }
-    }));
-    startPolling(() => loadNotifications(null, { auto: true }), 15000, 'notifications');
-    return true;
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', () => deleteChannel(b.dataset.id)));
+  }
+
+  function deleteChannel(id) {
+    if (!confirm('Delete this notification channel?')) return;
+    const idNum = Number(id);
+    const pending = state.pendingDeletes.channels;
+    if (pending.has(idNum)) return;
+    pending.add(idNum);
+    state.channels = (state.channels || []).filter((c) => Number(c.id) !== idNum);
+    state.events = (state.events || []).filter((ev) => Number(ev.channel_id) !== idNum);
+    toast('Channel deleted');
+    const root = viewRoot();
+    if (root && parseRoute().path === '/notifications') renderNotificationsView(root);
+    api('/api/notifications/' + idNum, { method: 'DELETE', keepalive: true }).then(() => {
+      pending.delete(idNum);
+    }).catch((err) => {
+      pending.delete(idNum);
+      if (err && err.status === 404) return;
+      toast('Delete failed: ' + err.message, true);
+      if (parseRoute().path === '/notifications') loadNotifications();
+    });
   }
 
   function channelConfigFields(kind, cfg) {
@@ -1539,8 +1596,14 @@
     if (seq !== state.routeSeq) return false;
     if (opts.auto && hasPendingEdits(root)) return false;
     document.title = 'Status pages — buptime';
-    state.pages = pgData.status_pages || [];
-    state.monitors = monData.monitors || [];
+    state.pages = withoutPending(pgData.status_pages || [], state.pendingDeletes.pages);
+    state.monitors = withoutPending(monData.monitors || [], state.pendingDeletes.monitors);
+    renderStatusPagesView(root);
+    startPolling(() => loadStatusPages(null, { auto: true }), 20000, 'status-pages');
+    return true;
+  }
+
+  function renderStatusPagesView(root) {
     let html =
       '<div class="page-head"><div><h1>Status pages</h1><p class="subtitle">Public read-only pages served without authentication.</p></div>' +
       '<button class="btn primary" id="add-page-btn" type="button">+ New status page</button></div>';
@@ -1553,7 +1616,7 @@
             (p.visible ? '<span class="pill up">visible</span>' : '<span class="pill pending">hidden</span>') +
             '<span class="kind-badge">' + esc(p.slug) + '</span></div>' +
             (p.description ? '<div class="muted small" style="margin-top:3px">' + esc(p.description) + '</div>' : '') +
-            '<div class="muted small mono" style="margin-top:3px">/status/' + esc(p.slug) + ' · ' + (p.monitor_ids || []).length + ' monitor(s)</div></div>' +
+            '<div class="muted small mono" style="margin-top:3px">/status/' + esc(p.slug) + ' · ' + (p.monitor_ids || []).filter((mid) => !state.pendingDeletes.monitors.has(Number(mid))).length + ' monitor(s)</div></div>' +
           '<div class="row">' +
             '<a class="btn sm" href="/status/' + encodeURIComponent(p.slug) + '" target="_blank" rel="noopener">View</a>' +
             '<button class="btn sm ghost" data-action="edit" data-id="' + p.id + '">Edit</button>' +
@@ -1568,13 +1631,27 @@
       const p = state.pages.find((x) => String(x.id) === b.dataset.id);
       if (p) showStatusPageForm(p, '/status-pages');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', async () => {
-      if (!confirm('Delete this status page?')) return;
-      try { await api('/api/status-pages/' + b.dataset.id, { method: 'DELETE' }); toast('Status page deleted'); await loadStatusPages(); }
-      catch (err) { toast(err.message, true); }
-    }));
-    startPolling(() => loadStatusPages(null, { auto: true }), 20000, 'status-pages');
-    return true;
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', () => deleteStatusPage(b.dataset.id)));
+  }
+
+  function deleteStatusPage(id) {
+    if (!confirm('Delete this status page?')) return;
+    const idNum = Number(id);
+    const pending = state.pendingDeletes.pages;
+    if (pending.has(idNum)) return;
+    pending.add(idNum);
+    state.pages = (state.pages || []).filter((p) => Number(p.id) !== idNum);
+    toast('Status page deleted');
+    const root = viewRoot();
+    if (root && parseRoute().path === '/status-pages') renderStatusPagesView(root);
+    api('/api/status-pages/' + idNum, { method: 'DELETE', keepalive: true }).then(() => {
+      pending.delete(idNum);
+    }).catch((err) => {
+      pending.delete(idNum);
+      if (err && err.status === 404) return;
+      toast('Delete failed: ' + err.message, true);
+      if (parseRoute().path === '/status-pages') loadStatusPages();
+    });
   }
 
   function showStatusPageForm(page, baseUrl) {
