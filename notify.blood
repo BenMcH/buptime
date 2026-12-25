@@ -617,7 +617,7 @@ pub fn enqueue_monitor_alert_in_tx(
         )?
         queued += n
     }
-    if queued > 0i64 {
+    if queued > 0i64 || plan.summary {
         record_monitor_alert_plan(monitor_id, plan, event_ts)?
     }
     queued
@@ -626,7 +626,7 @@ pub fn enqueue_monitor_alert_in_tx(
 /// Transactional wrapper for callers outside an existing transaction (for
 /// example group propagation invoked from the API task). Delivery is performed
 /// asynchronously by the scheduler's bounded notification workers.
-pub fn enqueue_monitor_alert(
+priv fn enqueue_monitor_alert(
     monitor_id: i64,
     monitor_name: str,
     event: str,
