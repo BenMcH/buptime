@@ -59,7 +59,7 @@ Captured from a local demo instance with synthetic monitors, heartbeats, and pla
 
 ## Quickstart
 
-Prerequisites: Blood 0.0.22 and Clang 16+. Official Blood 0.0.22 compiler archives require an Intel Haswell or AMD Zen CPU or newer (AVX2); on older CPUs (for example Ivy Bridge Xeon), use a generic Blood 0.0.22 build and `BLOOD_CPU=generic` for every Blood command. This host already exports `BLOOD_CPU=generic` globally, so the commands below work as-is; export it manually only in environments that do not inherit the host environment (for example CI or Docker).
+Prerequisites: Blood 0.0.22, Clang 16+, and Node.js 22+ for building the web UI. Official Blood 0.0.22 compiler archives require an Intel Haswell or AMD Zen CPU or newer (AVX2); on older CPUs (for example Ivy Bridge Xeon), use a generic Blood 0.0.22 build and `BLOOD_CPU=generic` for every Blood command. This host already exports `BLOOD_CPU=generic` globally, so the commands below work as-is; export it manually only in environments that do not inherit the host environment (for example CI or Docker).
 
 ```sh
 # Already exported globally on this host; keep only for other hosts/CI.
@@ -68,6 +68,8 @@ blood check
 blood test
 blood lint
 blood build --release -o buptime
+# Rebuild the React/TypeScript PWA into ui/ after UI changes:
+npm ci && npm run build
 ```
 
 Run it:
@@ -158,7 +160,7 @@ Prebuilt `linux/amd64` images are published to GitHub Container Registry:
 
 - `ghcr.io/benmch/buptime:0.5.0` (also tagged `0.5` and `latest`)
 
-The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
+The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets built from `web/` in a Node 22 stage, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
 
 ### Docker run
 
@@ -221,7 +223,7 @@ Treat the mounted backup directory as sensitive: backups contain raw channel/web
 
 ## CI and releases
 
-- `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build, and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
+- `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, UI `npm ci`/typecheck/build with a clean `ui/` diff check, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build (including the Node UI build stage), and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
 - `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.5.0`), minor (`0.5`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
 
 Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
@@ -368,15 +370,15 @@ Stop Uptime Kuma (or point at a copy of its database) and run:
 
 ## PWA and visual design
 
-The UI is plain HTML/CSS/JS with no CDN, no external fonts, and no build step:
+The UI is a React 19 + TypeScript application built with Vite from `web/` into static assets in `ui/` (`npm run build`). It has no CDN and no external fonts:
 
 - Visceral oxblood/crimson design: wet layered panels, a flowing plasma backdrop with vein lattice and slow drips, glossy blood-drop brand mark and status droplets, and a gooey blood puddle that slides between navigation tabs. All motion respects `prefers-reduced-motion`.
 - Mobile-native interaction: path-based URL state (`/monitors`, `/monitors/:id?range=7d`, `/monitors/new`, `/monitors/:id/edit`, `/notifications/new`, `/status-pages/:id/edit`, `/settings`, plus legacy `#/...` redirects), so back/forward/reload and deep links restore the same view and overlays. Modals are route-backed mobile bottom sheets with scroll locking, safe-area padding, focus trapping/restoration, Escape/backdrop dismissal, and scroll-position restoration.
 - Touch details: cards and card content disable accidental text selection/callouts and open monitor details on tap while inputs, textareas, selects and tables remain selectable; interactive targets have >=40px hit areas and 16px inputs prevent mobile focus zoom. Modal bottom sheets and focused fields follow the visual viewport so lower inputs stay visible above the on-screen keyboard. HTTP(S) monitors offer mobile-friendly add/edit/remove request-header rows (stacked layout on narrow screens), with Host override and secret-header guidance in the form. Group monitors offer a scrollable full-row checkbox picker, member list on detail with navigation/status, and the existing notification options. Push monitors show interval/grace-period fields in the form and a copyable secret heartbeat URL with token regeneration on monitor detail (hidden from dashboard and public status views). HTTP(S) forms include a TLS certificate warning-days field, monitor detail shows a TLS certificate card with valid/warning/expired/unavailable state, expiry timestamp and days remaining, and public status cards show only the derived certificate state/days for HTTPS monitors (never targets or headers).
-- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v12`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing. Deleting monitors, notification channels or status pages updates the UI optimistically (and keeps them filtered from polling while the request is in flight), rolling back with an error if the server rejects the delete.
+- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v13`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. React state drives keyed views and modals instead of manual DOM replacement, so polling updates do not clobber focused inputs or drafts, modals are isolated from background refreshes, and route changes/back-forward keep scroll and overlay state predictable. Deleting monitors, notification channels or status pages updates the UI optimistically (and keeps them filtered from polling while the request is in flight), rolling back with an error if the server rejects the delete.
 - Views: login/first-run setup, dashboard with summary + monitor cards, group monitor picker, monitor create/edit modal, monitor detail with group members and push heartbeat endpoint, latency percentiles, analytics tiles (failure/pending rates, outages, downtime, slowest checks), SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
-- All user-supplied text is HTML-escaped before rendering; inputs are validated server-side.
-- Icons are generated locally in `ui/icons/` (192/512/apple-touch + maskable 512) plus `favicon.svg`.
+- React escapes all user-supplied text by default; inputs are validated server-side.
+- Icons are generated locally in `web/public/icons/` (copied to `ui/icons/`, 192/512/apple-touch + maskable 512) plus `favicon.svg`.
 
 ## Deployment notes (homelab / Traefik)
 
@@ -447,7 +449,10 @@ analytics_tests.blood Blood tests for percentile accuracy, missing data, analyti
 header_tls_tests.blood trusted HTTPS Host-override test using a process-local TLS root fixture and >16 KiB headers (also verifies certificate expiry collection)
 cert_tests.blood      Blood tests for certificate expiry pure helpers, valid/near-expiry/expired/unreachable local TLS fixtures, alert dedup/re-alert after renewal, on_down routing, config/migration defaults and public/admin secret safety
 backup_tests.blood    Blood tests for full-table backup/restore round trips, WAL/open-connection snapshots, sequence/secret preservation, validation failures, safety copies, lock refusal and older-schema migration
-ui/                   PWA HTML/CSS/JS, manifest, service worker, icons
+web/                  React + TypeScript + Vite PWA source, styles and public assets
+ui/                   generated PWA build output (app.js, styles.css, index.html, manifest, service worker, icons)
+package.json          UI dependency manifest and npm build/typecheck scripts
+vite.config.ts        Vite build configuration (web/ -> ui/)
 deploy/               sample systemd unit and container entrypoint.c
 Dockerfile            multi-stage Ubuntu 24.04 builder -> scratch runtime
 .dockerignore         minimal Docker build context
@@ -460,6 +465,9 @@ Commands:
 ```sh
 # Already exported globally on this host; keep only for other hosts/CI.
 export BLOOD_CPU=generic
+npm ci
+npm run typecheck
+npm run build
 blood check
 blood test
 blood lint

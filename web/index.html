@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>buptime — uptime monitor</title>
+  <meta name="description" content="Lightweight self-hosted uptime monitoring">
+  <meta name="theme-color" content="#0b0204">
+  <meta name="color-scheme" content="dark">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true">
+    <div class="plasma"></div>
+    <div class="blob blob-a"></div>
+    <div class="blob blob-b"></div>
+    <div class="blob blob-c"></div>
+    <svg class="veins" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <g class="vein-group vein-group-a">
+        <path d="M-40 180C180 150 260 250 430 230c150-18 210 96 370 70 180-30 250-150 420-110 150 35 210 118 300 92"/>
+        <path d="M430 230c-40 70-120 96-160 166-38 66-116 68-150 140"/>
+        <path d="M800 300c60 80 30 150 98 208 55 47 30 120 88 164"/>
+        <path d="M1160 260c-30 88 42 130 18 212-22 78 46 122 26 200"/>
+        <path d="M270 396c-70-10-110-54-178-48"/>
+        <path d="M898 508c74-14 120 38 190 26"/>
+      </g>
+      <g class="vein-group vein-group-b">
+        <path d="M-30 640c190-20 260-130 420-108 150 20 220-86 380-60 170 28 260 164 450 128 120-22 170-98 260-92"/>
+        <path d="M390 532c-44 54-66 120-142 146-60 20-82 84-142 102"/>
+        <path d="M770 472c50 92 10 164 74 234 48 52 22 122 80 166"/>
+        <path d="M1180 600c-58 72-20 156-86 210"/>
+        <path d="M248 678c-70 6-126 50-196 46"/>
+        <path d="M844 706c80-16 136 26 206 8"/>
+      </g>
+    </svg>
+    <div class="drip drip-a"></div>
+    <div class="drip drip-b"></div>
+    <div class="grain"></div>
+    <div class="vignette"></div>
+  </div>
+
+  <svg class="svg-defs" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="blood-goo" x="-50%" y="-120%" width="200%" height="340%" color-interpolation-filters="sRGB">
+        <feGaussianBlur in="SourceGraphic" stdDeviation="3.6" result="blur"/>
+        <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 18 -7" result="goo"/>
+        <feBlend in="SourceGraphic" in2="goo" mode="normal"/>
+      </filter>
+    </defs>
+  </svg>
+
+  <div id="app" class="app-shell"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="modal-root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

@@ -1,3 +1,6 @@
+# Frontend dependencies
+/node_modules/
+
 # Blood build workspace and dependency store
 .blood/
 

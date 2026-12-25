@@ -47,6 +47,19 @@ jobs:
           BLOOD_CPU: generic
         run: blood pkg fetch
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Typecheck and build PWA
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build
+          git diff --exit-code -- ui
+
       - name: Check, test, lint
         env:
           BLOOD_CPU: generic

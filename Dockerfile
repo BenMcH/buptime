@@ -1,5 +1,17 @@
 # syntax=docker/dockerfile:1
 
+# --- frontend builder ------------------------------------------------------
+# Build the React + TypeScript PWA from web/ into standalone static assets.
+FROM node:22-bookworm-slim AS ui-builder
+
+WORKDIR /ui-src
+
+COPY package.json package-lock.json tsconfig.json vite.config.ts ./
+RUN npm ci --no-audit --no-fund
+
+COPY web ./web
+RUN npm run build
+
 # --- builder ---------------------------------------------------------------
 # Ubuntu 24.04 provides Clang 18, which meets Blood 0.0.22's Clang 16+ requirement.
 FROM ubuntu:24.04 AS builder
@@ -42,8 +54,9 @@ COPY deploy/entrypoint.c /tmp/entrypoint.c
 RUN mkdir -p /out \
  && clang -Os -s -o /out/buptime-entry /tmp/entrypoint.c
 
-# Copy application sources and PWA assets (see .dockerignore for exclusions).
+# Copy application sources and use the freshly built PWA assets from the UI stage.
 COPY . .
+COPY --from=ui-builder /ui-src/ui ./ui
 
 # Unit tests run in the CI test job on the runner's system resolver; inside a
 # bare Docker build we still typecheck, lint, and build the optimized binary.

@@ -5,5 +5,6 @@ This is the `buptime` Blood 0.0.22 package.
 - Build: `blood build --release -o buptime`
 - Test: `blood test`
 - Check/lint: `blood check && blood lint`
-- Server source lives in root `*.blood`; static PWA assets live in `ui/`.
+- UI: React + TypeScript + Vite source lives in `web/` and builds to static assets in `ui/` (`npm ci && npm run typecheck && npm run build`). Commit updated `ui/` build output with `web/` changes.
+- Server source lives in root `*.blood`.
 - The contract and deployment notes are in `README.md`.
