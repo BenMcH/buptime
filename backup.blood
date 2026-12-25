@@ -1,0 +1,997 @@
+namespace buptime
+
+/// Error returned by backup and restore workflows. Messages are safe to show
+/// to operators; they never include database contents or credentials.
+pub struct BackupError {
+    pub message: str,
+}
+
+pub struct BackupSummary {
+    pub output_path: str,
+    pub tables: u64,
+    pub rows: u64,
+}
+
+pub struct RestoreSummary {
+    pub db_path: str,
+    pub backup_path: str,
+    pub safety_path: str,
+    pub rows: u64,
+}
+
+pub struct BackupValidation {
+    pub tables: u64,
+    pub rows: u64,
+}
+
+priv struct TableSnapshot {
+    priv name: str,
+    priv rows: sql.Rows,
+}
+
+priv struct SequenceSnapshot {
+    priv name: str,
+    priv seq: i64,
+}
+
+priv struct DatabaseSnapshot {
+    priv tables: Vec<TableSnapshot>,
+    priv sequences: Vec<SequenceSnapshot>,
+    priv has_sequence: bool,
+    priv needs_migration: bool,
+}
+
+/// Every application table in parent-first order (safe with foreign keys on).
+/// Restore validation accepts older databases missing newer tables; migrations
+/// create those before the restored copy is published.
+pub fn backup_table_names() -> Vec<str> {
+    let tables: Vec<str> = Vec.with_capacity<str>(19u64)
+    tables.push("settings".clone())
+    tables.push("sessions".clone())
+    tables.push("monitors".clone())
+    tables.push("monitor_group_members".clone())
+    tables.push("heartbeats".clone())
+    tables.push("notification_channels".clone())
+    tables.push("monitor_notifications".clone())
+    tables.push("notification_events".clone())
+    tables.push("notification_outbox".clone())
+    tables.push("maintenance_windows".clone())
+    tables.push("status_pages".clone())
+    tables.push("status_page_monitors".clone())
+    tables.push("heartbeat_rollups".clone())
+    tables.push("daily_availability".clone())
+    tables.push("alert_silences".clone())
+    tables.push("incidents".clone())
+    tables.push("monitor_policies".clone())
+    tables.push("monitor_alert_state".clone())
+    tables.push("incident_escalations".clone())
+    tables
+}
+
+priv fn required_tables() -> Vec<str> {
+    let tables: Vec<str> = Vec.with_capacity<str>(6u64)
+    tables.push("settings".clone())
+    tables.push("monitors".clone())
+    tables.push("heartbeats".clone())
+    tables.push("notification_channels".clone())
+    tables.push("notification_events".clone())
+    tables.push("status_pages".clone())
+    tables
+}
+
+pub fn service_lock_path(db_path: str) -> str {
+    "${db_path}.lock"
+}
+
+priv fn quote_ident(name: str) -> str {
+    let out: str = "\"".clone()
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+priv fn empty_params() -> Vec<sql.Val> {
+    Vec.new<sql.Val>()
+}
+
+priv fn str_list_has(xs: [str], want: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == want { return true }
+    }
+    false
+}
+
+priv fn rec_text(rec: view sql.Record, idx: u64) -> Option<str> {
+    let v: sql.Val = rec.vals.get_cloned(idx) ?? sql.Val.Null
+    match v {
+        sql.Val.Text(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+priv fn rec_i64(rec: view sql.Record, idx: u64) -> Option<i64> {
+    let v: sql.Val = rec.vals.get_cloned(idx) ?? sql.Val.Null
+    match v {
+        sql.Val.Int(i) => .Some(i),
+        _ => .None,
+    }
+}
+
+// ---- filesystem helpers ----
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { BackupError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail BackupError { message: "filesystem error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn fs_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { BackupError } {
+    try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail BackupError { message: "filesystem error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn fs_copy(from: str, to: str) -> u64 needs { std.sys.Fs } fails { BackupError } {
+    try {
+        std.sys.Fs.copy_file(from, to)?
+    } catch {
+        err => fail BackupError { message: "could not copy '${from}' to '${to}': ${std.text.show(err)}" },
+    }
+}
+
+priv fn fs_rename(from: str, to: str) -> () needs { std.sys.Fs } fails { BackupError } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        err => fail BackupError { message: "could not replace '${to}': ${std.text.show(err)}" },
+    }
+}
+
+priv fn fs_remove(path: str) -> () needs { std.sys.Fs } fails { BackupError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        err => fail BackupError { message: "could not remove '${path}': ${std.text.show(err)}" },
+    }
+}
+
+priv fn fs_make_parent(path: str) -> () needs { std.sys.Fs } fails { BackupError } {
+    if std.path.parent_view(path) is .Some(parent) {
+        let p: str = parent.to_owned()
+        if p.len() > 0 && p != "." {
+            try {
+                std.sys.Fs.make_dir_all(p)?
+            } catch {
+                err => fail BackupError { message: "could not create parent directory for '${path}': ${std.text.show(err)}" },
+            }
+        }
+    }
+}
+
+priv fn fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn remove_db_sidecars(path: str) needs { std.sys.Fs } {
+    fs_remove_quiet("${path}-wal")
+    fs_remove_quiet("${path}-shm")
+    fs_remove_quiet("${path}-journal")
+}
+
+priv fn unique_path(base: str, tag: str) -> str needs { std.sys.Fs } fails { BackupError } {
+    let candidate: str = "${base}.${tag}"
+    if !fs_exists(candidate)? { return candidate }
+    let n: u64 = 1u64
+    while true {
+        let next: str = "${base}.${tag}.${n}"
+        if !fs_exists(next)? { return next }
+        n += 1u64
+    }
+    base.clone()
+}
+
+priv fn paths_same(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let ra: Option<str> = try { .Some(std.path.resolve(a)?) } catch { _ => .None }
+    let rb: Option<str> = try { .Some(std.path.resolve(b)?) } catch { _ => .None }
+    if ra is .Some(x) && rb is .Some(y) {
+        x == y
+    } else {
+        false
+    }
+}
+
+priv fn check_sqlite_magic(path: str) -> () needs { std.sys.Fs } fails { BackupError } {
+    let st: std.sys.Stat = fs_stat(path)?
+    if !(st.kind is std.sys.FileKind.File) {
+        fail BackupError { message: "not a SQLite database file: ${path}" }
+    }
+    if st.len < 100u64 {
+        fail BackupError { message: "not a SQLite database (file is too small): ${path}" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => fail BackupError { message: "could not open '${path}': ${std.text.show(err)}" },
+    }
+    let header: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, 16u64)?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail BackupError { message: "could not read '${path}': ${std.text.show(err)}" }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let magic: [u8; 16] = [83u8, 81u8, 76u8, 105u8, 116u8, 101u8, 32u8, 102u8, 111u8, 114u8, 109u8, 97u8, 116u8, 32u8, 51u8, 0u8]
+    if header.len() < 16u64 {
+        fail BackupError { message: "not a SQLite database: ${path}" }
+    }
+    let ok: bool = true
+    for i in 0..16u64 {
+        if header.get_cloned(i) != .Some(magic[i]) { ok = false }
+    }
+    if !ok {
+        fail BackupError { message: "not a SQLite database: ${path}" }
+    }
+}
+
+// ---- SQL helpers (all convert sql.Error into a clear BackupError) ----
+
+priv fn db_query(tx: sql.TxScope, statement: str, params: Vec<sql.Val>) -> sql.Rows needs { sql.Db } fails { BackupError } {
+    let out: sql.BatchOut = try {
+        sql.Db.run(tx, sql.BatchKind.Query, statement, params.view_of(), 0u64)?
+    } catch {
+        err => fail BackupError { message: "database error: ${std.text.show(err)}" },
+    }
+    match move out {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => fail BackupError { message: "database query returned no rows" },
+    }
+}
+
+priv fn db_exec(tx: sql.TxScope, statement: str, params: Vec<sql.Val>) -> i64 needs { sql.Db } fails { BackupError } {
+    let out: sql.BatchOut = try {
+        sql.Db.run(tx, sql.BatchKind.Exec, statement, params.view_of(), 0u64)?
+    } catch {
+        err => fail BackupError { message: "database error: ${std.text.show(err)}" },
+    }
+    match move out {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => fail BackupError { message: "database statement returned rows" },
+    }
+}
+
+priv fn db_begin(mode: sql.TxMode) -> u64 needs { sql.Db } fails { BackupError } {
+    try {
+        sql.Db.begin(mode)?
+    } catch {
+        err => fail BackupError { message: "could not start database transaction: ${std.text.show(err)}" },
+    }
+}
+
+priv fn db_commit(tx_id: u64) -> () needs { sql.Db } fails { BackupError } {
+    try {
+        sql.Db.commit(tx_id)?
+    } catch {
+        err => fail BackupError { message: "could not commit database transaction: ${std.text.show(err)}" },
+    }
+}
+
+priv fn db_rollback(tx_id: u64) -> () needs { sql.Db } fails { BackupError } {
+    try {
+        sql.Db.rollback(tx_id)?
+    } catch {
+        err => fail BackupError { message: "could not roll back database transaction: ${std.text.show(err)}" },
+    }
+}
+
+priv fn db_init_schema() needs { sql.Db } fails { BackupError } {
+    try {
+        init_schema()?
+    } catch {
+        err => fail BackupError { message: "database schema error: ${std.text.show(err)}" },
+    }
+}
+
+priv fn wal_checkpoint_truncate() needs { sql.sqlite.Sqlite } fails { BackupError } {
+    let ck: sql.sqlite.CheckpointStatus = try {
+        sql.sqlite.Sqlite.wal_checkpoint_mode(sql.sqlite.CheckpointMode.Truncate)?
+    } catch {
+        err => fail BackupError { message: "could not checkpoint database: ${std.text.show(err)}" },
+    }
+    if ck.busy != 0i64 {
+        fail BackupError { message: "could not checkpoint database: writer busy" }
+    }
+}
+
+priv fn finalize_standalone_db() needs { sql.Db, sql.sqlite.Sqlite } fails { BackupError } {
+    wal_checkpoint_truncate()?
+    try {
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+    } catch {
+        err => fail BackupError { message: "could not finalize database journal mode: ${std.text.show(err)}" },
+    }
+}
+
+priv fn list_app_tables(tx: sql.TxScope) -> Vec<str> needs { sql.Db } fails { BackupError } {
+    let rows: sql.Rows = db_query(tx, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", empty_params())?
+    let out: Vec<str> = Vec.with_capacity<str>(rows.items.len())
+    for i in 0..rows.items.len() {
+        let .Some(rec) = rows.items.get_view(i) else { continue }
+        if rec_text(rec, 0u64) is .Some(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn table_columns(tx: sql.TxScope, table: str) -> Vec<str> needs { sql.Db } fails { BackupError } {
+    let rows: sql.Rows = db_query(tx, "PRAGMA table_info(${table})", empty_params())?
+    let out: Vec<str> = Vec.with_capacity<str>(rows.items.len())
+    for i in 0..rows.items.len() {
+        let .Some(rec) = rows.items.get_view(i) else { continue }
+        if rec_text(rec, 1u64) is .Some(name) { out.push(name) }
+    }
+    out
+}
+
+priv fn any_table_exists(tx: sql.TxScope, name: str) -> bool needs { sql.Db } fails { BackupError } {
+    let rows: sql.Rows = db_query(
+        tx,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
+        val_vec1(sql.text(name)),
+    )?
+    rows.items.len() > 0u64
+}
+
+priv fn require_columns(tx: sql.TxScope, table: str, needed: [str]) needs { sql.Db } fails { BackupError } {
+    let cols: Vec<str> = table_columns(tx, table)?
+    for i in 0..needed.len() {
+        let want: str = needed[i].clone()
+        if !str_list_has(cols.view_of(), want) {
+            fail BackupError { message: "not a buptime database: table '${table}' is missing column '${want}'" }
+        }
+    }
+}
+
+priv fn check_required_schema(tx: sql.TxScope) needs { sql.Db } fails { BackupError } {
+    let existing: Vec<str> = list_app_tables(tx)?
+    let required: Vec<str> = required_tables()
+    for i in 0..required.len() {
+        let want: str = required.get_cloned(i) ?? ""
+        if want.len() > 0 && !str_list_has(existing.view_of(), want) {
+            fail BackupError { message: "not a buptime database: missing required table '${want}'" }
+        }
+    }
+    require_columns(tx, "settings", ["key", "value"])?
+    require_columns(tx, "monitors", ["id", "name", "kind", "target", "last_status", "last_checked_at", "interval_sec"])?
+    require_columns(tx, "heartbeats", ["id", "monitor_id", "ts", "status", "latency_ms", "status_code", "message"])?
+    require_columns(tx, "notification_channels", ["id", "kind", "config", "enabled"])?
+    require_columns(tx, "status_pages", ["id", "slug", "title"])?
+}
+
+priv fn validate_db_connection() needs { sql.Db } fails { BackupError } {
+    let check_rows: sql.Rows = db_query(sql.TxScope.Auto, "PRAGMA integrity_check", empty_params())?
+    if check_rows.items.len() != 1u64 {
+        fail BackupError { message: "backup database failed integrity check (multiple issues)" }
+    }
+    let .Some(check_rec) = check_rows.items.get_view(0) else {
+        fail BackupError { message: "backup database failed integrity check" }
+    }
+    let result: str = rec_text(check_rec, 0u64) ?? "".clone()
+    if result != "ok" {
+        fail BackupError { message: "backup database failed integrity check: ${result}" }
+    }
+    check_required_schema(sql.TxScope.Auto)?
+    let fk_rows: sql.Rows = db_query(sql.TxScope.Auto, "PRAGMA foreign_key_check", empty_params())?
+    if fk_rows.items.len() > 0u64 {
+        fail BackupError { message: "backup database has foreign key violations" }
+    }
+}
+
+priv fn table_has_columns(tx: sql.TxScope, table: str, needed: [str]) -> bool needs { sql.Db } fails { BackupError } {
+    let cols: Vec<str> = table_columns(tx, table)?
+    for i in 0..needed.len() {
+        let want: str = needed[i].clone()
+        if !str_list_has(cols.view_of(), want) { return false }
+    }
+    true
+}
+
+/// Whether the database already has every current application table, column
+/// touched by startup migrations, and incident transition trigger. Current
+/// backups restore without running startup backfills so data and sequences
+/// stay byte-for-byte equivalent.
+priv fn schema_is_current_tx(scope: sql.TxScope) -> bool needs { sql.Db } fails { BackupError } {
+    let existing: Vec<str> = list_app_tables(scope)?
+    let expected: Vec<str> = backup_table_names()
+    for i in 0..expected.len() {
+        let want: str = expected.get_cloned(i) ?? ""
+        if want.len() > 0 && !str_list_has(existing.view_of(), want) { return false }
+    }
+    if !table_has_columns(scope, "monitors", [
+        "id", "name", "kind", "target", "port", "interval_sec", "timeout_ms",
+        "retries", "enabled", "method", "expected_status", "keyword", "dns_type",
+        "dns_server", "headers", "push_grace_sec", "push_token",
+        "push_last_heartbeat_at", "cert_not_after", "cert_warn_days",
+        "cert_alert_state", "notes", "last_status", "last_latency_ms",
+        "last_checked_at", "consecutive_failures", "next_check_at", "revision",
+        "manual_pending", "check_requested_at", "created_at", "updated_at",
+    ])? { return false }
+    if !table_has_columns(scope, "incidents", [
+        "id", "monitor_id", "started_at", "ended_at", "acknowledged_at",
+        "first_failure_at", "failure_reason", "failed_checks", "notes",
+        "resolution", "public_update", "updated_at",
+    ])? { return false }
+    let triggers: sql.Rows = db_query(
+        scope,
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('incident_begin','incident_end')",
+        empty_params(),
+    )?
+    triggers.items.len() == 2u64
+}
+
+priv fn schema_is_current() -> bool needs { sql.Db } fails { BackupError } {
+    schema_is_current_tx(sql.TxScope.Auto)?
+}
+
+// Build a Vec from an array literal without relying on array-to-Vec conversions.
+priv fn val_vec1(move v: sql.Val) -> Vec<sql.Val> {
+    let out: Vec<sql.Val> = Vec.with_capacity<sql.Val>(1u64)
+    out.push(v)
+    out
+}
+
+// ---- logical snapshot ----
+
+priv fn read_snapshot_in_tx(tx_id: u64) -> DatabaseSnapshot needs { sql.Db } fails { BackupError } {
+    let scope: sql.TxScope = sql.TxScope.In(tx_id)
+    check_required_schema(scope)?
+    let needs_migration: bool = !schema_is_current_tx(scope)?
+    let existing: Vec<str> = list_app_tables(scope)?
+    let names: Vec<str> = backup_table_names()
+    let tables: Vec<TableSnapshot> = Vec.with_capacity<TableSnapshot>(names.len())
+    for i in 0..names.len() {
+        let name: str = names.get_cloned(i) ?? ""
+        if name.len() == 0 || !str_list_has(existing.view_of(), name) { continue }
+        let statement: str = "SELECT * FROM ${quote_ident(name)} ORDER BY rowid"
+        let rows: sql.Rows = db_query(scope, statement, empty_params())?
+        tables.push(TableSnapshot { name, rows })
+    }
+    let has_sequence: bool = any_table_exists(scope, "sqlite_sequence")?
+    let sequences: Vec<SequenceSnapshot> = Vec.new<SequenceSnapshot>()
+    if has_sequence {
+        let rows: sql.Rows = db_query(scope, "SELECT name, seq FROM sqlite_sequence ORDER BY name", empty_params())?
+        for j in 0..rows.items.len() {
+            let .Some(rec) = rows.items.get_view(j) else { continue }
+            let seq_name: Option<str> = rec_text(rec, 0u64)
+            let seq_val: Option<i64> = rec_i64(rec, 1u64)
+            if seq_name is .Some(n) && seq_val is .Some(s) {
+                sequences.push(SequenceSnapshot { name: n, seq: s })
+            }
+        }
+    }
+    DatabaseSnapshot { tables, sequences, has_sequence, needs_migration }
+}
+
+priv fn read_database_snapshot(path: str) -> DatabaseSnapshot needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    let snap_opt: Option<DatabaseSnapshot> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            let tx_id: u64 = db_begin(sql.TxMode.Deferred)?
+            let snap: Option<DatabaseSnapshot> = try {
+                let value: DatabaseSnapshot = read_snapshot_in_tx(tx_id)?
+                .Some(value)
+            } catch {
+                BackupError { message: msg } => {
+                    let _ = try { db_rollback(tx_id)? } catch { _ => () }
+                    fail BackupError { message: msg.clone() }
+                },
+            }
+            let .Some(value) = snap else {
+                let _ = try { db_rollback(tx_id)? } catch { _ => () }
+                fail BackupError { message: "could not read database snapshot" }
+            }
+            db_commit(tx_id)?
+            .Some(value)
+        }
+    } catch {
+        BackupError { message: msg } => fail BackupError { message: msg.clone() },
+        _ => fail BackupError { message: "database error reading '${path}'" },
+    }
+    let .Some(snapshot) = snap_opt else {
+        fail BackupError { message: "could not read database: ${path}" }
+    }
+    snapshot
+}
+
+// ---- writing backup snapshots ----
+
+priv fn clear_target_tables(tx_id: u64) needs { sql.Db } fails { BackupError } {
+    let scope: sql.TxScope = sql.TxScope.In(tx_id)
+    let names: Vec<str> = backup_table_names()
+    let i: u64 = names.len()
+    while i > 0u64 {
+        i -= 1u64
+        let name: str = names.get_cloned(i) ?? ""
+        if name.len() == 0 { continue }
+        let _ = db_exec(scope, "DELETE FROM ${quote_ident(name)}", empty_params())?
+    }
+}
+
+priv fn write_snapshot_rows(tx_id: u64, tables: Vec<TableSnapshot>, sequences: Vec<SequenceSnapshot>, has_sequence: bool) needs { sql.Db } fails { BackupError } {
+    let scope: sql.TxScope = sql.TxScope.In(tx_id)
+    clear_target_tables(tx_id)?
+    let total: u64 = 0u64
+    for i in 0..tables.len() {
+        let .Some(tbl) = tables.get_view(i) else { continue }
+        let row_count: u64 = tbl.rows.items.len()
+        if row_count == 0u64 { continue }
+        let target_cols: Vec<str> = table_columns(scope, tbl.name.clone())?
+        let source_cols: Vec<str> = tbl.rows.columns.clone()
+        let source_indices: Vec<u64> = Vec.new<u64>()
+        let column_sql: str = "".clone()
+        for j in 0..source_cols.len() {
+            let col_name: str = source_cols.get_cloned(j) ?? ""
+            if col_name.len() > 0 && str_list_has(target_cols.view_of(), col_name) {
+                if column_sql.len() > 0 { column_sql.push(", ") }
+                column_sql.push(quote_ident(col_name))
+                source_indices.push(j)
+            }
+        }
+        if source_indices.len() == 0u64 {
+            fail BackupError { message: "cannot restore table '${tbl.name}': no compatible columns" }
+        }
+        let placeholders: str = "".clone()
+        for j in 0..source_indices.len() {
+            if j > 0u64 { placeholders.push(", ") }
+            placeholders.push("?")
+        }
+        let statement: str = "INSERT INTO ${quote_ident(tbl.name.clone())} (${column_sql}) VALUES (${placeholders})"
+        for r in 0..row_count {
+            let .Some(row) = tbl.rows.items.get_view(r) else { continue }
+            let params: Vec<sql.Val> = Vec.with_capacity<sql.Val>(source_indices.len())
+            for k in 0..source_indices.len() {
+                let idx: u64 = source_indices.get_cloned(k) ?? 0u64
+                params.push(row.vals.get_cloned(idx) ?? sql.Val.Null)
+            }
+            let _ = db_exec(scope, statement, params)?
+            total += 1u64
+        }
+    }
+    if has_sequence {
+        let _ = db_exec(scope, "DELETE FROM sqlite_sequence", empty_params())?
+        for i in 0..sequences.len() {
+            let .Some(seq) = sequences.get_view(i) else { continue }
+            let params: Vec<sql.Val> = Vec.with_capacity<sql.Val>(2u64)
+            params.push(sql.text(seq.name.clone()))
+            params.push(sql.int(seq.seq))
+            let _ = db_exec(scope, "INSERT INTO sqlite_sequence(name, seq) VALUES(?, ?)", params)?
+        }
+    }
+}
+
+priv fn populate_connection_with_snapshot(snapshot: DatabaseSnapshot) needs { sql.Db } fails { BackupError } {
+    db_init_schema()?
+    let tx_id: u64 = db_begin(sql.TxMode.Immediate)?
+    let write_res: Option<()> = try {
+        write_snapshot_rows(tx_id, snapshot.tables, snapshot.sequences, snapshot.has_sequence)?
+        .Some(())
+    } catch {
+        BackupError { message: msg } => {
+            let _ = try { db_rollback(tx_id)? } catch { _ => () }
+            fail BackupError { message: msg.clone() }
+        },
+    }
+    let _ = write_res
+    try {
+        db_commit(tx_id)?
+    } catch {
+        BackupError { message: msg } => {
+            let _ = try { db_rollback(tx_id)? } catch { _ => () }
+            fail BackupError { message: msg.clone() }
+        },
+    }
+    validate_db_connection()?
+}
+
+priv fn write_backup_file(path: str, snapshot: DatabaseSnapshot) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    let needs_migration: bool = snapshot.needs_migration
+    let result: Option<u64> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            populate_connection_with_snapshot(snapshot)?
+            if needs_migration {
+                db_init_schema()?
+                validate_db_connection()?
+            }
+            finalize_standalone_db()?
+            let rows: u64 = count_rows_in_db()?
+            .Some(rows)
+        }
+    } catch {
+        BackupError { message: msg } => fail BackupError { message: msg.clone() },
+        _ => fail BackupError { message: "database error writing backup '${path}'" },
+    }
+    let .Some(rows) = result else {
+        fail BackupError { message: "could not write backup: ${path}" }
+    }
+    rows
+}
+
+priv fn count_rows_in_db() -> u64 needs { sql.Db } fails { BackupError } {
+    let total: u64 = 0u64
+    let names: Vec<str> = backup_table_names()
+    for i in 0..names.len() {
+        let name: str = names.get_cloned(i) ?? ""
+        if name.len() == 0 || !any_table_exists(sql.TxScope.Auto, name.clone())? { continue }
+        let rows: sql.Rows = db_query(sql.TxScope.Auto, "SELECT COUNT(*) AS n FROM ${quote_ident(name)}", empty_params())?
+        if rows.items.len() == 1u64 {
+            let .Some(rec) = rows.items.get_view(0) else { continue }
+            if rec_i64(rec, 0u64) is .Some(n) && n > 0 {
+                total += n.to_u64()
+            }
+        }
+    }
+    total
+}
+
+/// Create a complete, standalone SQLite backup using a pinned read snapshot.
+/// Works while a buptime service is running and writing in WAL mode.
+pub fn backup_database(source_path: str, output_path: str, force: bool) -> BackupSummary needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { BackupError } {
+    if source_path.len() == 0 { fail BackupError { message: "source database path is required" } }
+    if output_path.len() == 0 { fail BackupError { message: "backup output path is required" } }
+    if !fs_exists(source_path)? {
+        fail BackupError { message: "source database not found: ${source_path}" }
+    }
+    let source_stat: std.sys.Stat = fs_stat(source_path)?
+    if !(source_stat.kind is std.sys.FileKind.File) {
+        fail BackupError { message: "source database is not a regular file: ${source_path}" }
+    }
+    if source_stat.len < 100u64 {
+        fail BackupError { message: "source database is empty or not a SQLite database: ${source_path}" }
+    }
+    if paths_same(source_path, output_path) {
+        fail BackupError { message: "backup output must not be the source database" }
+    }
+    if fs_exists(output_path)? {
+        let out_stat: std.sys.Stat = fs_stat(output_path)?
+        if !(out_stat.kind is std.sys.FileKind.File) {
+            fail BackupError { message: "backup output is not a regular file: ${output_path}" }
+        }
+        if !force {
+            fail BackupError { message: "backup output already exists: ${output_path} (use --force to replace)" }
+        }
+    }
+    check_sqlite_magic(source_path)?
+    fs_make_parent(output_path)?
+    let temp_path: str = unique_path(output_path, "backup.tmp")?
+    defer {
+        fs_remove_quiet(temp_path)
+        remove_db_sidecars(temp_path)
+    }
+
+    let snapshot: DatabaseSnapshot = read_database_snapshot(source_path.clone())?
+    let rows: u64 = write_backup_file(temp_path.clone(), snapshot)?
+    remove_db_sidecars(temp_path.clone())
+    if fs_exists(temp_path)? {
+        // Ensure the completed backup is a complete single-file database.
+        check_sqlite_magic(temp_path)?
+    } else {
+        fail BackupError { message: "backup temporary file disappeared: ${temp_path}" }
+    }
+    if fs_exists(output_path)? {
+        remove_db_sidecars(output_path)
+    }
+    fs_rename(temp_path, output_path.clone())?
+    remove_db_sidecars(output_path.clone())
+    let tables: u64 = backup_table_names().len()
+    BackupSummary { output_path: output_path.clone(), tables, rows }
+}
+
+// ---- validation and restore ----
+
+/// Validate a backup/database file without modifying it. Returns table and row
+/// counts after applying no migrations. Corrupt, empty or non-buptime files
+/// fail with a clear BackupError before any target database is touched.
+pub fn validate_backup_file(path: str) -> BackupValidation needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    if path.len() == 0 { fail BackupError { message: "database path is required" } }
+    if !fs_exists(path)? { fail BackupError { message: "database file not found: ${path}" } }
+    check_sqlite_magic(path)?
+    let output: Option<BackupValidation> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            validate_db_connection()?
+            let rows: u64 = count_rows_in_db()?
+            let tables: u64 = backup_table_names().len()
+            .Some(BackupValidation { tables, rows })
+        }
+    } catch {
+        BackupError { message: msg } => fail BackupError { message: msg.clone() },
+        _ => fail BackupError { message: "not a readable SQLite database: ${path}" },
+    }
+    let .Some(result) = output else {
+        fail BackupError { message: "could not validate database: ${path}" }
+    }
+    result
+}
+
+priv fn migrate_staging_library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    let result: Option<()> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            validate_db_connection()?
+            if !schema_is_current()? {
+                db_init_schema()?
+                validate_db_connection()?
+            }
+            finalize_standalone_db()?
+            .Some(())
+        }
+    } catch {
+        BackupError { message: msg } => fail BackupError { message: msg.clone() },
+        _ => fail BackupError { message: "backup failed database validation or migration" },
+    }
+    let _ = result
+}
+
+priv fn service_is_running(db_path: str) -> bool needs { std.sys.Fs } fails { BackupError } {
+    let lock_path: str = service_lock_path(db_path)
+    if !fs_exists(lock_path)? { return false }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(lock_path, .ReadWrite)?
+    } catch {
+        err => {
+            if err.kind is std.sys.IoKind.NotFound { return false }
+            fail BackupError { message: "could not inspect service lock '${lock_path}': ${std.text.show(err)}" }
+        },
+    }
+    let running: bool = try {
+        try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            false
+        } catch {
+            err => {
+                if err.kind is std.sys.IoKind.WouldBlock || err.kind is std.sys.IoKind.Denied {
+                    true
+                } else {
+                    fail err
+                }
+            },
+        }
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail BackupError { message: "could not check service lock '${lock_path}': ${std.text.show(err)}" }
+        },
+    }
+    if !running {
+        let _ = try { std.sys.Fs.lock(fd, .Unlock)? } catch { _ => () }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    running
+}
+
+priv fn checkpoint_existing_target(path: str) needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+    let result: Option<()> = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            wal_checkpoint_truncate()?
+            .Some(())
+        }
+    } catch {
+        BackupError { message: msg } => fail BackupError { message: msg.clone() },
+        _ => fail BackupError { message: "could not prepare existing target database '${path}' for replacement" },
+    }
+    let _ = result
+}
+
+/// Restore a validated backup over the target database. Refuses while a
+/// buptime service holds the database lock and refuses to overwrite a
+/// non-empty target without --force. Existing targets are checkpointed and a
+/// complete safety copy is written to <db>.pre-restore-<unix> before the
+/// atomically renamed replacement is published.
+pub fn restore_database(backup_path: str, db_path: str, force: bool) -> RestoreSummary needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { BackupError } {
+    if backup_path.len() == 0 { fail BackupError { message: "backup file path is required" } }
+    if db_path.len() == 0 { fail BackupError { message: "target database path is required" } }
+    if !fs_exists(backup_path)? {
+        fail BackupError { message: "backup file not found: ${backup_path}" }
+    }
+    let backup_stat: std.sys.Stat = fs_stat(backup_path)?
+    if !(backup_stat.kind is std.sys.FileKind.File) {
+        fail BackupError { message: "backup file is not a regular file: ${backup_path}" }
+    }
+    if paths_same(backup_path, db_path) {
+        fail BackupError { message: "backup file must not be the target database" }
+    }
+    if service_is_running(db_path.clone())? {
+        fail BackupError { message: "target database is in use by a running buptime service; stop the service before restoring" }
+    }
+
+    let target_exists: bool = fs_exists(db_path)?
+    let target_len: u64 = if target_exists { fs_stat(db_path.clone())?.len } else { 0u64 }
+    let target_nonempty: bool = target_exists && target_len > 0u64
+    if target_nonempty && !force {
+        fail BackupError { message: "target database already exists and is not empty: ${db_path} (use --force to replace; a pre-restore safety copy will be created)" }
+    }
+
+    check_sqlite_magic(backup_path.clone())?
+    fs_make_parent(db_path.clone())?
+    let staging_path: str = unique_path(db_path, "restore.tmp")?
+    defer {
+        fs_remove_quiet(staging_path)
+        remove_db_sidecars(staging_path)
+    }
+
+    // Copy the supplied backup to staging so validation/migration never touches it.
+    let _ = fs_copy(backup_path.clone(), staging_path.clone())?
+    if fs_exists("${backup_path}-wal")? {
+        let _ = fs_copy("${backup_path}-wal", "${staging_path}-wal")?
+    }
+    if fs_exists("${backup_path}-journal")? {
+        let _ = fs_copy("${backup_path}-journal", "${staging_path}-journal")?
+    }
+    check_sqlite_magic(staging_path.clone())?
+    migrate_staging_library(staging_path.clone())?
+    let validated: BackupValidation = validate_backup_file(staging_path.clone())?
+    remove_db_sidecars(staging_path.clone())
+    if !fs_exists(staging_path)? {
+        fail BackupError { message: "restored staging database disappeared: ${staging_path}" }
+    }
+
+    let safety_path: str = "".clone()
+    if target_nonempty {
+        checkpoint_existing_target(db_path.clone())?
+        let candidate: str = unique_path(db_path.clone(), "pre-restore-${now_sec()}")?
+        let safety: BackupSummary = backup_database(db_path.clone(), candidate.clone(), true)?
+        if fs_exists(candidate)? && !(safety.output_path.len() == 0) {
+            safety_path = candidate
+        } else {
+            fail BackupError { message: "could not create pre-restore safety copy for '${db_path}'" }
+        }
+    }
+
+    // The old target has been checkpointed and copied; stale sidecars must not
+    // be attached to the replacement database.
+    remove_db_sidecars(db_path.clone())
+    fs_rename(staging_path.clone(), db_path.clone())?
+    remove_db_sidecars(db_path.clone())
+    RestoreSummary {
+        db_path: db_path.clone(),
+        backup_path: backup_path.clone(),
+        safety_path,
+        rows: validated.rows,
+    }
+}
+
+/// Acquire the per-database service lock for the running server. Returns the
+/// open locked fd on success or None when another buptime instance holds it.
+pub fn acquire_service_lock(db_path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock_path: str = service_lock_path(db_path)
+    let fd: std.os.Fd = std.sys.Fs.open(lock_path, .ReadWriteCreate)?
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        err => {
+            if err.kind is std.sys.IoKind.WouldBlock || err.kind is std.sys.IoKind.Denied {
+                false
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                fail err
+            }
+        },
+    }
+    if locked {
+        .Some(fd)
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+        .None
+    }
+}
+
+pub fn run_backup(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let output_path: str = "".clone()
+    let db_path: str = "buptime.db".clone()
+    let force: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("usage: buptime backup <output.db> [--db source.db] [--force]\n\nCreates a consistent standalone SQLite backup while buptime may be running.\nBackups include secrets (notification tokens/webhooks, request headers, push tokens, password hashes and sessions); store them privately.\n") ?? ()
+            return 0
+        } else if a == "--db" && i + 1u64 < args.len() {
+            i += 1u64
+            db_path = args.get_cloned(i) ?? "buptime.db"
+        } else if a == "--force" {
+            force = true
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("backup: unknown option ${a}")
+            return 2
+        } else if output_path.len() == 0 {
+            output_path = a
+        } else {
+            std.sys.Stdio.eprintln("backup: unexpected argument ${a}")
+            return 2
+        }
+        i += 1u64
+    }
+    if output_path.len() == 0 {
+        std.sys.Stdio.eprintln("backup: output database path is required")
+        return 2
+    }
+    let result: BackupSummary = try {
+        backup_database(db_path.clone(), output_path.clone(), force)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("backup: ${err.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("backup: wrote ${result.rows} rows across ${result.tables} tables to ${result.output_path}\n") ?? ()
+    0
+}
+
+pub fn run_restore(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let backup_path: str = "".clone()
+    let db_path: str = "buptime.db".clone()
+    let force: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("usage: buptime restore <backup.db> [--db target.db] [--force]\n\nValidates the backup, migrates an older schema on a staging copy, and atomically replaces the target database.\nStop buptime first; restore refuses while the service holds the database lock. Existing non-empty targets require --force and receive an automatic <target>.pre-restore-<unix> safety copy.\n") ?? ()
+            return 0
+        } else if a == "--db" && i + 1u64 < args.len() {
+            i += 1u64
+            db_path = args.get_cloned(i) ?? "buptime.db"
+        } else if a == "--force" {
+            force = true
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("restore: unknown option ${a}")
+            return 2
+        } else if backup_path.len() == 0 {
+            backup_path = a
+        } else {
+            std.sys.Stdio.eprintln("restore: unexpected argument ${a}")
+            return 2
+        }
+        i += 1u64
+    }
+    if backup_path.len() == 0 {
+        std.sys.Stdio.eprintln("restore: backup file path is required")
+        return 2
+    }
+    let result: RestoreSummary = try {
+        restore_database(backup_path.clone(), db_path.clone(), force)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("restore: ${err.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("restore: restored ${result.rows} rows from ${result.backup_path} into ${result.db_path}\n") ?? ()
+    if result.safety_path.len() > 0 {
+        std.sys.Stdio.write_out("restore: pre-restore safety copy: ${result.safety_path}\n") ?? ()
+    }
+    0
+}

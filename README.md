@@ -18,10 +18,11 @@ One native binary serves a JSON API, a dark blood-themed installable PWA dashboa
 - **PWA**: installable manifest, versioned service worker app-shell cache with network-first updates and offline shell fallback (never caches API responses), icons, apple-touch-icon, standalone display, URL-driven views/modals for native back/forward/reload behavior, and a reduced-motion-aware liquid background.
 - **Latency percentiles & analytics**: exact p50/p90/p95/p99 from retained completed heartbeats with null/unknown missing-data behavior, plus failure/pending rates, outage/downtime summaries and slowest checks in the API and monitor detail UI.
 - **Uptime Kuma import**: CLI imports monitors and up to the last N days of heartbeats (default 14) from a Kuma SQLite database without needing Kuma to be running.
+- **Backup and restore**: `buptime backup` captures a consistent logical snapshot of every application table (including IDs/sequences, monitors, history/rollups, incidents, settings, channels and secrets) into one standalone SQLite database while the service is running and writing in WAL mode. `buptime restore` validates the backup before touching the target, migrates older schemas on a staging copy, requires `--force` for non-empty targets, writes a complete pre-restore safety copy, refuses while a buptime service holds the database lock, cleans stale WAL/SHM sidecars and atomically swaps the restored database into place.
 
 ## Upgrading to 0.4.0
 
-Back up the SQLite database using the SQLite backup command or copy it with the service stopped, including any WAL file. Upgrade the binary and UI together. Startup preserves 0.3 incidents and acknowledgements, adds incident details, maintenance windows and alert rules, and seeds missing incidents for monitors already down. Earlier databases also gain daily totals from retained hourly history. For push monitors, startup automatically adds `push_grace_sec` (default `60`), `push_token` (default empty), and `push_last_heartbeat_at` (default `0`) columns with `ALTER TABLE` additions plus a partial unique index on non-empty push tokens; existing monitors keep working unchanged. Certificate monitoring similarly adds `cert_not_after` (default `0`, meaning unavailable), `cert_warn_days` (default `14`), and `cert_alert_state` (default empty) to `monitors`; existing links/routes keep working and new HTTPS probes begin populating expiry data automatically. Pruned data cannot be reconstructed.
+Before upgrading, create a standalone backup with `./buptime backup buptime-before-upgrade.db --db buptime.db`. The backup is safe while buptime is running and writing in WAL mode. Upgrade the binary and UI together. If you need to roll back an upgraded database, stop buptime and run `./buptime restore buptime-before-upgrade.db --db buptime.db --force`; restore validates the file on a staging copy, migrates older schemas when needed, writes a pre-restore safety copy and atomically replaces the database. Startup preserves 0.3 incidents and acknowledgements, adds incident details, maintenance windows and alert rules, and seeds missing incidents for monitors already down. Earlier databases also gain daily totals from retained hourly history. For push monitors, startup automatically adds `push_grace_sec` (default `60`), `push_token` (default empty), and `push_last_heartbeat_at` (default `0`) columns with `ALTER TABLE` additions plus a partial unique index on non-empty push tokens; existing monitors keep working unchanged. Certificate monitoring similarly adds `cert_not_after` (default `0`, meaning unavailable), `cert_warn_days` (default `14`), and `cert_alert_state` (default empty) to `monitors`; existing links/routes keep working and new HTTPS probes begin populating expiry data automatically. Pruned data cannot be reconstructed.
 
 - **Dashboard** supports search, status filters, sorting, duplication, compact lists, cards and wallboards. Select monitors to pause, resume or associate a channel. Changes refresh every ten seconds. Percentages and 24 clock-hour strips refresh every minute. The newest hour is on the right. Tall red marks indicate failures, green marks indicate successful checks, and short grey marks indicate missing data. Enable low effects in Settings to reduce animation and blur.
 - **Incidents** shows up to 100 outages, with first failure, failed check count and delivery history. Notes and resolution stay private. Public updates appear on status pages that include the monitor. Recovery requires a confirmed up result.
@@ -98,6 +99,62 @@ Environment variables:
 - `BUPTIME_ADMIN_PASSWORD` — admin password (takes precedence over the stored password).
 - `BUPTIME_RETENTION_DAYS` — initial retention days when `--retention-days` is not passed (default 14). Retention can also be changed from Settings in the UI.
 
+### CLI commands
+
+| Command | Meaning |
+| --- | --- |
+| `buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]` | import monitors/heartbeats from Uptime Kuma |
+| `buptime backup <output.db> [--db source.db] [--force]` | write a consistent standalone SQLite backup (works while running) |
+| `buptime restore <backup.db> [--db target.db] [--force]` | validate/migrate a backup and atomically replace the target database |
+| `buptime --help` / `buptime <command> --help` | usage for the server and each command |
+
+## Backup, restore and upgrades
+
+### Backup
+
+```sh
+./buptime backup buptime-backup.db --db buptime.db
+# Replace an existing backup file explicitly:
+./buptime backup /backups/buptime-$(date +%Y%m%d).db --db buptime.db --force
+```
+
+- `backup` can run while the buptime server and scheduler are active and writing in SQLite WAL mode. It opens a pinned deferred read transaction, reads a consistent point-in-time snapshot of every application table (`settings`, `sessions`, `monitors`, `monitor_group_members`, `heartbeats`, `notification_channels`, `monitor_notifications`, `notification_events`, `notification_outbox`, `maintenance_windows`, `status_pages`, `status_page_monitors`, `heartbeat_rollups`, `daily_availability`, `alert_silences`, `incidents`, `monitor_policies`, `monitor_alert_state`, and `incident_escalations`), and preserves `sqlite_sequence` values so AUTOINCREMENT IDs do not collide after restore.
+- The backup is written to a unique temporary file beside the output, initialized with the current schema, indexes and triggers (migrating/backfilling if the source is an older schema), validated with `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, checkpointed and finalized in rollback-journal mode as a single complete SQLite file (no `-wal`/`-shm` sidecar is required). The finished file is atomically renamed into place; an existing output path requires `--force`. Any failure removes only temporary files and leaves the existing output untouched.
+- `backup` holds the snapshot in memory while writing (see Known limitations), and `--db` defaults to `buptime.db`.
+
+### Restore
+
+```sh
+# Stop buptime first; restore refuses while the service holds <target>.lock.
+sudo systemctl stop buptime
+./buptime restore buptime-backup.db --db buptime.db --force
+sudo systemctl start buptime
+```
+
+- Restore validates the supplied file before touching the target database: file exists and is a regular, non-empty SQLite file; required buptime tables/columns are present; `PRAGMA integrity_check` is `ok`; and `PRAGMA foreign_key_check` reports no violations. Missing, non-SQLite, corrupt or non-buptime files fail with a clear error and leave the target unchanged.
+- Validation and schema migration run on a temporary staging copy in the target directory, never on the supplied backup. Older backups gain missing tables, columns, indexes and triggers via the normal startup migrations (`init_schema`), including backfills of hourly rollups, daily availability and missing incidents from retained data. Current-schema backups skip backfills so every table, row and sequence value round-trips exactly.
+- A running buptime service holds an advisory exclusive lock on `<db>.lock`; restore checks that lock and refuses while it is held. Stop the service before restoring (and note an older/foreign process not holding this lock is not detected; always stop buptime first).
+- Restoring over an existing non-empty target requires explicit `--force`; without it restore fails safely and changes nothing. With `--force`, the existing target is checkpointed, a complete standalone safety copy is written beside it as `<db>.pre-restore-<unix>` (a numeric suffix is added if that path exists), stale target `-wal`/`-shm`/`-journal` sidecars are removed, and the validated staging database is atomically renamed over the target. Any failure before the final rename leaves the existing target intact and keeps the safety copy.
+- Restore replaces the entire database; it does not merge rows or selectively import. Restored backups keep all secrets intact in storage; notification channel redaction and public-status omission still happen only when serializing API responses.
+- A successful restore prints the row count and safety-copy path. The safety copy is itself a complete buptime backup and can be restored the same way. Restore never modifies the backup file passed to it.
+
+### Secrets and backup handling
+
+Backups and pre-restore safety copies are **sensitive** and contain raw SQLite data, including everything shown masked in the UI/API:
+
+- notification channel configs with Discord webhook URLs, ntfy tokens/passwords, generic webhook URLs and custom headers (including authorization/token/cookie/API-key headers);
+- HTTPS monitor request headers (for example `Authorization` and `Host` overrides) and push monitor tokens/heartbeat URLs;
+- the admin password salt and hash in `settings`, active session token hashes in `sessions`;
+- private incident notes, resolutions, silences and maintenance details, plus delivery errors/outbox payloads and status page settings.
+
+The `••••••••` masking in `/api/notifications` and omission from public status endpoints only apply at API display time; the database, backups and safety copies store the real values so alerts and restored admin pages keep working. Restrict backup files and their directory permissions (for example `chmod 600`/`umask 077`), store them encrypted or on access-controlled media, avoid attaching them to tickets/chat, and delete old safety copies deliberately. Never serve the SQLite file or backups from the web root.
+
+### Upgrading from earlier versions
+
+1. Run `./buptime backup buptime-before-upgrade.db --db buptime.db` (online or stopped).
+2. Replace the binary and `ui/` together, then start buptime; startup applies additive `ALTER TABLE`/table/trigger migrations and backfills as described in the release notes above.
+3. To roll back, stop buptime and run `./buptime restore buptime-before-upgrade.db --db buptime.db --force`. If you restore a backup made by an older schema directly, restore migrates a staging copy before swapping it in.
+
 ## Docker
 
 Prebuilt `linux/amd64` images are published to GitHub Container Registry:
@@ -132,13 +189,38 @@ The compose file uses the named volume `buptime-data` for `/data`, publishes por
 ### Container notes
 
 - **Environment**: `BUPTIME_ADMIN_PASSWORD` (admin password; first-run setup is also supported), `BUPTIME_RETENTION_DAYS` (default `14`).
-- **Volume**: `/data` holds `buptime.db` (SQLite WAL database). Mount a volume there to persist monitors, heartbeats, sessions, notifications, and status pages.
+- **Volume**: `/data` holds `buptime.db` (SQLite WAL database) and the running service lock `buptime.db.lock`; backups and `<db>.pre-restore-<unix>` safety copies are also written wherever you point the CLI. Mount a volume there to persist monitors, heartbeats, sessions, notifications, status pages, and settings.
 - **Flags**: the default command is `--host 0.0.0.0 --port 8080 --db /data/buptime.db --ui-dir /app/ui`; pass extra flags after the image name to override.
 - **DNS**: with a blank `dns_server`, DNS monitors read the container's `/etc/resolv.conf`. `/etc/hosts` and `/etc/resolv.conf` are provided by Docker at runtime; the image includes glibc's `libnss_dns`/`libnss_files` modules and `/etc/nsswitch.conf`.
 - **HTTPS**: the image includes the Ubuntu CA bundle at `/etc/ssl/certs/ca-certificates.crt` (with `/etc/ssl/cert.pem` and `/etc/ssl/ca-bundle.pem` symlinks), so HTTPS monitors validate public certificates.
 - **ICMP ping**: the scratch image has no `/bin/ping`. Native raw IPv4 ICMP needs `CAP_NET_RAW`; run with `--cap-add=NET_RAW` (or compose `cap_add: [NET_RAW]`). The non-root entrypoint carries `cap_net_raw+p` and promotes it to an ambient capability when the runtime's bounding set allows it. Docker includes `NET_RAW` by default, and compose adds it explicitly. If all capabilities are dropped (for example `--cap-drop=ALL` without re-adding `--cap-add=NET_RAW`), the container still starts but ping monitors fail with `ping unavailable` (on images with an iputils `/bin/ping` present this surfaces as `permission denied`).
 - **Platform**: currently published as `linux/amd64` only.
 - **Build locally**: `docker build -t buptime:local .` installs the pinned official Blood 0.0.22 toolchain (SHA-256 verified) in an Ubuntu 24.04 builder, builds with `BLOOD_CPU=generic` and `--release --opt z --lto full`, then copies only the runtime files into `scratch`. The official builder toolchain needs an AVX2-capable host (Haswell/Zen or newer); the output binary is generic. The build needs network access to GitHub for the toolchain and locked Blood dependencies.
+
+### Docker backup and restore
+
+The `scratch` image has no shell, but the entrypoint forwards arguments to `buptime`, so run a one-off container from the same image against the same `/data` volume. Ensure the host backup directory is writable by container UID `65532` (or copy through a writable named volume). A backup may run while the service container is live:
+
+```sh
+mkdir -p backups
+# Online consistent backup from a one-off container sharing the volume:
+docker run --rm \
+  -v buptime-data:/data \
+  -v "$PWD/backups:/backup" \
+  ghcr.io/benmch/buptime:0.4.0 \
+  backup /backup/buptime-backup.db --db /data/buptime.db
+
+# Restore: stop the running service first. restore refuses while it holds /data/buptime.db.lock.
+docker compose stop buptime
+docker run --rm \
+  -v buptime-data:/data \
+  -v "$PWD/backups:/backup" \
+  ghcr.io/benmch/buptime:0.4.0 \
+  restore /backup/buptime-backup.db --db /data/buptime.db --force
+docker compose start buptime
+```
+
+Treat the mounted backup directory as sensitive: backups contain raw channel/webhook secrets, push tokens, request headers, session hashes and the admin password hash. For Compose deployments, `docker compose stop buptime`/`start buptime` (or the container name `buptime`) stops and restarts the service around restore.
 
 ## CI and releases
 
@@ -360,12 +442,14 @@ notify.blood          channel config validation/redaction and Discord/ntfy/webho
 scheduler.blood       jittered scheduler with bounded background probe worker pool, retry/state transitions, group/push evaluation, retention pruning
 api.blood             API router, auth enforcement, push endpoint, static file serving
 import_kuma.blood     Uptime Kuma schema-tolerant importer
+backup.blood          logical WAL-safe backup, validation, migration and atomic restore, service lock
 tests.blood           Blood unit tests (mapping, import, migration/stats/pruning, masking, jitter, ping/DNS/ICMP parsing, local probes, request header validation/persistence, wire Host override, group aggregation/cycles/persistence/propagation/ordering/alerts)
 push_tests.blood      Blood tests for push tokens, grace boundaries, retries/incidents/alerts, recovery, rejection, secret omission and migration/defaults
 stats_tests.blood     Blood integration tests for rollups, pruning, history buckets and stats edge cases
 analytics_tests.blood Blood tests for percentile accuracy, missing data, analytics ranges, multi-monitor batches and large-history performance
 header_tls_tests.blood trusted HTTPS Host-override test using a process-local TLS root fixture and >16 KiB headers (also verifies certificate expiry collection)
 cert_tests.blood      Blood tests for certificate expiry pure helpers, valid/near-expiry/expired/unreachable local TLS fixtures, alert dedup/re-alert after renewal, on_down routing, config/migration defaults and public/admin secret safety
+backup_tests.blood    Blood tests for full-table backup/restore round trips, WAL/open-connection snapshots, sequence/secret preservation, validation failures, safety copies, lock refusal and older-schema migration
 ui/                   PWA HTML/CSS/JS, manifest, service worker, icons
 deploy/               sample systemd unit and container entrypoint.c
 Dockerfile            multi-stage Ubuntu 24.04 builder -> scratch runtime
@@ -408,6 +492,7 @@ Verification during development used local mock HTTP services, loopback ping, th
 10. Populate a monitor with mixed up/down/pending heartbeats and incidents; verify `/api/monitors/:id/stats?range=24h` and `/api/monitors/:id` return percentiles (`null` when no retained completed checks), failure/pending rates, outage/downtime summaries and slowest checks; verify public status includes safe extended stats only, and monitor detail renders the analytics tiles and slowest-check table.
 11. Create a `push` monitor; verify the admin response and detail page expose `push_url`/token with copy and regenerate affordances, `/api/public/status/<slug>` omits all push token/URL fields, `POST /api/push/<token>` accepts heartbeats without a session cookie and rejects missing/unknown/disabled tokens with generic 401s, on-time heartbeats stay up, missed deadlines honour `interval_sec + push_grace_sec` and `retries`, incidents/alerts fire once per outage, and a late heartbeat recovers and closes the incident.
 12. Create HTTPS monitors against process-local trusted TLS fixtures with valid, near-expiry (inside `cert_warn_days`), expired and unreachable endpoints; verify the admin API/detail show `cert_not_after`, computed state/days and warning configuration, expired endpoints report their expiry while failing with `TLS error: certificate expired`, unreachable checks retain the last known expiry, warnings/expiry enqueue once through `on_down` channels and re-alert after renewal beyond threshold, public status exposes only safe `cert_expiry_state`/`cert_days_remaining`, and old databases migrate with `cert_warn_days = 14`.
+13. Run `buptime backup` against a live server database while the scheduler is writing; verify the backup is a single standalone SQLite file with current schema/triggers, passes integrity/foreign-key checks and restores every table (monitors/groups/push tokens, heartbeats/rollups/daily history, incidents/acknowledgements/updates, channels/secrets masked only by the API, settings/admin hash, sessions, status pages, policies/silences/maintenance/outbox and AUTOINCREMENT sequences). Verify restore refuses while a buptime service lock is held and for corrupt/non-buptime/older-schema files without touching the target, requires `--force` for non-empty targets, creates `<db>.pre-restore-<unix>` safety copies, migrates older backups on staging copies and cleans stale `-wal`/`-shm` files.
 
 ## Known limitations & next steps
 
@@ -417,13 +502,12 @@ Verification during development used local mock HTTP services, loopback ping, th
 - Single admin user and in-DB sessions; no multi-user RBAC or password change endpoint (set a new password via `BUPTIME_ADMIN_PASSWORD` or remove the DB hash). Push monitor tokens are stored in plaintext in SQLite so the admin UI can show/copy the heartbeat URL after reloads; protect the admin login and database, use HTTPS for push endpoints, and rotate tokens (`POST /api/monitors/:id/push/rotate`) if exposed.
 - Hourly heartbeat rollups accelerate dashboard and public-status stats, with separate daily availability archives. Raw heartbeats are kept for the retention window (default 14 days) and older rows are deleted. Exact latency percentiles therefore cover only retained raw completed checks (`latency_samples` reports the sample count and null percentiles mean no retained completed samples); count/average/min/max stats and daily availability still cover pruned data through rollups. Outage/downtime analytics rely on persisted incidents, so imported or synthetic heartbeats without incident rows do not contribute outages. Uptime Kuma import does not import notifications/status pages and may duplicate heartbeats on repeated runs.
 - Exhausted deliveries are marked failed. Settings shows their count, and Notifications offers manual retry while the monitor and channel remain available.
-- No CSV/JSON export endpoint (the SQLite DB is directly portable).
+- There is no CSV/JSON export endpoint or HTTP backup trigger; use the CLI `buptime backup`/`buptime restore` workflows. Backups are standalone SQLite files produced by a logical snapshot, not a raw copy of a live database/WAL pair; a raw file copy is only safe with the service stopped and WAL checkpointed, so prefer `buptime backup`. Restore replaces the whole database (not a per-row merge), requires the service stopped, and refuses only when the current buptime service lock (`<db>.lock`) is held. Backup/restore materialize table rows in memory, so very large databases need corresponding RAM, and automatic pre-restore safety copies accumulate in the database directory until removed. Backups contain raw secrets as listed above and must be protected accordingly.
 
 ## Roadmap
 
-The v0.4.0 release completes the original performance, dashboard and incident-management phases, and latency percentiles plus richer monitoring analytics are now included. Push monitors and certificate-expiration monitoring are also implemented; planned operational work remains for a later release.
+The v0.4.0 release completes the original performance, dashboard and incident-management phases, and latency percentiles plus richer monitoring analytics are now included. Push monitors, certificate-expiration monitoring, and backup/restore workflows are also implemented; planned operational work remains for a later release.
 
-- Backup and restore workflows. Back up the SQLite database before upgrades in the meantime.
 - Distributed agents for checks from multiple locations.
 
 Scope and release timing for these items are not yet fixed.

@@ -1,0 +1,780 @@
+namespace buptime
+
+priv fn bt_input(name: str, kind: str, target: str) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 2000i64,
+        retries: 0i64,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        push_grace_sec: 60i64,
+        push_token: "".clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+    }
+}
+
+priv fn bt_val_str(v: sql.Val) -> str {
+    match v {
+        sql.Val.Null => "null".clone(),
+        sql.Val.Bool(b) => "bool:${b}",
+        sql.Val.Int(i) => "int:${i}",
+        sql.Val.Real(f) => "real:${f}",
+        sql.Val.Text(s) => "text:${s}",
+        sql.Val.Bytes(b) => "bytes:${b.len()}",
+        sql.Val.Ext { .. } => "ext".clone(),
+    }
+}
+
+priv fn bt_rows_dump(rows: sql.Rows) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..rows.items.len() {
+        let .Some(rec) = rows.items.get_view(i) else { continue }
+        let line: str = "row"
+        for j in 0..rec.vals.len() {
+            line.push("|")
+            line.push(bt_val_str(rec.vals.get_cloned(j) ?? sql.Val.Null))
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Deterministic dump of application schema, table rows and sequences used to
+/// assert exact round-trip parity between source, backup and restored databases.
+priv fn bt_dump_db(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        let out: Vec<str> = Vec.new<str>()
+        let schema_q: str = "SELECT type, name, COALESCE(sql, '') AS sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        let schema_out: sql.BatchOut = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, schema_q, [], 0u64)?
+        let .Rows { rows: schema_rows } = schema_out else { fail sql.Error.Internal }
+        for i in 0..schema_rows.items.len() {
+            let .Some(rec) = schema_rows.items.get_view(i) else { continue }
+            let cells: str = "schema"
+            for j in 0..rec.vals.len() {
+                cells.push("|")
+                cells.push(bt_val_str(rec.vals.get_cloned(j) ?? sql.Val.Null))
+            }
+            out.push(cells)
+        }
+        let tables: Vec<str> = backup_table_names()
+        for i in 0..tables.len() {
+            let table: str = tables.get_cloned(i) ?? ""
+            if table.len() == 0 { continue }
+            let q: str = "SELECT * FROM ${table} ORDER BY rowid"
+            let table_out: sql.BatchOut = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, q, [], 0u64)?
+            let .Rows { rows } = table_out else { fail sql.Error.Internal }
+            let header: str = "table|${table}|cols"
+            for j in 0..rows.columns.len() {
+                header.push("|")
+                header.push(rows.columns.get_cloned(j) ?? "")
+            }
+            out.push(header)
+            let row_lines: Vec<str> = bt_rows_dump(rows)
+            for j in 0..row_lines.len() {
+                let line: str = row_lines.get_cloned(j) ?? ""
+                out.push(line)
+            }
+        }
+        let seq_out: sql.BatchOut = sql.Db.run(
+            sql.TxScope.Auto,
+            sql.BatchKind.Query,
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+            [],
+            0u64,
+        )?
+        let .Rows { rows: seq_rows } = seq_out else { fail sql.Error.Internal }
+        for i in 0..seq_rows.items.len() {
+            let .Some(rec) = seq_rows.items.get_view(i) else { continue }
+            let line: str = "sequence"
+            for j in 0..rec.vals.len() {
+                line.push("|")
+                line.push(bt_val_str(rec.vals.get_cloned(j) ?? sql.Val.Null))
+            }
+            out.push(line)
+        }
+        out
+    }
+}
+
+priv fn bt_seed_open(now: i64) needs { sql.Db } fails { sql.Error } {
+    init_schema()?
+    set_setting("admin_salt", "restore-salt-123")?
+    set_setting("admin_hash", hash_password("backup-admin-password", "restore-salt-123"))?
+    set_setting("retention_days", "21")?
+    create_session("session-hash-secret", now + 86_400i64 * 30i64)?
+
+    let http_in: MonitorInput = bt_input("HTTP Secret", "https", "https://api.example.test/health")
+    http_in.interval_sec = 30i64
+    http_in.timeout_ms = 2500i64
+    http_in.retries = 2i64
+    http_in.method = "POST".clone()
+    http_in.expected_status = 204i64
+    http_in.keyword = "healthy".clone()
+    http_in.headers = "[{\"name\":\"Authorization\",\"value\":\"Bearer monitor-header-secret\"},{\"name\":\"Host\",\"value\":\"virtual.example.test\"}]".clone()
+    http_in.notes = "private monitor note".clone()
+    http_in.cert_warn_days = 9i64
+    let m1: MonitorRow = insert_monitor(http_in, now - 1000i64, now + 10i64)?
+    update_monitor_state(m1.id, "down", 12.5, now - 100i64, 3i64, now + 20i64)?
+    let _ = sql.exec(
+        "UPDATE monitors SET cert_not_after=?, cert_alert_state=?, revision=?, check_requested_at=?, last_latency_ms=? WHERE id=?",
+        [
+            sql.int(now + 9i64 * 86_400i64),
+            sql.text("warning"),
+            sql.int(7i64),
+            sql.int(now - 50i64),
+            sql.real(12.5),
+            sql.int(m1.id),
+        ],
+    )?
+
+    let push_in: MonitorInput = bt_input("Push Job", "push", "")
+    push_in.interval_sec = 300i64
+    push_in.timeout_ms = 1000i64
+    push_in.retries = 1i64
+    push_in.push_grace_sec = 75i64
+    push_in.push_token = "push-token-secret-abc123".clone()
+    push_in.notes = "push private note".clone()
+    let m2: MonitorRow = insert_monitor(push_in, now - 2000i64, now + 375i64)?
+    let _ = sql.exec("UPDATE monitors SET push_last_heartbeat_at=? WHERE id=?", [sql.int(now - 10i64), sql.int(m2.id)])?
+
+    let group_in: MonitorInput = bt_input("Dependency Group", "group", "")
+    group_in.interval_sec = 45i64
+    group_in.member_ids.push(m1.id)
+    group_in.member_ids.push(m2.id)
+    let m3: MonitorRow = insert_monitor(group_in, now - 1500i64, now + 30i64)?
+    update_monitor_state(m3.id, "down", 99.25, now - 90i64, 1i64, now + 30i64)?
+
+    let ch1: ChannelRow = insert_channel(
+        "Webhook Secret",
+        "webhook",
+        "{\"url\":\"https://hooks.example.test/secret?token=webhook-secret-token\",\"method\":\"POST\",\"headers\":{\"Authorization\":\"Bearer webhook-header-secret\",\"X-Custom\":\"plain\"},\"body_template\":\"event {{event}}\"}",
+        true,
+        now - 500i64,
+    )?
+    let ch2: ChannelRow = insert_channel(
+        "Ntfy Secret",
+        "ntfy",
+        "{\"server_url\":\"https://ntfy.example.test\",\"topic\":\"alerts-topic\",\"token\":\"ntfy-secret-token\",\"username\":\"ntfy-user\",\"password\":\"ntfy-password-secret\"}",
+        true,
+        now - 500i64,
+    )?
+    let links: Vec<MonitorChannelRow> = Vec.new<MonitorChannelRow>()
+    links.push(MonitorChannelRow { monitor_id: m1.id, channel_id: ch1.id, on_down: 1i64, on_up: 1i64 })
+    links.push(MonitorChannelRow { monitor_id: m1.id, channel_id: ch2.id, on_down: 1i64, on_up: 0i64 })
+    set_monitor_channels(m1.id, links)?
+
+    insert_notification_event(ch1.id, m1.id, "down", false, "connection refused", now - 80i64)?
+    insert_notification_event(ch1.id, m1.id, "down", true, "", now - 70i64)?
+    let _ = enqueue_notification_outbox_row_keyed(
+        "dedup-secret-key-1",
+        ch1.id,
+        m1.id,
+        "down",
+        "HTTP Secret",
+        "down",
+        "probe failed with private detail",
+        12.5,
+        now - 60i64,
+    )?
+    let _ = sql.exec(
+        "UPDATE notification_outbox SET attempts=2, max_attempts=5, next_attempt_at=?, state='in_flight', lease_until=?, lease_token=9, last_error='temporary failure', updated_at=? WHERE dedup_key=?",
+        [sql.int(now + 30i64), sql.int(now + 120i64), sql.int(now - 55i64), sql.text("dedup-secret-key-1")],
+    )?
+
+    save_maintenance(m1.id, now - 50i64, now + 3600i64, "planned maintenance")?
+    save_silence(m1.id, now - 500i64, now + 500i64)?
+
+    let _ = insert_heartbeat(m1.id, now - 7200i64, "up", 21.5, 200i64, "ok")?
+    let _ = insert_heartbeat(m1.id, now - 3600i64, "down", 500.25, 503i64, "service unavailable")?
+    let _ = insert_heartbeat(m1.id, now - 3595i64, "pending", 0.0, 0i64, "retrying")?
+    let _ = insert_heartbeat(m1.id, now - 100i64, "down", 15.0, 500i64, "failed")?
+    let _ = insert_heartbeat(m2.id, now - 300i64, "up", 0.0, 0i64, "heartbeat received")?
+    let _ = insert_heartbeat(m3.id, now - 90i64, "down", 99.25, 0i64, "member down: HTTP Secret")?
+    // Keep the open incident consistent with what init_incidents() produces on restart.
+    let _ = sql.exec(
+        "UPDATE incidents SET first_failure_at=started_at, failed_checks=1, failure_reason='member down: HTTP Secret' WHERE monitor_id=? AND ended_at=0 AND first_failure_at=0",
+        [sql.int(m3.id)],
+    )?
+
+    let open_incident: i64 = sql.scalar<i64>(
+        "SELECT id FROM incidents WHERE monitor_id=? AND ended_at=0",
+        [sql.int(m1.id)],
+    )?
+    let _ = sql.exec(
+        "UPDATE incidents SET first_failure_at=?, failure_reason=?, failed_checks=?, notes=?, resolution=?, public_update=?, acknowledged_at=?, updated_at=? WHERE id=?",
+        [
+            sql.int(now - 120i64),
+            sql.text("service unavailable"),
+            sql.int(4i64),
+            sql.text("private incident notes"),
+            sql.text("restarted dependency"),
+            sql.text("We are investigating a service outage."),
+            sql.int(now - 40i64),
+            sql.int(now - 30i64),
+            sql.int(open_incident),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO incidents(monitor_id,started_at,ended_at,acknowledged_at,first_failure_at,failure_reason,failed_checks,notes,resolution,public_update,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            sql.int(m2.id),
+            sql.int(now - 5000i64),
+            sql.int(now - 4000i64),
+            sql.int(now - 4500i64),
+            sql.int(now - 5100i64),
+            sql.text("missed heartbeat"),
+            sql.int(6i64),
+            sql.text("closed incident note"),
+            sql.text("job resumed"),
+            sql.text("Recovered after heartbeat."),
+            sql.int(now - 3990i64),
+        ],
+    )?
+
+    save_policy(m1.id, 0i64, ch1.id, 120i64, 60i64)?
+    save_policy(m2.id, m1.id, 0i64, 0i64, 0i64)?
+    let _ = sql.exec(
+        "INSERT INTO monitor_alert_state(monitor_id,last_down_alert_at,suppressed_count,suppressed_since,last_transition_ts,last_transition_event) VALUES(?,?,?,?,?,?)",
+        [
+            sql.int(m1.id),
+            sql.int(now - 500i64),
+            sql.int(2i64),
+            sql.int(now - 400i64),
+            sql.int(now - 100i64),
+            sql.text("down"),
+        ],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO incident_escalations(incident_id,monitor_id,channel_id,escalated_at) VALUES(?,?,?,?)",
+        [sql.int(open_incident), sql.int(m1.id), sql.int(ch2.id), sql.int(now - 20i64)],
+    )?
+
+    let page: StatusPageRow = insert_status_page(
+        "status-secret",
+        "Secret Status Page",
+        "Service descriptions",
+        "https://assets.example.test/logo.png",
+        "#a71d2a",
+        true,
+        now - 1000i64,
+    )?
+    let page_monitors: Vec<i64> = Vec.new<i64>()
+    page_monitors.push(m2.id)
+    page_monitors.push(m1.id)
+    page_monitors.push(m3.id)
+    set_status_page_monitors(page.id, page_monitors)?
+
+    // Leave gaps above the highest live row in several AUTOINCREMENT sequences.
+    let temp_ch: ChannelRow = insert_channel("Temporary", "webhook", "{}", false, now - 900i64)?
+    let _ = delete_channel(temp_ch.id)?
+    let temp_page: StatusPageRow = insert_status_page("temp-page", "Temp", "", "", "#000000", false, now - 900i64)?
+    let _ = delete_status_page(temp_page.id)?
+    let temp_monitor: MonitorRow = insert_monitor(bt_input("Temporary Monitor", "http", "http://temp.example.test/"), now - 900i64, now + 1i64)?
+    let _ = delete_monitor(temp_monitor.id)?
+}
+
+priv fn bt_seed_full_db(path: str, now: i64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        bt_seed_open(now)?
+    }
+}
+
+priv fn bt_assert_dump(label: str, got: Vec<str>, want: Vec<str>) needs { std.test.Asserts } {
+    if got.len() != want.len() {
+        let detail: str = "${label}: dump lengths differ got=${got.len()} want=${want.len()}"
+        let n: u64 = if got.len() < want.len() { got.len() } else { want.len() }
+        for i in 0..n {
+            let g: str = got.get_cloned(i) ?? ""
+            let w: str = want.get_cloned(i) ?? ""
+            if g != w {
+                detail.push(" | first diff at ${i}: got=[${g}] want=[${w}]")
+                break
+            }
+        }
+        std.test.fail_msg(detail)
+    }
+    for i in 0..want.len() {
+        let g: str = got.get_cloned(i) ?? ""
+        let w: str = want.get_cloned(i) ?? ""
+        if g != w {
+            std.test.fail_msg("${label}: dump differs at ${i}: got=[${g}] want=[${w}]")
+        }
+    }
+}
+
+priv fn bt_backup_error(source: str, output: str, force: bool) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    try {
+        let _ = backup_database(source, output, force)?
+        "".clone()
+    } catch {
+        BackupError { message } => message.clone(),
+    }
+}
+
+priv fn bt_restore_error(backup: str, target: str, force: bool) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    try {
+        let _ = restore_database(backup, target, force)?
+        "".clone()
+    } catch {
+        BackupError { message } => message.clone(),
+    }
+}
+
+test "backup and restore round-trip every app table, sequences and secrets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("buptime-backup-full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let source: str = std.path.join(dir, "source.db")
+        let backup: str = std.path.join(dir, "backup.db")
+        let target: str = std.path.join(dir, "target.db")
+        let now: i64 = 1_800_000_000i64
+        bt_seed_full_db(source.clone(), now)?
+
+        let expected: Vec<str> = bt_dump_db(source.clone())?
+        let sum: BackupSummary = backup_database(source.clone(), backup.clone(), false)?
+        assert sum.tables == backup_table_names().len()
+        assert sum.rows > 20u64
+        assert !(try { std.sys.Fs.exists("${backup}-wal")? } catch { _ => false })
+        assert !(try { std.sys.Fs.exists("${backup}-shm")? } catch { _ => false })
+        assert bt_dump_db(backup.clone())? == expected
+
+        let valid: BackupValidation = validate_backup_file(backup.clone())?
+        assert valid.tables == backup_table_names().len()
+        assert valid.rows == sum.rows
+
+        // Unmatched output is refused unless --force is passed.
+        assert std.text.contains(bt_backup_error(source.clone(), backup.clone(), false), "already exists")
+        let replaced: BackupSummary = backup_database(source.clone(), backup.clone(), true)?
+        assert replaced.rows == sum.rows
+
+        let restored: RestoreSummary = restore_database(backup.clone(), target.clone(), false)?
+        assert restored.safety_path.len() == 0u64
+        assert restored.rows == sum.rows
+        assert !(try { std.sys.Fs.exists("${target}-wal")? } catch { _ => false })
+        assert !(try { std.sys.Fs.exists("${target}-shm")? } catch { _ => false })
+        bt_assert_dump("restored-target", bt_dump_db(target.clone())?, expected.clone())
+
+        provide { sql.sqlite.Open(target.clone(), .{}) } {
+            assert check_password("backup-admin-password", .None)?
+            assert !check_password("wrong-password", .None)?
+            assert session_valid("session-hash-secret", now - 1i64)?
+
+            let channels: Vec<ChannelRow> = list_channels()?
+            assert channels.len() == 2u64
+            let webhook_opt: Option<ChannelRow> = get_channel(1i64)?
+            let .Some(ch_webhook) = webhook_opt else { assert false; return }
+            assert std.text.contains(ch_webhook.config, "webhook-secret-token")
+            assert std.text.contains(ch_webhook.config, "webhook-header-secret")
+            assert std.text.contains(ch_webhook.config, "ntfy-secret-token") == false
+            let redacted: str = redact_config(ch_webhook.kind, ch_webhook.config)
+            assert !std.text.contains(redacted, "webhook-secret-token")
+            assert !std.text.contains(redacted, "webhook-header-secret")
+            assert std.text.contains(redacted, SECRET_MASK)
+
+            let out_w: std.json.Writer = std.json.Writer.new()
+            out_w.begin_array()
+            write_channel_json(mut out_w, ch_webhook)
+            out_w.end_array()
+            let api_channel: str = out_w.finish()
+            assert !std.text.contains(api_channel, "webhook-secret-token")
+            assert !std.text.contains(api_channel, "webhook-header-secret")
+            assert std.text.contains(api_channel, SECRET_MASK)
+
+            let ntfy_opt: Option<ChannelRow> = get_channel(2i64)?
+            let .Some(ch_ntfy) = ntfy_opt else { assert false; return }
+            assert std.text.contains(ch_ntfy.config, "ntfy-secret-token")
+            assert std.text.contains(ch_ntfy.config, "ntfy-password-secret")
+            let redacted_ntfy: str = redact_config(ch_ntfy.kind, ch_ntfy.config)
+            assert !std.text.contains(redacted_ntfy, "ntfy-secret-token")
+            assert !std.text.contains(redacted_ntfy, "ntfy-password-secret")
+
+            let monitors: Vec<MonitorRow> = list_monitors()?
+            assert monitors.len() == 3u64
+            let m_http_opt: Option<MonitorRow> = get_monitor(1i64)?
+            let .Some(restored_http) = m_http_opt else { assert false; return }
+            assert restored_http.kind == "https"
+            assert std.text.contains(restored_http.headers, "monitor-header-secret")
+            assert restored_http.cert_warn_days == 9i64
+            assert restored_http.cert_alert_state == "warning"
+            let m_push_opt: Option<MonitorRow> = get_monitor(2i64)?
+            let .Some(restored_push) = m_push_opt else { assert false; return }
+            assert restored_push.kind == "push"
+            assert restored_push.push_token == "push-token-secret-abc123"
+            assert restored_push.push_grace_sec == 75i64
+            let m_group_opt: Option<MonitorRow> = get_monitor(3i64)?
+            let .Some(restored_group) = m_group_opt else { assert false; return }
+            assert restored_group.kind == "group"
+            assert list_group_member_ids(restored_group.id)?.len() == 2u64
+
+            // AUTOINCREMENT continued past the deleted temporary monitor (id 4).
+            let after: MonitorRow = insert_monitor(bt_input("After Restore", "http", "http://after.example.test/"), now, now + 60i64)?
+            assert after.id == 5i64
+
+            let incidents = sql.query_as<IncidentRow>("SELECT * FROM incidents ORDER BY id", [])?
+            assert incidents.len() == 3u64
+            let pages: Vec<StatusPageRow> = list_status_pages()?
+            assert pages.len() == 1u64
+            let .Some(page0) = pages.get_view(0) else { assert false; return }
+            assert page0.slug == "status-secret"
+            assert list_status_page_monitor_ids(page0.id)?.len() == 3u64
+            let events: Vec<NotificationEventRow> = list_notification_events(100u64)?
+            assert events.len() == 2u64
+            let outbox = sql.query_as<OutboxCheckRow>("SELECT dedup_key,state,attempts,lease_token,last_error FROM notification_outbox", [])?
+            assert outbox.len() == 1u64
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct OutboxCheckRow {
+    priv dedup_key: str,
+    priv state: str,
+    priv attempts: i64,
+    priv lease_token: i64,
+    priv last_error: str,
+}
+
+test "backup works with WAL data and an open live connection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("buptime-backup-wal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let source: str = std.path.join(dir, "source.db")
+        let backup: str = std.path.join(dir, "live-backup.db")
+        let target: str = std.path.join(dir, "restored.db")
+        let now: i64 = 1_800_100_000i64
+        provide { sql.sqlite.Open(source.clone(), .{}) } {
+            init_schema()?
+            let _ = sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 0")?
+            let m: MonitorRow = insert_monitor(bt_input("Live HTTP", "http", "http://live.example.test/health"), now - 100i64, now + 50i64)?
+            update_monitor_state(m.id, "down", 44.5, now - 20i64, 2i64, now + 40i64)?
+            let _ = insert_heartbeat(m.id, now - 7200i64, "up", 19.0, 200i64, "ok")?
+            let _ = insert_heartbeat(m.id, now - 30i64, "down", 44.5, 503i64, "unavailable")?
+            let _ = sql.exec(
+                "UPDATE incidents SET first_failure_at=started_at, failed_checks=1, failure_reason='unavailable' WHERE monitor_id=? AND ended_at=0 AND first_failure_at=0",
+                [sql.int(m.id)],
+            )?
+            set_setting("live_secret", "wal-secret-value")?
+            let wal_path: str = "${source}-wal"
+            assert std.sys.Fs.exists(wal_path)?
+            assert std.sys.Fs.stat(wal_path)?.len > 32u64
+
+            // Backup and restore while the source connection remains open.
+            let sum: BackupSummary = backup_database(source.clone(), backup.clone(), false)?
+            assert sum.rows >= 4u64
+            let restored: RestoreSummary = restore_database(backup.clone(), target.clone(), false)?
+            assert restored.rows == sum.rows
+            let expected: Vec<str> = bt_dump_db(source.clone())?
+            bt_assert_dump("restored-target", bt_dump_db(target.clone())?, expected.clone())
+            provide { sql.sqlite.Open(target.clone(), .{}) } {
+                assert get_setting("live_secret")? == .Some("wal-secret-value".clone())
+                let restored_m_opt: Option<MonitorRow> = get_monitor(m.id)?
+                let .Some(restored_m) = restored_m_opt else { assert false; return }
+                assert restored_m.last_status == "down"
+                assert restored_m.last_latency_ms == 44.5
+                let hbs: Vec<HeartbeatRow> = list_heartbeats(m.id, 0i64, 100u64)?
+                assert hbs.len() == 2u64
+                let stats: Stats = compute_stats(m.id, 0i64)?
+                assert stats.up_count == 1u64 && stats.down_count == 1u64
+            }
+        }
+    }
+}
+
+test "restore validates backups, requires force, preserves existing data and refuses while service holds lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("buptime-backup-validate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let source: str = std.path.join(dir, "source.db")
+        let backup: str = std.path.join(dir, "backup.db")
+        let target: str = std.path.join(dir, "target.db")
+        let now: i64 = 1_800_200_000i64
+        let input: MonitorInput = bt_input("Original", "http", "http://original.example.test/")
+
+        provide { sql.sqlite.Open(source.clone(), .{}) } {
+            init_schema()?
+            let m: MonitorRow = insert_monitor(input, now - 1000i64, now + 60i64)?
+            update_monitor_state(m.id, "up", 8.0, now - 100i64, 0i64, now + 60i64)?
+            let _ = insert_heartbeat(m.id, now - 100i64, "up", 8.0, 200i64, "ok")?
+            set_setting("sentinel", "original")?
+        }
+        let backup_sum: BackupSummary = backup_database(source.clone(), backup.clone(), false)?
+
+        // Missing file, non-SQLite text, non-buptime SQLite, and corrupt SQLite all fail cleanly.
+        let missing_msg: str = bt_restore_error(std.path.join(dir, "missing.db"), target.clone(), true)
+        assert std.text.contains(missing_msg, "not found")
+
+        let text_path: str = std.path.join(dir, "not-sqlite.db")
+        std.sys.Fs.write(text_path.clone(), std.bytes.of_str("this is not a sqlite database at all, just some text padding padding padding"))?
+        let text_msg: str = bt_restore_error(text_path.clone(), target.clone(), true)
+        assert std.text.contains(text_msg, "not a SQLite database")
+
+        let other_db: str = std.path.join(dir, "other.db")
+        provide { sql.sqlite.Open(other_db.clone(), .{}) } {
+            sql.exec_script("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL); INSERT INTO notes(body) VALUES('hello')")?
+        }
+        let other_msg: str = bt_restore_error(other_db.clone(), target.clone(), true)
+        assert std.text.contains(other_msg, "not a buptime database")
+        assert !std.sys.Fs.exists(target.clone())?
+
+        let corrupt_path: str = std.path.join(dir, "corrupt.db")
+        let good_bytes: Vec<u8> = std.sys.Fs.read(backup.clone())?
+        let cut: u64 = if good_bytes.len() > 256u64 { good_bytes.len() / 2u64 } else { good_bytes.len() }
+        let bad: Vec<u8> = Vec.with_capacity<u8>(cut)
+        for i in 0..cut {
+            bad.push(good_bytes.get_cloned(i) ?? 0u8)
+        }
+        if bad.len() >= 100u64 {
+            // Flip bytes in a later page while keeping the SQLite header valid.
+            let pos: u64 = bad.len() - 16u64
+            bad.set(pos, bad[pos] ^ 0xFFu8) ?? ()
+        }
+        std.sys.Fs.write(corrupt_path.clone(), bad)?
+        let corrupt_msg: str = bt_restore_error(corrupt_path.clone(), target.clone(), true)
+        assert corrupt_msg.len() > 0u64
+        assert !std.sys.Fs.exists(target.clone())?
+
+        // Fresh restore.
+        let first: RestoreSummary = restore_database(backup.clone(), target.clone(), false)?
+        assert first.rows == backup_sum.rows
+        assert first.safety_path.len() == 0u64
+
+        // Mutate target and leave stale sidecar files; restore without force must
+        // fail without changing a byte, and restore with force must preserve a
+        // complete safety copy and clean stale sidecars.
+        provide { sql.sqlite.Open(target.clone(), .{}) } {
+            let _ = sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 0")?
+            set_setting("sentinel", "mutated")?
+            let m2: MonitorRow = insert_monitor(bt_input("Mutated", "http", "http://mutated.example.test/"), now, now + 60i64)?
+            let _ = insert_heartbeat(m2.id, now, "up", 1.0, 200i64, "ok")?
+        }
+        // Leave real WAL frames when the engine did, otherwise simulate stale
+        // empty SQLite sidecars beside a stopped database.
+        if !std.sys.Fs.exists("${target}-wal")? {
+            std.sys.Fs.write("${target}-wal", [])?
+            std.sys.Fs.write("${target}-shm", [])?
+        }
+        let no_force_msg: str = bt_restore_error(backup.clone(), target.clone(), false)
+        assert std.text.contains(no_force_msg, "--force")
+        assert std.sys.Fs.exists("${target}-wal")?
+        let mutated_dump: Vec<str> = bt_dump_db(target.clone())?
+        assert mutated_dump.len() > 0u64
+
+        // Service lock detection refuses restore while a running server owns the lock.
+        let lock_opt: Option<std.os.Fd> = acquire_service_lock(target.clone())?
+        let .Some(lock_fd) = lock_opt else { assert false; return }
+        let locked_msg: str = bt_restore_error(backup.clone(), target.clone(), true)
+        assert std.text.contains(locked_msg, "running buptime service")
+        std.sys.Fs.close_quiet(move lock_fd)
+
+        let forced: RestoreSummary = restore_database(backup.clone(), target.clone(), true)?
+        assert forced.safety_path.len() > 0u64
+        assert std.sys.Fs.exists(forced.safety_path.clone())?
+        assert !std.sys.Fs.exists("${target}-wal")?
+        assert !std.sys.Fs.exists("${target}-shm")?
+        bt_assert_dump("restored-vs-source", bt_dump_db(target.clone())?, bt_dump_db(source.clone())?)
+
+        // The safety copy is a complete standalone buptime database holding pre-restore data.
+        let safety_dump: Vec<str> = bt_dump_db(forced.safety_path.clone())?
+        bt_assert_dump("safety-copy", safety_dump.clone(), mutated_dump.clone())
+        let safety_valid: BackupValidation = validate_backup_file(forced.safety_path.clone())?
+        assert safety_valid.tables == backup_table_names().len()
+        provide { sql.sqlite.Open(forced.safety_path.clone(), .{}) } {
+            assert get_setting("sentinel")? == .Some("mutated".clone())
+        }
+        provide { sql.sqlite.Open(target.clone(), .{}) } {
+            assert get_setting("sentinel")? == .Some("original".clone())
+            let all: Vec<MonitorRow> = list_monitors()?
+            assert all.len() == 1u64
+            let .Some(m0) = all.get_view(0) else { assert false; return }
+            assert m0.name == "Original"
+        }
+    }
+}
+
+test "restore migrates an older schema backup on a staging copy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("buptime-backup-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let old_db: str = std.path.join(dir, "old-schema.db")
+        let target: str = std.path.join(dir, "restored.db")
+        let now: i64 = 1_800_300_000i64
+
+        provide { sql.sqlite.Open(old_db.clone(), .{}) } {
+            sql.exec_script("""
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+CREATE TABLE monitors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  port INTEGER NOT NULL DEFAULT 0,
+  interval_sec INTEGER NOT NULL DEFAULT 60,
+  timeout_ms INTEGER NOT NULL DEFAULT 10000,
+  retries INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  method TEXT NOT NULL DEFAULT 'GET',
+  expected_status INTEGER NOT NULL DEFAULT 0,
+  keyword TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  last_status TEXT NOT NULL DEFAULT 'pending',
+  last_latency_ms REAL NOT NULL DEFAULT 0,
+  last_checked_at INTEGER NOT NULL DEFAULT 0,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  next_check_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE heartbeats (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  ts INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  latency_ms REAL NOT NULL DEFAULT 0,
+  status_code INTEGER NOT NULL DEFAULT 0,
+  message TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE notification_channels (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  config TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE notification_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id INTEGER NOT NULL,
+  monitor_id INTEGER NOT NULL DEFAULT 0,
+  event TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE status_pages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  logo_url TEXT NOT NULL DEFAULT '',
+  accent_color TEXT NOT NULL DEFAULT '#c8102e',
+  visible INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER NOT NULL DEFAULT 0,
+  acknowledged_at INTEGER NOT NULL DEFAULT 0
+);
+""")?
+            let _ = sql.exec("INSERT INTO settings(key,value) VALUES('admin_salt','old-salt'),('admin_hash',?)", [sql.text(hash_password("old-pass", "old-salt"))])?
+            let _ = sql.exec(
+                "INSERT INTO monitors(id,name,kind,target,interval_sec,last_status,last_latency_ms,last_checked_at,created_at,updated_at) VALUES(7,'Legacy HTTP','http','http://legacy.example.test/',60,'down',12.5,?, ?, ?)",
+                [sql.int(now - 10i64), sql.int(now - 1000i64), sql.int(now - 1000i64)],
+            )?
+            let _ = sql.exec(
+                "INSERT INTO heartbeats(monitor_id,ts,status,latency_ms,status_code,message) VALUES(7,?, 'up', 10.0, 200, 'ok'),(7,?, 'down', 12.5, 500, 'failed')",
+                [sql.int(now - 3600i64 - 50i64), sql.int(now - 10i64)],
+            )?
+            let _ = sql.exec("INSERT INTO incidents(monitor_id,started_at,ended_at) VALUES(7,?,0)", [sql.int(now - 10i64)])?
+        }
+
+        // Validate the old file directly (no migration yet) and restore it.
+        let old_valid: BackupValidation = validate_backup_file(old_db.clone())?
+        assert old_valid.rows >= 5u64
+        let old_bytes_before: Vec<u8> = std.sys.Fs.read(old_db.clone())?
+        let restored: RestoreSummary = restore_database(old_db.clone(), target.clone(), false)?
+        assert restored.rows >= 5u64
+
+        provide { sql.sqlite.Open(target.clone(), .{}) } {
+            assert check_password("old-pass", .None)?
+            let m_opt: Option<MonitorRow> = get_monitor(7i64)?
+            let .Some(m) = m_opt else { assert false; return }
+            assert m.name == "Legacy HTTP"
+            assert m.kind == "http"
+            assert m.dns_type == "A"
+            assert m.dns_server == ""
+            assert m.headers == "[]"
+            assert m.push_grace_sec == 60i64
+            assert m.push_token == ""
+            assert m.push_last_heartbeat_at == 0i64
+            assert m.cert_not_after == 0i64
+            assert m.cert_warn_days == 14i64
+            assert m.cert_alert_state == ""
+
+            let inc: IncidentRow = sql.query_one<IncidentRow>("SELECT * FROM incidents WHERE monitor_id=7", [])?
+            assert inc.started_at == now - 10i64
+            assert inc.first_failure_at == now - 10i64
+            assert inc.failed_checks == 1i64
+            assert inc.notes == ""
+            assert inc.resolution == ""
+            assert inc.public_update == ""
+            assert inc.updated_at == 0i64
+
+            // New tables/triggers exist and rollups/daily totals were backfilled
+            // from the old raw heartbeats.
+            let rollups: Vec<RollupCheckRow> = sql.query_as<RollupCheckRow>(
+                "SELECT up_count,down_count,pending_count,latency_count FROM heartbeat_rollups WHERE monitor_id=7 ORDER BY hour_start",
+                [],
+            )?
+            assert rollups.len() >= 1u64
+            let days: Vec<DayCheckRow> = sql.query_as<DayCheckRow>(
+                "SELECT up_count,down_count FROM daily_availability WHERE monitor_id=7",
+                [],
+            )?
+            assert days.len() >= 1u64
+            let tables: Vec<str> = backup_table_names()
+            for i in 0..tables.len() {
+                let name: str = tables.get_cloned(i) ?? ""
+                let n: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", [sql.text(name)])?
+                assert n == 1i64
+            }
+            let triggers: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ('incident_begin','incident_end')", [])?
+            assert triggers == 2i64
+            let policies: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='monitor_policies'", [])?
+            assert policies == 1i64
+        }
+
+        // Original backup file is not modified by restore/migration.
+        let old_bytes_after: Vec<u8> = std.sys.Fs.read(old_db.clone())?
+        assert old_bytes_after == old_bytes_before
+    }
+}
+
+@derive(sql.Row)
+priv struct RollupCheckRow {
+    priv up_count: i64,
+    priv down_count: i64,
+    priv pending_count: i64,
+    priv latency_count: i64,
+}
+
+@derive(sql.Row)
+priv struct DayCheckRow {
+    priv up_count: i64,
+    priv down_count: i64,
+}

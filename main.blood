@@ -1,6 +1,6 @@
 namespace buptime
 
-priv const USAGE: str = "buptime 0.4.0 — lightweight uptime monitor\n\nusage:\n  buptime [options]\n  buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]\n\noptions:\n  --port N             listen port (default 8080)\n  --host ADDR          listen IPv4 address (default 0.0.0.0)\n  --db PATH            SQLite database path (default buptime.db)\n  --ui-dir DIR         static UI directory (default ui)\n  --retention-days N   heartbeat retention in days (default 14, env BUPTIME_RETENTION_DAYS)\n  --version            print version\n  --help               show this help\n"
+priv const USAGE: str = "buptime 0.4.0 — lightweight uptime monitor\n\nusage:\n  buptime [options]\n  buptime backup <output.db> [--db source.db] [--force]\n  buptime restore <backup.db> [--db target.db] [--force]\n  buptime import-kuma <kuma.db> [--days 14] [--db buptime.db]\n\noptions:\n  --port N             listen port (default 8080)\n  --host ADDR          listen IPv4 address (default 0.0.0.0)\n  --db PATH            SQLite database path (default buptime.db)\n  --ui-dir DIR         static UI directory (default ui)\n  --retention-days N   heartbeat retention in days (default 14, env BUPTIME_RETENTION_DAYS)\n  --force              replace an existing backup output or restore target\n  --version            print version\n  --help               show this help\n"
 
 priv fn parse_port(s: str) -> Option<u16> {
     if parse_u64_text(s) is .Some(n) && n >= 1u64 && n <= 65535u64 {
@@ -148,6 +148,12 @@ pub fn main() -> u8 needs {
         if args.get_cloned(0) is .Some(sub) && sub == "import-kuma" {
             return run_import(args)
         }
+        if args.get_cloned(0) is .Some(sub) && sub == "backup" {
+            return run_backup(args)
+        }
+        if args.get_cloned(0) is .Some(sub) && sub == "restore" {
+            return run_restore(args)
+        }
     }
     let port: u16 = 8080u16
     let host: str = "0.0.0.0".clone()
@@ -215,6 +221,19 @@ pub fn main() -> u8 needs {
         },
     }
     if !init_ok { return 1 }
+    let lock_opt: Option<std.os.Fd> = try {
+        acquire_service_lock(db_path.clone())?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: could not acquire database lock: ${std.text.show(err)}")
+            return 1
+        },
+    }
+    let .Some(lock_fd) = lock_opt else {
+        std.sys.Stdio.eprintln("buptime: database is already in use by a running buptime service: ${db_path}")
+        return 1
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
     let env_pw: Option<str> = if std.sys.Env.var("BUPTIME_ADMIN_PASSWORD") is .Some(p) && p.len() > 0 {
         .Some(p)
     } else {
