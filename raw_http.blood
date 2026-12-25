@@ -440,7 +440,7 @@ pub fn raw_http_probe(
         let drive: tls.io.Drive = try {
             cur.advance()?
         } catch {
-            _ => return raw_fail("TLS error"),
+            err => return raw_fail(safe_tls_error(err)),
         }
         match drive {
             .Open { stream } => break stream,

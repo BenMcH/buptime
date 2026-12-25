@@ -102,7 +102,8 @@ pub struct ProbeCompletion {
     pub latency_ms: f64
     pub status_code: i64
     pub message: str
-    pub finished_at: i64
+    pub finished_at: i64,
+    pub cert_not_after: i64 = 0i64,
 }
 
 /// Outcome of atomically applying one probe completion.
@@ -185,13 +186,19 @@ pub fn apply_probe_completion(comp: view ProbeCompletion) -> ProbeApplyResult ne
                 next,
             )?
             let queued: i64 = 0i64
+            if comp.cert_not_after > 0i64 {
+                // A reachable TLS certificate updates persisted expiry and may enqueue
+                // a deduplicated cert warning/expired alert. Unreachable probes leave
+                // the last known certificate timestamp and alert state intact.
+                queued += evaluate_cert_alert_in_tx(m, comp.cert_not_after, comp.finished_at)?
+            }
             if tr.event.len() > 0 {
                 let alert_msg: str = if tr.event == "down" {
                     if comp.message.len() > 0 { comp.message.clone() } else { "monitor is down".clone() }
                 } else {
                     "recovered".clone()
                 }
-                queued = enqueue_monitor_alert_in_tx(
+                queued += enqueue_monitor_alert_in_tx(
                     m.id,
                     m.name.clone(),
                     tr.event.clone(),
@@ -256,6 +263,7 @@ priv fn probe_worker(
             status_code: res.status_code,
             message: res.message.clone(),
             finished_at: finished,
+            cert_not_after: res.cert_not_after,
         }
         let _ = std.sync.Channel.try_send(done, move comp)
         let _ = std.sync.Channel.try_send(wake, 1u8)

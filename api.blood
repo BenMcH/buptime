@@ -349,6 +349,20 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
     if push_grace_sec < 0 || push_grace_sec > 86400 {
         fail ApiError { status: 400u16, message: "push_grace_sec must be 0..86400" }
     }
+    let cert_warn_days: i64 = if root.get("cert_warn_days") is .Some(v) {
+        if v.is_null() {
+            DEFAULT_CERT_WARN_DAYS
+        } else {
+            j_i64(root, "cert_warn_days") ?? (fail ApiError { status: 400u16, message: "cert_warn_days must be an integer" })
+        }
+    } else if is_create {
+        DEFAULT_CERT_WARN_DAYS
+    } else {
+        old.cert_warn_days
+    }
+    if cert_warn_days < 0i64 || cert_warn_days > MAX_CERT_WARN_DAYS {
+        fail ApiError { status: 400u16, message: "cert_warn_days must be 0..3650" }
+    }
     let timeout_ms: i64 = if root.get("timeout_ms") is .Some(_) {
         j_i64(root, "timeout_ms") ?? (fail ApiError { status: 400u16, message: "timeout_ms must be an integer" })
     } else if is_create {
@@ -493,6 +507,7 @@ priv fn parse_monitor_input(root: std.json.DocNode, old: view MonitorRow, is_cre
         push_token,
         notes,
         member_ids,
+        cert_warn_days,
     }
 }
 
@@ -555,6 +570,14 @@ priv fn write_opt_f64(mut w: std.json.Writer, name: str, value: Option<f64>) {
     }
 }
 
+priv fn write_opt_i64(mut w: std.json.Writer, name: str, value: Option<i64>) {
+    if value is .Some(v) {
+        w.field_i64(name, v)
+    } else {
+        w.field_null(name)
+    }
+}
+
 priv fn write_stats(mut w: std.json.Writer, st: view Stats) {
     w.begin_object()
     w.field_u64("up", st.up_count)
@@ -607,7 +630,7 @@ priv fn stats_range_hours(range: str) -> i64 {
     else { 24i64 }
 }
 
-priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) needs { sql.Db } {
+priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) needs { sql.Db, std.sys.Clock } {
     w.field_i64("id", m.id)
     w.field_str("name", m.name)
     w.field_str("kind", m.kind)
@@ -637,6 +660,11 @@ priv fn write_monitor_fields(mut w: std.json.Writer, m: view MonitorRow) needs {
     w.field_str("push_token", push_token_out)
     w.field_str("push_url", push_url_out)
     w.field_i64("push_last_heartbeat_at", if m.kind == "push" { m.push_last_heartbeat_at } else { 0i64 })
+    w.field_i64("cert_not_after", m.cert_not_after)
+    w.field_i64("cert_warn_days", m.cert_warn_days)
+    let cert_now: i64 = now_sec()
+    w.field_str("cert_expiry_state", cert_expiry_state(m.cert_not_after, cert_now, m.cert_warn_days))
+    write_opt_i64(mut w, "cert_days_remaining", cert_days_remaining(m.cert_not_after, cert_now))
     w.field_str("notes", m.notes)
     w.field_str("last_status", m.last_status)
     w.field_f64("last_latency_ms", m.last_latency_ms)
@@ -918,6 +946,10 @@ priv fn handle_monitors_list(path: str, q: str, date: [u8], close: bool, mut tx:
             w.field_i64("interval_sec", m.interval_sec)
             w.field_i64("next_check_at", m.next_check_at)
             w.field_f64("last_latency_ms", m.last_latency_ms)
+            w.field_i64("cert_not_after", m.cert_not_after)
+            w.field_i64("cert_warn_days", m.cert_warn_days)
+            w.field_str("cert_expiry_state", cert_expiry_state(m.cert_not_after, now, m.cert_warn_days))
+            write_opt_i64(mut w, "cert_days_remaining", cert_days_remaining(m.cert_not_after, now))
             if m.kind == "dns" {
                 w.field_str("dns_type", m.dns_type)
                 w.field_str("dns_server", m.dns_server)
@@ -1531,6 +1563,12 @@ priv fn handle_public_status(slug_raw: str, q: str, date: [u8], close: bool, mut
         w.end_array()
         w.field_str("status", status)
         if maintenance is .Some(window) && window.end_at > now { write_maintenance(mut w, window) }
+        if target_is_https(m.target.clone()) {
+            // Public status exposes only derived certificate state/days remaining,
+            // never targets, headers, tokens or raw internal details.
+            w.field_str("cert_expiry_state", cert_expiry_state(m.cert_not_after, now, m.cert_warn_days))
+            write_opt_i64(mut w, "cert_days_remaining", cert_days_remaining(m.cert_not_after, now))
+        }
         w.field_f64("latency_ms", m.last_latency_ms)
         w.field_i64("last_checked_at", m.last_checked_at)
         w.key("stats")

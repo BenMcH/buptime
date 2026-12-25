@@ -1,0 +1,447 @@
+namespace buptime
+
+/// Default number of days before expiry to emit a certificate warning.
+pub const DEFAULT_CERT_WARN_DAYS: i64 = 14i64
+
+/// Maximum configurable certificate warning threshold.
+pub const MAX_CERT_WARN_DAYS: i64 = 3650i64
+
+/// Whether an HTTP(S) monitor target uses TLS (the URL scheme decides, like probes do).
+pub fn target_is_https(target: str) -> bool {
+    target.starts_with("https://")
+}
+
+/// Days remaining for a certificate, rounded up while valid and away from zero
+/// once expired. Returns None when no certificate timestamp is known.
+pub fn cert_days_remaining(not_after: i64, now: i64) -> Option<i64> {
+    if not_after <= 0i64 { return .None }
+    let diff: i64 = not_after - now
+    if diff >= 0i64 {
+        .Some((diff + 86_399i64) / 86_400i64)
+    } else {
+        let neg: i64 = -diff
+        .Some(-((neg + 86_399i64) / 86_400i64))
+    }
+}
+
+/// Computed certificate state for display and alert evaluation:
+/// `unavailable`, `valid`, `warning` or `expired`.
+pub fn cert_expiry_state(not_after: i64, now: i64, warn_days: i64) -> str {
+    if not_after <= 0i64 { return "unavailable".clone() }
+    if now > not_after { return "expired".clone() }
+    if warn_days > 0i64 {
+        let days: i64 = if warn_days > MAX_CERT_WARN_DAYS { MAX_CERT_WARN_DAYS } else { warn_days }
+        if not_after - now <= days * 86_400i64 { return "warning".clone() }
+    }
+    "valid".clone()
+}
+
+priv fn cert_pad2(v: i64) -> str {
+    let n: i64 = if v < 0i64 { 0i64 } else if v > 99i64 { 99i64 } else { v }
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn cert_pad4(v: i64) -> str {
+    if v < 0i64 { return "0000".clone() }
+    if v < 10i64 { return "000${v}" }
+    if v < 100i64 { return "00${v}" }
+    if v < 1000i64 { return "0${v}" }
+    "${v}"
+}
+
+/// Format a Unix timestamp as a UTC `YYYY-MM-DD` date without locale/time zone dependencies.
+pub fn cert_format_utc_date(unix_sec: i64) -> str {
+    let days: i64 = if unix_sec >= 0i64 {
+        unix_sec / 86_400i64
+    } else {
+        (unix_sec - 86_399i64) / 86_400i64
+    }
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year: i64 = y + if m <= 2i64 { 1i64 } else { 0i64 }
+    "${cert_pad4(year)}-${cert_pad2(m)}-${cert_pad2(d)}"
+}
+
+/// Safe warning message with remaining days and expiry date (never includes targets/secrets).
+pub fn cert_warning_message(not_after: i64, now: i64) -> str {
+    let date: str = cert_format_utc_date(not_after)
+    let days: i64 = cert_days_remaining(not_after, now) ?? 0i64
+    if days <= 0i64 {
+        "certificate expires within 1 day (${date})".clone()
+    } else if days == 1i64 {
+        "certificate expires in 1 day (${date})".clone()
+    } else {
+        "certificate expires in ${days} days (${date})".clone()
+    }
+}
+
+/// Safe expired message with expiry date (never includes targets/secrets).
+pub fn cert_expired_message(not_after: i64) -> str {
+    "certificate expired on ${cert_format_utc_date(not_after)}".clone()
+}
+
+/// Record a probe's observed certificate expiry and enqueue one deduplicated
+/// `cert_warning`/`cert_expired` alert through existing `on_down` channel links.
+/// Must be called inside the probe transaction. Returns the number of queued rows.
+pub fn evaluate_cert_alert_in_tx(m: view MonitorRow, not_after: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    if not_after <= 0i64 { return 0i64 }
+    let _ = sql.exec(
+        "UPDATE monitors SET cert_not_after=? WHERE id=?",
+        [sql.int(not_after), sql.int(m.id)],
+    )?
+    let state: str = cert_expiry_state(not_after, now, m.cert_warn_days)
+    let old: str = m.cert_alert_state.clone()
+    if state == "warning" {
+        if old == "warning" { return 0i64 }
+        let msg: str = cert_warning_message(not_after, now)
+        let queued: i64 = enqueue_monitor_alert_in_tx(
+            m.id,
+            m.name.clone(),
+            "cert_warning".clone(),
+            "warning".clone(),
+            msg,
+            0.0,
+            now,
+        )?
+        if queued > 0i64 {
+            let _ = sql.exec(
+                "UPDATE monitors SET cert_alert_state=? WHERE id=?",
+                [sql.text("warning".clone()), sql.int(m.id)],
+            )?
+        }
+        return queued
+    }
+    if state == "expired" {
+        if old == "expired" { return 0i64 }
+        let msg: str = cert_expired_message(not_after)
+        let queued: i64 = enqueue_monitor_alert_in_tx(
+            m.id,
+            m.name.clone(),
+            "cert_expired".clone(),
+            "expired".clone(),
+            msg,
+            0.0,
+            now,
+        )?
+        if queued > 0i64 {
+            let _ = sql.exec(
+                "UPDATE monitors SET cert_alert_state=? WHERE id=?",
+                [sql.text("expired".clone()), sql.int(m.id)],
+            )?
+        }
+        return queued
+    }
+    if old.len() > 0u64 {
+        let _ = sql.exec(
+            "UPDATE monitors SET cert_alert_state='' WHERE id=?",
+            [sql.int(m.id)],
+        )?
+    }
+    0i64
+}
+
+/// Map a TLS handshake error to a safe persisted message.
+pub fn safe_tls_error(err: tls.Error) -> str {
+    match err {
+        tls.Error.Cert { fault, depth: _ } => match fault {
+            tls.CertError.Expired | tls.CertError.NotYetValid => "TLS error: certificate expired".clone(),
+            _ => "TLS error".clone(),
+        },
+        _ => "TLS error".clone(),
+    }
+}
+
+priv fn cert_wait(bfd: std.os.BorrowedFd, events: i16, deadline_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return false }
+    let rem: u64 = deadline_ns - now
+    let ms_u: u64 = (rem + 999_999u64) / 1_000_000u64
+    let ms: i32 = if ms_u > 2_147_483u64 { 2_147_483i32 } else if ms_u == 0u64 { 1i32 } else { ms_u.to_i32() }
+    let batch: std.os.PollBatch = std.os.poll_batch_fd(bfd, events)
+    let n: i32 = try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), ms)?
+    } catch {
+        _ => return false,
+    }
+    n > 0i32
+}
+
+priv fn cert_strip_brackets(host: str) -> str {
+    let bs: [u8] = host
+    if bs.len() > 2u64 && bs[0] == 91u8 && bs[bs.len() - 1u64] == 93u8 {
+        host[1..bs.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+}
+
+priv fn cert_resolve_addrs(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Dns } {
+    let clean: str = cert_strip_brackets(host)
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(clean.clone(), port)?)
+    } catch {
+        _ => .None,
+    }
+    if direct is .Some(addr) {
+        let one: Vec<std.sys.SocketAddr> = Vec.new()
+        one.push(addr)
+        return .Some(one)
+    }
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(clean.clone())?
+    } catch {
+        _ => return .None,
+    }
+    let out: Vec<std.sys.SocketAddr> = Vec.new()
+    for a in resolved {
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(a.clone(), port)?)
+        } catch {
+            _ => .None,
+        }
+        if parsed is .Some(addr) { out.push(addr) }
+    }
+    if out.len() == 0u64 { .None } else { .Some(out) }
+}
+
+priv fn cert_connect(addrs: [std.sys.SocketAddr], deadline_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for addr in addrs {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return .None }
+        let rem_ms: u64 = (deadline_ns - now) / 1_000_000u64
+        let ts: std.os.Timespec = std.os.Timespec {
+            sec: if rem_ms / 1000u64 < 1u64 { 1i64 } else { (rem_ms / 1000u64).to_i64() },
+            nsec: ((rem_ms % 1000u64) * 1_000_000u64).to_i64(),
+        }
+        try {
+            let fd: std.os.Fd = std.sys.Net.connect(addr, Option.Some(ts))?
+            return .Some(fd)
+        } catch {
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn cert_drain(mut wire: tls.io.Wire, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns { return false }
+        match wire.drain() {
+            .Ok(true) => return true,
+            .Err(_) => return false,
+            .Ok(false) => {
+                if !cert_wait(wire.borrow(), std.os.POLLOUT, deadline_ns) { return false }
+            },
+        }
+    }
+}
+
+struct CertAttempt {
+    established: bool
+    not_after: i64
+    fault: str,
+}
+
+priv fn cert_fault_for(err: tls.Error) -> str {
+    match err {
+        tls.Error.Cert { fault, depth: _ } => match fault {
+            tls.CertError.Expired => "expired".clone(),
+            tls.CertError.NotYetValid => "not_yet_valid".clone(),
+            _ => "cert".clone(),
+        },
+        _ => "protocol".clone(),
+    }
+}
+
+priv fn cert_handshake_once(
+    addrs: [std.sys.SocketAddr],
+    client: tls.Client,
+    verify_sec: i64,
+    deadline_ns: u64,
+) -> CertAttempt needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let fd_opt: Option<std.os.Fd> = cert_connect(addrs, deadline_ns)
+    let .Some(fd) = fd_opt else {
+        return CertAttempt { established: false, not_after: 0i64, fault: "connect".clone() }
+    }
+    let nonblock_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nonblock_ok {
+        std.sys.Net.close_quiet(move fd)
+        return CertAttempt { established: false, not_after: 0i64, fault: "connect".clone() }
+    }
+    let seed_vec: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
+        },
+    }
+    let seed_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move seed_vec)
+    if seed_buf.len() != 32u64 {
+        std.sys.Net.close_quiet(move fd)
+        return CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
+    }
+    let seed: [u8; 32] = tls.array32(seed_buf.view_of())
+    let verify_ts_sec: i64 = if verify_sec < 0i64 { 0i64 } else { verify_sec }
+    let verify_ts: std.time.Timestamp = std.time.Timestamp { ns: verify_ts_sec * 1_000_000_000i64 }
+    let wire: tls.io.Wire = tls.io.Wire.new(move fd)
+    let hs0: tls.TlsHandshake = client.handshake(seed, verify_ts)
+    let outcome: CertAttempt = loop (cur: tls.TlsHandshake = move hs0) {
+        let prog_opt: Option<tls.Progress> = try {
+            .Some(wire.step_client_handshake(move cur)?)
+        } catch {
+            err => {
+                let _ = wire.drain()
+                break CertAttempt { established: false, not_after: 0i64, fault: cert_fault_for(err) }
+            },
+        }
+        let .Some(prog) = prog_opt else {
+            break CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
+        }
+        match prog {
+            .Established { session, peer } => {
+                let not_after: i64 = peer.not_after
+                session.abort()
+                break CertAttempt { established: true, not_after, fault: "".clone() }
+            },
+            .NeedMore { hs: next } => {
+                if !cert_drain(mut wire, deadline_ns) {
+                    let _ = next.abort()
+                    break CertAttempt { established: false, not_after: 0i64, fault: "timeout".clone() }
+                }
+                if wire.needs_recv() {
+                    if !cert_wait(wire.borrow(), std.os.POLLIN, deadline_ns) {
+                        let _ = next.abort()
+                        break CertAttempt { established: false, not_after: 0i64, fault: "timeout".clone() }
+                    }
+                    match wire.receive() {
+                        .Moved { .. } => (),
+                        .Blocked => {
+                            let _ = next.abort()
+                            break CertAttempt { established: false, not_after: 0i64, fault: "timeout".clone() }
+                        },
+                        .Ended => {
+                            let _ = next.abort()
+                            break CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
+                        },
+                        .Failed { .. } => {
+                            let _ = next.abort()
+                            break CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
+                        },
+                    }
+                }
+                continue(next)
+            },
+        }
+    }
+    wire.close()
+    outcome
+}
+
+/// Fetch the configured HTTPS endpoint's leaf certificate `not_after` over a
+/// verified TLS handshake, bounded by `timeout_ms`. Uses the URL host for TCP/SNI
+/// and certificate verification (never a Host header override). For expired
+/// certificates a bounded search finds a validation time inside the certificate's
+/// validity window (chain/hostname/signature still verified), so an expired
+/// endpoint still reports its real expiry timestamp. Returns 0 on unreachable,
+/// invalid or otherwise unretrievable endpoints.
+pub fn fetch_tls_cert_not_after(url: str, timeout_ms: i64, hint_not_after: i64) -> i64 needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.os.Libc,
+} {
+    let parsed_url: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }
+    let .Some(u) = parsed_url else { return 0i64 }
+    if u.scheme != "https" || u.host.len() == 0u64 || u.userinfo.len() > 0u64 { return 0i64 }
+    let host: str = u.host.clone()
+    let port: u16 = if u.port is .Some(p) { p } else { 443u16 }
+    let ms: i64 = if timeout_ms > 0i64 { timeout_ms } else { 10_000i64 }
+    let now_u: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = now_u + ms.to_u64() * 1_000_000u64
+    let addrs_opt: Option<Vec<std.sys.SocketAddr>> = cert_resolve_addrs(host.clone(), port)
+    let .Some(addrs) = addrs_opt else { return 0i64 }
+    let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch { _ => return 0i64 }
+    let server_name: tls.ServerName = try { tls.ServerName.parse(host.clone())? } catch { _ => return 0i64 }
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: server_name,
+        roots: roots,
+        alpn: ["http/1.1".clone()],
+    }
+    let client: tls.Client = tls.Client.from_config(move cfg)
+    // Certificate validation uses wall-clock seconds; the deadline uses monotonic Clock.now().
+    let now_sec_i: i64 = now_sec()
+    let result: i64 = 0i64
+    let first: CertAttempt = cert_handshake_once(addrs.view_of(), client, now_sec_i, deadline_ns)
+    if first.established {
+        result = first.not_after
+    } else if first.fault == "expired" {
+        let done: bool = false
+        // A hint from a previous probe makes repeated expired checks cheap.
+        if hint_not_after > 0i64 && hint_not_after <= now_sec_i {
+            let hinted: CertAttempt = cert_handshake_once(addrs.view_of(), client, hint_not_after - 1i64, deadline_ns)
+            if hinted.established {
+                result = hinted.not_after
+                done = true
+            } else if hinted.fault != "expired" && hinted.fault != "not_yet_valid" {
+                done = true
+            }
+        }
+        // Common certificate lifetimes: try a few recent points before binary search.
+        if !done {
+            let offsets: Vec<i64> = Vec.new()
+            offsets.push(45i64)
+            offsets.push(200i64)
+            offsets.push(400i64)
+            offsets.push(800i64)
+            for days in offsets {
+                if done || std.sys.Clock.now() >= deadline_ns { break }
+                let candidate: i64 = now_sec_i - days * 86_400i64
+                if candidate <= 0i64 { continue }
+                let tried: CertAttempt = cert_handshake_once(addrs.view_of(), client, candidate, deadline_ns)
+                if tried.established {
+                    result = tried.not_after
+                    done = true
+                } else if tried.fault != "expired" && tried.fault != "not_yet_valid" {
+                    done = true
+                }
+            }
+        }
+        // Deterministic binary search for any validation time inside [not_before, not_after].
+        if !done {
+            let lo: i64 = 0i64
+            let hi: i64 = now_sec_i - 1i64
+            while lo <= hi && std.sys.Clock.now() < deadline_ns {
+                let mid: i64 = lo + (hi - lo) / 2i64
+                let tried: CertAttempt = cert_handshake_once(addrs.view_of(), client, mid, deadline_ns)
+                if tried.established {
+                    result = tried.not_after
+                    break
+                }
+                if tried.fault == "not_yet_valid" {
+                    lo = mid + 1i64
+                } else if tried.fault == "expired" {
+                    hi = mid - 1i64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    client.close()
+    result
+}

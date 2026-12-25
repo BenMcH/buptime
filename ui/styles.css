@@ -600,6 +600,8 @@ input[type=color] { padding: 2px; height: 40px; }
 .pill.pending::before { animation: drop-breathe 5.2s ease-in-out infinite; opacity: .75; }
 .pill.badge { color: #ffd0d8; background: rgba(255, 90, 110, 0.1); border-color: var(--border); }
 .pill.badge::before { display: none; }
+.pill.warn { color: var(--warn); background: rgba(233, 182, 92, 0.12); border-color: rgba(233, 182, 92, 0.36); }
+.pill.warn::before { background: var(--warn); box-shadow: 0 0 8px rgba(233, 182, 92, 0.65); animation: none; }
 @keyframes drop-breathe {
   0%, 100% { transform: rotate(-45deg) scale(1); opacity: .9; }
   50% { transform: rotate(-45deg) scale(1.14); opacity: 1; }
@@ -818,6 +820,10 @@ td .mono { color: #e9cdd2; }
   border: 1px solid var(--border); background: rgba(10, 3, 5, 0.35); white-space: nowrap;
 }
 .pub-members { margin-top: 9px; font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
+.pub-cert { margin-top: 7px; font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
+.pub-cert.valid { color: #8bf3c0; }
+.pub-cert.warning { color: var(--warn); }
+.pub-cert.expired { color: #ff93a7; }
 .pub-members b { color: #e9cdd2; font-weight: 620; }
 .pub-metrics {
   display: flex; align-items: stretch; gap: 14px; flex-wrap: wrap;

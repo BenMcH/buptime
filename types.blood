@@ -30,6 +30,9 @@ pub struct MonitorRow {
     pub push_grace_sec: i64
     pub push_token: str
     pub push_last_heartbeat_at: i64
+    pub cert_not_after: i64
+    pub cert_warn_days: i64
+    pub cert_alert_state: str
     pub notes: str
     pub last_status: str
     pub last_latency_ms: f64
@@ -158,12 +161,14 @@ pub struct StatusPageMonitorRow {
     pub position: i64
 }
 
-/// Result of one network probe.
+/// Result of one network probe. `cert_not_after` is the leaf certificate's
+/// notAfter (Unix seconds) when an HTTPS probe observed one, otherwise 0.
 pub struct ProbeResult {
     pub ok: bool
     pub latency_ms: f64
     pub status_code: i64
-    pub message: str
+    pub message: str,
+    pub cert_not_after: i64 = 0i64,
 }
 
 /// Input fields for creating or updating a monitor.
@@ -186,6 +191,7 @@ pub struct MonitorInput {
     pub push_token: str,
     pub notes: str,
     pub member_ids: Vec<i64>,
+    pub cert_warn_days: i64 = 14i64,
 }
 
 /// A simple API error with an HTTP status code.
@@ -241,6 +247,9 @@ pub fn blank_monitor() -> MonitorRow {
         push_grace_sec: 60i64,
         push_token: "".clone(),
         push_last_heartbeat_at: 0i64,
+        cert_not_after: 0i64,
+        cert_warn_days: 14i64,
+        cert_alert_state: "".clone(),
         notes: "",
         last_status: "pending",
         last_latency_ms: 0.0,

@@ -20,7 +20,10 @@ pub fn safe_client_error(err: http.ClientError) -> str {
             http.RequestError.Timeout { .. } => "request timed out",
             http.RequestError.Connect { .. } => "connection failed",
             http.RequestError.Dns { .. } => "DNS lookup failed",
-            http.RequestError.Tls { .. } => "TLS error",
+            http.RequestError.Tls { kind, detail: _ } => match kind {
+                http.TlsErrorKind.Expired => "TLS error: certificate expired",
+                _ => "TLS error",
+            },
             http.RequestError.InvalidUrl { .. } => "invalid URL",
             http.RequestError.InvalidHeader { .. } => "invalid request header",
             http.RequestError.Insecure => "cleartext HTTP is not allowed",
@@ -34,7 +37,19 @@ pub fn safe_client_error(err: http.ClientError) -> str {
     }
 }
 
+/// HTTP(S) probe entry point. The HTTP exchange keeps its existing semantics and
+/// reported latency; HTTPS targets additionally collect the leaf certificate expiry
+/// over a separate verified TLS handshake bounded by the monitor timeout.
 pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    let res: ProbeResult = probe_http_core(m)
+    if target_is_https(m.target.clone()) {
+        let timeout_i: i64 = if m.timeout_ms > 0i64 { m.timeout_ms } else { 10_000i64 }
+        res.cert_not_after = fetch_tls_cert_not_after(m.target.clone(), timeout_i, m.cert_not_after)
+    }
+    res
+}
+
+priv fn probe_http_core(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     let start: i64 = std.time.wall_ns()
     let timeout_i: i64 = if m.timeout_ms > 0 { m.timeout_ms } else { 10_000 }
     let timeout_ms: u64 = timeout_i.to_u64()

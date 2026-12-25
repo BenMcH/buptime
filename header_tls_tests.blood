@@ -233,6 +233,8 @@ test "probe_http HTTPS Host override trusts injected root and sends large header
         m.headers = serialize_request_headers(hdrs)
         let res: ProbeResult = scope {
             let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                // HTTP probe first, then the separate certificate handshake.
+                tls_hdr_serve_one(listener, expected_host.clone(), 8u64)
                 tls_hdr_serve_one(listener, expected_host.clone(), 8u64)
             }
             let r: ProbeResult = probe_http(m)
@@ -241,5 +243,6 @@ test "probe_http HTTPS Host override trusts injected root and sends large header
         }
         assert res.ok
         assert res.status_code == 200i64
+        assert res.cert_not_after == 4_000_000_000i64
     }
 }

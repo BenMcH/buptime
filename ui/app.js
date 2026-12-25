@@ -1867,7 +1867,7 @@
     openModalRoute(modalPath, base, () => openMonitorForm(monitor, { fallback: base }));
   }
   function openMonitorForm(monitor, modalOpts) {
-    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', headers: [], push_grace_sec: 60, notes: '', member_ids: [] };
+    const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', headers: [], push_grace_sec: 60, cert_warn_days: 14, notes: '', member_ids: [] };
     const isEdit = !!(monitor && monitor.id);
     const opts = modalOpts || {};
     const kinds = [
@@ -1945,6 +1945,8 @@
             '<div class="header-rows" id="mf-headers">' + headerRowsHtml + '</div>' +
             '<div class="header-actions"><button type="button" class="btn ghost sm" id="mf-add-header">+ Add header</button></div>' +
           '</div>' +
+          '<div class="field" id="mf-cert-wrap"><label for="mf-cert-warn">TLS certificate warning days</label><input id="mf-cert-warn" type="number" min="0" max="3650" value="' + attr(Number.isFinite(Number(m.cert_warn_days)) ? Number(m.cert_warn_days) : 14) + '">' +
+            '<span class="hint">Warn when an HTTPS certificate has this many days left. 0 disables pre-expiry warnings; expired certificates still alert. Certificate alerts use channels with on down enabled.</span></div>' +
         '</div>' +
         '<div class="field" id="mf-keyword-wrap"><label for="mf-keyword" id="mf-keyword-label">Keyword in body (optional)</label><input id="mf-keyword" type="text" maxlength="500" value="' + attr(m.keyword || '') + '"></div>' +
         '<div class="field"><label for="mf-notes">Notes (optional)</label><textarea id="mf-notes" maxlength="4000">' + esc(m.notes || '') + '</textarea></div>' +
@@ -2055,6 +2057,7 @@
         keyword: (isHttp || isDns) ? body.querySelector('#mf-keyword').value : '',
         dns_type: isDns ? body.querySelector('#mf-dns-type').value : 'A',
         dns_server: isDns ? body.querySelector('#mf-dns-server').value.trim() : '',
+        cert_warn_days: Number((body.querySelector('#mf-cert-warn').value || '') === '' ? 14 : body.querySelector('#mf-cert-warn').value),
         headers,
         notes: body.querySelector('#mf-notes').value,
         member_ids: isGroup ? pickedMembers : [],
@@ -2270,6 +2273,38 @@
         '<p class="muted small" style="margin:10px 0 0">Anyone with this URL can send heartbeats. Keep it secret, use HTTPS when jobs run over a network, and regenerate it if it may have leaked. The token is stored in SQLite and returned only on authenticated admin requests.</p>' +
       '</section>';
     }
+    let certHtml = '';
+    const usesTls = m.kind === 'https' || /^https:\/\//i.test(String(m.target || ''));
+    if (usesTls) {
+      const cs = String(m.cert_expiry_state || 'unavailable');
+      const rawDays = m.cert_days_remaining;
+      const days = rawDays == null ? null : Number(rawDays);
+      const certPill = cs === 'expired'
+        ? '<span class="pill down">EXPIRED</span>'
+        : cs === 'warning'
+          ? '<span class="pill warn">WARNING</span>'
+          : cs === 'valid'
+            ? '<span class="pill up">VALID</span>'
+            : '<span class="pill badge">UNAVAILABLE</span>';
+      let certDetail = '<span class="muted small">No certificate expiry collected yet. Reachable HTTPS probes report the leaf certificate expiry; unreachable probes keep the last known value.</span>';
+      if (cs !== 'unavailable' && Number(m.cert_not_after) > 0) {
+        const dayWord = days != null && Math.abs(days) === 1 ? 'day' : 'days';
+        const daysText = days == null || !Number.isFinite(days)
+          ? 'days remaining unavailable'
+          : days < 0
+            ? 'expired ' + esc(Math.abs(days)) + ' ' + dayWord + ' ago'
+            : esc(days) + ' ' + dayWord + ' remaining';
+        certDetail = 'Expires ' + esc(fmtTime(m.cert_not_after)) + ' · ' + daysText;
+      }
+      const warnDays = Number.isFinite(Number(m.cert_warn_days)) ? Number(m.cert_warn_days) : 14;
+      certHtml = '<section class="card glass cert-card" aria-labelledby="md-cert-title">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:6px">' +
+          '<h2 class="section-title" id="md-cert-title" style="margin:0">TLS certificate</h2>' + certPill +
+        '</div>' +
+        '<p class="muted small" style="margin:0">' + certDetail + '</p>' +
+        '<p class="muted small" style="margin:6px 0 0">Warning threshold: ' + esc(warnDays) + ' day' + (warnDays === 1 ? '' : 's') + '. Certificate alerts use channels with “on down” enabled.</p>' +
+      '</section>';
+    }
     let analyticsHtml = '';
     if (an) {
       const sel = stats[range] || {};
@@ -2338,6 +2373,7 @@
       (detail.silence_end ? '<p class="muted">Alerts silenced from ' + esc(fmtTime(detail.silence_start)) + ' until ' + esc(fmtTime(detail.silence_end)) + '</p>' : '') +
       groupHtml +
       pushHtml +
+      certHtml +
       ((detail.incidents || []).length ? '<section class="card glass"><h2 class="section-title">Incidents</h2>' +
         detail.incidents.slice(0, 5).map(i => '<div class="incident-row ' + (i.end ? 'resolved' : 'ongoing') + '">' +
           '<div class="incident-main">' + esc(fmtShortStamp(i.start)) + ' · ' + esc(fmtDuration((i.end || Math.floor(Date.now()/1000)) - i.start)) +
@@ -3235,6 +3271,19 @@
               }
             }
             const avg24 = num(s24.samples, 0) > 0 ? Number(s24.avg_ms) : NaN;
+            let certPublicHtml = '';
+            if (m.cert_expiry_state && m.cert_expiry_state !== 'unavailable') {
+              const cs = String(m.cert_expiry_state);
+              const rawDays = m.cert_days_remaining;
+              const days = rawDays == null ? null : Number(rawDays);
+              const certLabel = cs === 'expired' ? 'TLS certificate expired' : cs === 'warning' ? 'TLS certificate warning' : 'TLS certificate valid';
+              let daysText = '';
+              if (days != null && Number.isFinite(days)) {
+                const dayWord = Math.abs(days) === 1 ? 'day' : 'days';
+                daysText = days < 0 ? ' · expired ' + Math.abs(days) + ' ' + dayWord + ' ago' : ' · ' + days + ' ' + dayWord + ' remaining';
+              }
+              certPublicHtml = '<div class="pub-cert ' + esc(cs) + '">' + esc(certLabel + daysText) + '</div>';
+            }
             const cardClass = 'pub-monitor glass' + (st === 'down' ? ' down' : st === 'pending' ? ' pending' : '');
             html += '<article class="' + cardClass + '" data-key="pub-monitor-' + attr(m.id || m.name || '') + '">' +
               '<div class="pub-mon-head">' +
@@ -3250,6 +3299,7 @@
                 '</div>' +
               '</div>' +
               groupHtml +
+              certPublicHtml +
               '<div class="pub-metrics">' +
                 '<div class="pub-uptime-main">' +
                   '<div class="pub-uptime-label">24h uptime</div>' +

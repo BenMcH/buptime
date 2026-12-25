@@ -366,6 +366,8 @@ priv fn event_headline(ev: NotifyEvent) -> str {
     else if ev.event == "up" { "UP" }
     else if ev.event == "test" { "TEST" }
     else if ev.event == "escalation" { "ESCALATION" }
+    else if ev.event == "cert_warning" { "CERT WARNING" }
+    else if ev.event == "cert_expired" { "CERT EXPIRED" }
     else { "NOTICE" }
 }
 
@@ -386,6 +388,10 @@ pub fn event_text(ev: NotifyEvent) -> str {
         "DEGRADED ${ev.monitor_name}: ${ev.message} (${latency} ms)"
     } else if ev.event == "escalation" {
         "ESCALATION ${ev.monitor_name}: ${ev.message}"
+    } else if ev.event == "cert_warning" {
+        "CERT WARNING ${ev.monitor_name}: ${ev.message}"
+    } else if ev.event == "cert_expired" {
+        "CERT EXPIRED ${ev.monitor_name}: ${ev.message}"
     } else {
         "NOTICE ${ev.monitor_name}: ${ev.message}"
     }
@@ -444,7 +450,8 @@ priv fn send_discord(root: std.json.DocNode, ev: NotifyEvent) -> SendResult need
         w.begin_object()
         w.field_str("title", "${event_headline(ev)} ${ev.monitor_name}")
         w.field_str("description", text)
-        w.field_u64("color", if ev.event == "up" { 0x2f9e44u64 } else { 0xc8102eu64 })
+        let color: u64 = if ev.event == "up" { 0x2f9e44u64 } else if ev.event == "cert_warning" { 0xe9b65cu64 } else { 0xc8102eu64 }
+        w.field_u64("color", color)
         w.field_i64("timestamp", ev.timestamp)
         w.end_object()
         w.end_array()

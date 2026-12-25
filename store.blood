@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS monitors (
   push_grace_sec INTEGER NOT NULL DEFAULT 60,
   push_token TEXT NOT NULL DEFAULT '',
   push_last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+  cert_not_after INTEGER NOT NULL DEFAULT 0,
+  cert_warn_days INTEGER NOT NULL DEFAULT 14,
+  cert_alert_state TEXT NOT NULL DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
   last_status TEXT NOT NULL DEFAULT 'pending',
   last_latency_ms REAL NOT NULL DEFAULT 0,
@@ -157,7 +160,7 @@ priv struct IdPosRow {
     priv monitor_id: i64,
 }
 
-const MONITOR_COLS: str = "id, name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, push_grace_sec, push_token, push_last_heartbeat_at, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at"
+const MONITOR_COLS: str = "id, name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, push_grace_sec, push_token, push_last_heartbeat_at, cert_not_after, cert_warn_days, cert_alert_state, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at"
 const HEARTBEAT_COLS: str = "id, monitor_id, ts, status, latency_ms, status_code, message"
 const CHANNEL_COLS: str = "id, name, kind, config, enabled, created_at, updated_at"
 const PAGE_COLS: str = "id, slug, title, description, logo_url, accent_color, visible, created_at, updated_at"
@@ -188,6 +191,9 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     ensure_monitor_column("push_grace_sec", "INTEGER NOT NULL DEFAULT 60")?
     ensure_monitor_column("push_token", "TEXT NOT NULL DEFAULT ''")?
     ensure_monitor_column("push_last_heartbeat_at", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_monitor_column("cert_not_after", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_monitor_column("cert_warn_days", "INTEGER NOT NULL DEFAULT 14")?
+    ensure_monitor_column("cert_alert_state", "TEXT NOT NULL DEFAULT ''")?
     ensure_monitor_column("manual_pending", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("revision", "INTEGER NOT NULL DEFAULT 0")?
     ensure_monitor_column("check_requested_at", "INTEGER NOT NULL DEFAULT 0")?
@@ -290,6 +296,9 @@ priv struct MonitorSnapshotRow {
     priv push_grace_sec: i64
     priv push_token: str
     priv push_last_heartbeat_at: i64
+    priv cert_not_after: i64
+    priv cert_warn_days: i64
+    priv cert_alert_state: str
     priv notes: str
     priv last_status: str
     priv last_latency_ms: f64
@@ -330,6 +339,9 @@ priv fn snapshot_from_row(r: view MonitorSnapshotRow) -> MonitorSnapshot {
             push_grace_sec: r.push_grace_sec,
             push_token: r.push_token.clone(),
             push_last_heartbeat_at: r.push_last_heartbeat_at,
+            cert_not_after: r.cert_not_after,
+            cert_warn_days: r.cert_warn_days,
+            cert_alert_state: r.cert_alert_state.clone(),
             notes: r.notes.clone(),
             last_status: r.last_status.clone(),
             last_latency_ms: r.last_latency_ms,
@@ -482,6 +494,9 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
                 sql.int(input.push_grace_sec),
                 sql.text(input.push_token.clone()),
                 sql.int(0i64),
+                sql.int(0i64),
+                sql.int(input.cert_warn_days),
+                sql.text("".clone()),
                 sql.text(input.notes.clone()),
                 sql.text("pending"),
                 sql.real(0.0),
@@ -492,7 +507,7 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
                 sql.int(now),
             ]
             let row: MonitorRow = sql.returning_one<MonitorRow>(
-                "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, push_grace_sec, push_token, push_last_heartbeat_at, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
+                "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, push_grace_sec, push_token, push_last_heartbeat_at, cert_not_after, cert_warn_days, cert_alert_state, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
                 params,
             )?
             if input.kind == "group" {
@@ -506,6 +521,7 @@ pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> Moni
 pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64) -> Option<MonitorRow> needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> Option<MonitorRow> {
         provide { sql.InTx(tx.id()) } {
+            let previous: Option<MonitorRow> = get_monitor(id)?
             let params: [sql.Val] = [
                 sql.text(input.name.clone()),
                 sql.text(input.kind.clone()),
@@ -524,13 +540,14 @@ pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64
                 sql.int(input.push_grace_sec),
                 sql.text(input.push_token.clone()),
                 sql.text(input.kind.clone()),
+                sql.int(input.cert_warn_days),
                 sql.text(input.notes.clone()),
                 sql.int(next_check_at),
                 sql.int(now),
                 sql.int(id),
             ]
             let updated: Option<MonitorRow> = sql.returning_opt<MonitorRow>(
-                "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, push_grace_sec=?, push_token=?, push_last_heartbeat_at=CASE WHEN kind='push' AND ?='push' THEN push_last_heartbeat_at ELSE 0 END, notes=?, next_check_at=?, updated_at=?, revision=revision+1 WHERE id=? RETURNING ${MONITOR_COLS}",
+                "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, push_grace_sec=?, push_token=?, push_last_heartbeat_at=CASE WHEN kind='push' AND ?='push' THEN push_last_heartbeat_at ELSE 0 END, cert_warn_days=?, notes=?, next_check_at=?, updated_at=?, revision=revision+1 WHERE id=? RETURNING ${MONITOR_COLS}",
                 params,
             )?
             if updated is .Some(_) {
@@ -538,6 +555,13 @@ pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64
                     set_group_member_ids_in_tx(id, input.member_ids)?
                 } else {
                     let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(id)])?
+                }
+                if previous is .Some(prev) && (prev.kind != input.kind || prev.target != input.target) {
+                    let _ = sql.exec(
+                        "UPDATE monitors SET cert_not_after=0, cert_alert_state='' WHERE id=?",
+                        [sql.int(id)],
+                    )?
+                    return get_monitor(id)?
                 }
             }
             updated
@@ -735,7 +759,9 @@ pub struct LinkedChannelRow {
 }
 
 pub fn list_linked_channels(monitor_id: i64, event: str) -> Vec<LinkedChannelRow> needs { sql.Db } fails { sql.Error } {
-    let cond: str = if event == "down" { "mn.on_down = 1" } else { "mn.on_up = 1" }
+    // Certificate warning/expired alerts ride the existing on_down trigger for
+    // backward compatibility with links created before certificate monitoring.
+    let cond: str = if event == "down" || event == "cert_warning" || event == "cert_expired" { "mn.on_down = 1" } else { "mn.on_up = 1" }
     sql.query_as<LinkedChannelRow>(
         "SELECT nc.id AS id, nc.name AS name, nc.kind AS kind, nc.config AS config, nc.enabled AS enabled, mn.on_down AS on_down, mn.on_up AS on_up FROM notification_channels nc JOIN monitor_notifications mn ON mn.channel_id = nc.id WHERE mn.monitor_id = ? AND nc.enabled = 1 AND ${cond} ORDER BY nc.id ASC",
         [sql.int(monitor_id)],

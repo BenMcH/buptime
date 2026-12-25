@@ -1,0 +1,704 @@
+namespace buptime
+
+priv fn ct_key(tag: u8) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    key[0] = tag
+    key[31] = tag
+    key
+}
+
+priv fn ct_serial(tag: u8) -> [u8; 16] {
+    let serial: [u8; 16] = [0u8; 16]
+    serial[0] = 0x80u8
+    serial[15] = tag
+    serial
+}
+
+priv fn ct_ts(sec: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: sec * 1_000_000_000i64 }
+}
+
+priv fn ct_root_validity() -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: ct_ts(1_600_000_000i64),
+        not_after: ct_ts(4_000_000_000i64),
+    }
+}
+
+priv fn ct_root_der() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "buptime certificate test root",
+        key: ct_key(1),
+        serial: ct_serial(0),
+        validity: ct_root_validity(),
+    })?
+}
+
+priv fn ct_has_header_end(bs: [u8]) -> bool {
+    if bs.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 < bs.len() {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ct_serve_one(listener: std.os.Fd, validity: tls.CertValidity) needs { std.sys.Net, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    let .Some(conn) = conn_opt else { return }
+    let root_der: Vec<u8> = try { ct_root_der()? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let leaf_der: Vec<u8> = try {
+        tls.cert_leaf_p256("127.0.0.1", validity, root_der.view_of(), ct_key(1), ct_key(2), ct_serial(5))?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let chain: Vec<u8> = tls.cert_pem(leaf_der.view_of())
+    let root_pem: Vec<u8> = tls.cert_pem(root_der.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem: Vec<u8> = try { tls.p256_pkcs8_pem(ct_key(2))? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), ["localhost".clone()])?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let srv: tls.TlsServer = try {
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1".clone()] })?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        },
+    }
+    let seed: [u8; 32] = ct_key(7)
+    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move conn, seed)
+    srv.close()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
+        if std.sys.Clock.now() >= deadline {
+            cur.close()
+            return
+        }
+        let drive: tls.io.Drive = try {
+            cur.advance()?
+        } catch {
+            _ => return,
+        }
+        match drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            },
+        }
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+    while !ct_has_header_end(rx.view_of()) {
+        if std.sys.Clock.now() >= deadline {
+            stream.close()
+            return
+        }
+        tmp.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.read(mut tmp)
+        stream = next
+        match flow {
+            .Moved { .. } => {
+                rx.push_bytes(tmp.view_of())
+                if rx.len() > 131072u64 {
+                    stream.close()
+                    return
+                }
+            },
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ended => {
+                stream.close()
+                return
+            },
+            .Failed { error: _ } => {
+                stream.close()
+                return
+            },
+        }
+    }
+    let body: str = "cert-ok".clone()
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.len)
+    tx.push_str(resp)
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.write(tx.view_range(sent, tx.len()))
+        stream = next
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 {
+                    stream.close()
+                    return
+                }
+                sent += n
+                let flushing: bool = true
+                while flushing {
+                    match stream.flush() {
+                        .Done => flushing = false,
+                        .Pending => std.sys.Clock.sleep(std.time.millis(1)),
+                        .Failed { error: _ } => {
+                            stream.close()
+                            return
+                        },
+                    }
+                }
+            },
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1)),
+            .Ended => {
+                stream.close()
+                return
+            },
+            .Failed { error: _ } => {
+                stream.close()
+                return
+            },
+        }
+    }
+    stream.close()
+}
+
+priv fn ct_serve(listener: std.os.Fd, validity: tls.CertValidity, count: i64) needs { std.sys.Net, std.sys.Clock } {
+    let i: i64 = 0i64
+    while i < count {
+        ct_serve_one(listener, validity)
+        i += 1i64
+    }
+}
+
+priv fn ct_install_root() needs { std.sys.TlsRoots.TestControl } fails { tls.CertWriteError } {
+    let root_der: Vec<u8> = ct_root_der()?
+    let root_pem: Vec<u8> = tls.cert_pem(root_der.view_of())
+    std.sys.TlsRoots.Test.set_pem(root_pem.view_of())
+}
+
+priv fn ct_reserve_closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+        std.sys.ListenOptions { backlog: 1i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn ct_probe_input(name: str, target: str, warn_days: i64) -> MonitorInput {
+    let input: MonitorInput = MonitorInput {
+        name: name.clone(),
+        kind: "https".clone(),
+        target: target.clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 3000i64,
+        retries: 1i64,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        push_grace_sec: 60i64,
+        push_token: "".clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+        cert_warn_days: warn_days,
+    }
+    input
+}
+
+priv fn ct_completion(monitor_id: i64, ok: bool, cert_not_after: i64, ts: i64) -> Option<ProbeCompletion> needs { sql.Db } fails { sql.Error } {
+    let meta_opt: Option<MonitorMeta> = get_monitor_meta(monitor_id)?
+    let .Some(meta) = meta_opt else { return .None }
+    .Some(ProbeCompletion {
+        monitor_id,
+        revision: meta.revision,
+        check_requested_at: meta.check_requested_at,
+        ok,
+        latency_ms: 10.0,
+        status_code: if ok { 200i64 } else { 0i64 },
+        message: if ok { "".clone() } else { "TLS error: certificate expired".clone() },
+        finished_at: ts,
+        cert_not_after,
+    })
+}
+
+@derive(sql.Row)
+priv struct CtAlertRow {
+    priv event: str,
+    priv message: str,
+    priv channel_id: i64,
+}
+
+priv fn ct_alerts() -> Vec<CtAlertRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<CtAlertRow>(
+        "SELECT event, message, channel_id FROM notification_outbox WHERE event IN ('cert_warning','cert_expired') ORDER BY id ASC",
+        [],
+    )?
+}
+
+test "certificate expiry pure helpers compute states, days and UTC dates" {
+    assert cert_expiry_state(0i64, 1000i64, 14i64) == "unavailable"
+    assert cert_expiry_state(-5i64, 1000i64, 14i64) == "unavailable"
+    assert cert_expiry_state(1000i64 + 30i64 * 86_400i64, 1000i64, 14i64) == "valid"
+    assert cert_expiry_state(1000i64 + 14i64 * 86_400i64, 1000i64, 14i64) == "warning"
+    assert cert_expiry_state(1000i64 + 14i64 * 86_400i64 + 1i64, 1000i64, 14i64) == "valid"
+    assert cert_expiry_state(1000i64, 1000i64, 14i64) == "warning"
+    assert cert_expiry_state(999i64, 1000i64, 14i64) == "expired"
+    assert cert_expiry_state(1000i64 + 86_400i64, 1000i64, 0i64) == "valid"
+    assert cert_expiry_state(999i64, 1000i64, 0i64) == "expired"
+
+    assert cert_days_remaining(0i64, 1000i64) is .None
+    assert cert_days_remaining(1000i64 + 14i64 * 86_400i64, 1000i64) == .Some(14i64)
+    assert cert_days_remaining(1000i64 + 13i64 * 86_400i64 + 1i64, 1000i64) == .Some(14i64)
+    assert cert_days_remaining(1000i64 + 3600i64, 1000i64) == .Some(1i64)
+    assert cert_days_remaining(999i64, 1000i64) == .Some(-1i64)
+    assert cert_days_remaining(1_000_000_000i64 - 86_401i64, 1_000_000_000i64) == .Some(-2i64)
+
+    assert cert_format_utc_date(0i64) == "1970-01-01"
+    assert cert_format_utc_date(1_700_000_000i64) == "2023-11-14"
+    assert std.text.contains(cert_warning_message(1_700_000_000i64, 1_700_000_000i64 - 2i64 * 86_400i64), "2023-11-14")
+    assert std.text.contains(cert_expired_message(1_700_000_000i64), "2023-11-14")
+    assert target_is_https("https://example.test/".clone())
+    assert !target_is_https("http://example.test/".clone())
+}
+
+test "certificate alerts deduplicate, route on_down, retain on unreachable and re-alert after renewal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let t0: i64 = 1_700_000_000i64
+        let input: MonitorInput = ct_probe_input("Cert Site", "https://cert.example.test/health", 14i64)
+        input.timeout_ms = 3000i64
+        let m: MonitorRow = insert_monitor(input, t0, t0 + 60i64)?
+        let down_ch = insert_channel("Down only", "webhook", "{\"url\":\"http://hook.test/down\"}", true, t0)?
+        let up_ch = insert_channel("Up only", "webhook", "{\"url\":\"http://hook.test/up\"}", true, t0)?
+        let links: Vec<MonitorChannelRow> = Vec.new()
+        links.push(MonitorChannelRow { monitor_id: m.id, channel_id: down_ch.id, on_down: 1i64, on_up: 0i64 })
+        links.push(MonitorChannelRow { monitor_id: m.id, channel_id: up_ch.id, on_down: 0i64, on_up: 1i64 })
+        set_monitor_channels(m.id, links)?
+
+        let cert1: i64 = t0 + 30i64 * 86_400i64
+        let .Some(comp1) = ct_completion(m.id, true, cert1, t0)? else { assert false; return }
+        let r1: ProbeApplyResult = apply_probe_completion(comp1)?
+        assert r1.applied
+        assert ct_alerts()?.len() == 0u64
+        let .Some(m1) = get_monitor(m.id)? else { assert false; return }
+        assert m1.cert_not_after == cert1
+        assert m1.cert_alert_state == ""
+
+        // Crossing the 14-day threshold queues one warning to on_down channels only.
+        let t_warn: i64 = t0 + 17i64 * 86_400i64
+        let .Some(comp2) = ct_completion(m.id, true, cert1, t_warn)? else { assert false; return }
+        let r2: ProbeApplyResult = apply_probe_completion(comp2)?
+        assert r2.queued_notifications >= 1i64
+        let a2: Vec<CtAlertRow> = ct_alerts()?
+        assert a2.len() == 1u64
+        let .Some(w1) = a2.get_view(0) else { assert false; return }
+        assert w1.event == "cert_warning" && w1.channel_id == down_ch.id
+        assert std.text.contains(w1.message, "certificate expires")
+        assert !std.text.contains(w1.message, "cert.example.test")
+        let .Some(m2) = get_monitor(m.id)? else { assert false; return }
+        assert m2.cert_alert_state == "warning"
+        assert cert_expiry_state(m2.cert_not_after, t_warn, m2.cert_warn_days) == "warning"
+
+        // Repeated probes while still in warning do not spam.
+        let .Some(comp3) = ct_completion(m.id, true, cert1, t_warn + 60i64)? else { assert false; return }
+        let _ = apply_probe_completion(comp3)?
+        let .Some(comp4) = ct_completion(m.id, true, cert1, t_warn + 120i64)? else { assert false; return }
+        let _ = apply_probe_completion(comp4)?
+        assert ct_alerts()?.len() == 1u64
+
+        // An unreachable probe (cert_not_after 0) keeps the last known expiry and state.
+        let .Some(comp5) = ct_completion(m.id, false, 0i64, t_warn + 180i64)? else { assert false; return }
+        let _ = apply_probe_completion(comp5)?
+        let .Some(m_unreach) = get_monitor(m.id)? else { assert false; return }
+        assert m_unreach.cert_not_after == cert1
+        assert m_unreach.cert_alert_state == "warning"
+        assert ct_alerts()?.len() == 1u64
+
+        // Renewal beyond the threshold clears dedup state without alerting.
+        let cert2: i64 = t_warn + 200i64 + 90i64 * 86_400i64
+        let .Some(comp6) = ct_completion(m.id, true, cert2, t_warn + 200i64)? else { assert false; return }
+        let _ = apply_probe_completion(comp6)?
+        let .Some(m_renewed) = get_monitor(m.id)? else { assert false; return }
+        assert m_renewed.cert_not_after == cert2
+        assert m_renewed.cert_alert_state == ""
+        assert ct_alerts()?.len() == 1u64
+
+        // A future crossing of the renewed certificate alerts again.
+        let t_warn2: i64 = cert2 - 10i64 * 86_400i64
+        let .Some(comp7) = ct_completion(m.id, true, cert2, t_warn2)? else { assert false; return }
+        let _ = apply_probe_completion(comp7)?
+        let a3: Vec<CtAlertRow> = ct_alerts()?
+        assert a3.len() == 2u64
+        let .Some(w2) = a3.get_view(1) else { assert false; return }
+        assert w2.event == "cert_warning" && w2.channel_id == down_ch.id
+
+        // Expiry alerts once, then repeated expired probes stay quiet.
+        let t_exp: i64 = cert2 + 1i64
+        let .Some(comp8) = ct_completion(m.id, false, cert2, t_exp)? else { assert false; return }
+        let _ = apply_probe_completion(comp8)?
+        let a4: Vec<CtAlertRow> = ct_alerts()?
+        assert a4.len() == 3u64
+        let .Some(e1) = a4.get_view(2) else { assert false; return }
+        assert e1.event == "cert_expired" && e1.channel_id == down_ch.id
+        assert std.text.contains(e1.message, "certificate expired on")
+        let .Some(m_exp) = get_monitor(m.id)? else { assert false; return }
+        assert m_exp.cert_alert_state == "expired"
+        let .Some(comp9) = ct_completion(m.id, false, cert2, t_exp + 60i64)? else { assert false; return }
+        let _ = apply_probe_completion(comp9)?
+        assert ct_alerts()?.len() == 3u64
+        assert list_linked_channels(m.id, "cert_warning".clone())?.len() == 1u64
+        assert list_linked_channels(m.id, "cert_expired".clone())?.len() == 1u64
+        let up_only: Vec<LinkedChannelRow> = list_linked_channels(m.id, "up".clone())?
+        assert up_only.len() == 1u64
+        let .Some(up_row) = up_only.get_view(0) else { assert false; return }
+        assert up_row.id == up_ch.id
+
+        // Expired state resets on renewal beyond threshold and can warn again.
+        let cert3: i64 = t_exp + 30i64 * 86_400i64
+        let .Some(comp10) = ct_completion(m.id, true, cert3, t_exp + 60i64)? else { assert false; return }
+        let _ = apply_probe_completion(comp10)?
+        let .Some(m_reset) = get_monitor(m.id)? else { assert false; return }
+        assert m_reset.cert_alert_state == ""
+        let t_warn3: i64 = cert3 - 5i64 * 86_400i64
+        let .Some(comp11) = ct_completion(m.id, true, cert3, t_warn3)? else { assert false; return }
+        let _ = apply_probe_completion(comp11)?
+        assert ct_alerts()?.len() == 4u64
+
+        // cert_warn_days=0 disables warnings but expiry still alerts once.
+        let zero_input: MonitorInput = ct_probe_input("No warn", "https://nowarn.example.test/", 0i64)
+        let zero: MonitorRow = insert_monitor(zero_input, t0, t0 + 60i64)?
+        let zlinks: Vec<MonitorChannelRow> = [MonitorChannelRow { monitor_id: zero.id, channel_id: down_ch.id, on_down: 1i64, on_up: 0i64 }]
+        set_monitor_channels(zero.id, zlinks)?
+        let .Some(z_comp1) = ct_completion(zero.id, true, t0 + 5i64 * 86_400i64, t0)? else { assert false; return }
+        let _ = apply_probe_completion(z_comp1)?
+        assert cert_expiry_state(t0 + 5i64 * 86_400i64, t0, 0i64) == "valid"
+        assert ct_alerts()?.len() == 4u64
+        let .Some(z_comp2) = ct_completion(zero.id, false, t0 - 1i64, t0)? else { assert false; return }
+        let _ = apply_probe_completion(z_comp2)?
+        let a5: Vec<CtAlertRow> = ct_alerts()?
+        assert a5.len() == 5u64
+        let .Some(ze) = a5.get_view(4) else { assert false; return }
+        assert ze.event == "cert_expired" && ze.channel_id == down_ch.id
+    }
+}
+
+test "certificate config defaults validate, migrate old databases and reset on endpoint change" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        // Simulate an existing database created before certificate columns existed.
+        sql.exec_script("""
+CREATE TABLE monitors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  port INTEGER NOT NULL DEFAULT 0,
+  interval_sec INTEGER NOT NULL DEFAULT 60,
+  timeout_ms INTEGER NOT NULL DEFAULT 10000,
+  retries INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  method TEXT NOT NULL DEFAULT 'GET',
+  expected_status INTEGER NOT NULL DEFAULT 0,
+  keyword TEXT NOT NULL DEFAULT '',
+  dns_type TEXT NOT NULL DEFAULT 'A',
+  dns_server TEXT NOT NULL DEFAULT '',
+  headers TEXT NOT NULL DEFAULT '[]',
+  push_grace_sec INTEGER NOT NULL DEFAULT 60,
+  push_token TEXT NOT NULL DEFAULT '',
+  push_last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  last_status TEXT NOT NULL DEFAULT 'pending',
+  last_latency_ms REAL NOT NULL DEFAULT 0,
+  last_checked_at INTEGER NOT NULL DEFAULT 0,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  next_check_at INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0,
+  check_requested_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+INSERT INTO monitors(name, kind, target, created_at, updated_at)
+VALUES('Legacy HTTPS', 'https', 'https://legacy.example.test/', 100, 100);
+""")?
+        init_schema()?
+        init_schema()?
+        let .Some(legacy) = get_monitor(1i64)? else { assert false; return }
+        assert legacy.cert_not_after == 0i64
+        assert legacy.cert_warn_days == 14i64
+        assert legacy.cert_alert_state == ""
+
+        let blank: MonitorRow = blank_monitor()
+        let create_default: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\"}")?
+        let in_default: MonitorInput = parse_monitor_input(create_default.root(), blank, true)?
+        assert in_default.cert_warn_days == 14i64
+        assert in_default.kind == "https" && in_default.target == "https://a.example.test/"
+
+        let zero_doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\",\"cert_warn_days\":0}")?
+        let in_zero: MonitorInput = parse_monitor_input(zero_doc.root(), blank, true)?
+        assert in_zero.cert_warn_days == 0i64
+        let max_doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\",\"cert_warn_days\":3650}")?
+        let in_max: MonitorInput = parse_monitor_input(max_doc.root(), blank, true)?
+        assert in_max.cert_warn_days == 3650i64
+        let null_doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\",\"cert_warn_days\":null}")?
+        let in_null: MonitorInput = parse_monitor_input(null_doc.root(), blank, true)?
+        assert in_null.cert_warn_days == 14i64
+
+        let neg_rejected: bool = try {
+            let d: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\",\"cert_warn_days\":-1}")?
+            let _ = parse_monitor_input(d.root(), blank, true)?
+            false
+        } catch { _ => true }
+        assert neg_rejected
+        let high_rejected: bool = try {
+            let d: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\",\"cert_warn_days\":3651}")?
+            let _ = parse_monitor_input(d.root(), blank, true)?
+            false
+        } catch { _ => true }
+        assert high_rejected
+        let type_rejected: bool = try {
+            let d: std.json.Doc = std.json.Doc.parse("{\"name\":\"HTTPS\",\"kind\":\"https\",\"target\":\"https://a.example.test/\",\"cert_warn_days\":\"14\"}")?
+            let _ = parse_monitor_input(d.root(), blank, true)?
+            false
+        } catch { _ => true }
+        assert type_rejected
+
+        let stored_input: MonitorInput = ct_probe_input("Stored HTTPS", "https://stored.example.test/", 21i64)
+        let stored: MonitorRow = insert_monitor(stored_input, 1000i64, 1060i64)?
+        let update_doc: std.json.Doc = std.json.Doc.parse("{\"name\":\"Stored HTTPS Renamed\"}")?
+        let update_input: MonitorInput = parse_monitor_input(update_doc.root(), stored, false)?
+        assert update_input.cert_warn_days == 21i64
+        let null_update: std.json.Doc = std.json.Doc.parse("{\"cert_warn_days\":null}")?
+        let null_input: MonitorInput = parse_monitor_input(null_update.root(), stored, false)?
+        assert null_input.cert_warn_days == 14i64
+
+        // Endpoint changes clear inherited certificate metadata; unrelated edits preserve it.
+        let _ = sql.exec("UPDATE monitors SET cert_not_after=12345, cert_alert_state='warning' WHERE id=?", [sql.int(stored.id)])?
+        let same_target: MonitorInput = ct_probe_input("Stored HTTPS Renamed", "https://stored.example.test/", 21i64)
+        let updated_same: Option<MonitorRow> = update_monitor(stored.id, same_target, 1100i64, 1160i64)?
+        let .Some(row_same) = updated_same else { assert false; return }
+        assert row_same.cert_not_after == 12345i64 && row_same.cert_alert_state == "warning"
+        let changed_target: MonitorInput = ct_probe_input("Stored HTTPS Renamed", "https://new.example.test/", 21i64)
+        let updated_changed: Option<MonitorRow> = update_monitor(stored.id, changed_target, 1200i64, 1260i64)?
+        let .Some(row_changed) = updated_changed else { assert false; return }
+        assert row_changed.cert_not_after == 0i64 && row_changed.cert_alert_state == ""
+    }
+}
+
+test "certificate admin fields expose expiry while public status stays target and secret safe" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let t0: i64 = now_sec()
+        let input: MonitorInput = ct_probe_input("Secret TLS", "https://secret-target.example.test/private?token=abc", 14i64)
+        input.headers = serialize_request_headers([
+            RequestHeader { name: "Authorization".clone(), value: "Bearer super-secret-header".clone() },
+            RequestHeader { name: "Host".clone(), value: "virtual.example.test".clone() },
+        ])
+        let m: MonitorRow = insert_monitor(input, t0, t0 + 60i64)?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/down\"}", true, t0)?
+        let links: Vec<MonitorChannelRow> = [MonitorChannelRow { monitor_id: m.id, channel_id: ch.id, on_down: 1i64, on_up: 0i64 }]
+        set_monitor_channels(m.id, links)?
+        let cert_not_after: i64 = t0 + 3i64 * 86_400i64
+        let .Some(comp) = ct_completion(m.id, true, cert_not_after, t0)? else { assert false; return }
+        let _ = apply_probe_completion(comp)?
+        let .Some(row) = get_monitor(m.id)? else { assert false; return }
+
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        write_monitor_fields(mut w, row)
+        w.end_object()
+        let admin_json: str = w.finish()
+        assert std.text.contains(admin_json, "\"cert_not_after\":${cert_not_after}")
+        assert std.text.contains(admin_json, "\"cert_warn_days\":14")
+        assert std.text.contains(admin_json, "\"cert_expiry_state\":\"warning\"")
+        assert std.text.contains(admin_json, "\"cert_days_remaining\":3")
+
+        let alerts: Vec<CtAlertRow> = ct_alerts()?
+        assert alerts.len() == 1u64
+        let .Some(alert) = alerts.get_view(0) else { assert false; return }
+        assert !std.text.contains(alert.message, "secret-target.example.test")
+        assert !std.text.contains(alert.message, "super-secret-header")
+        assert !std.text.contains(alert.message, "token=abc")
+
+        let page = insert_status_page("ops".clone(), "Ops".clone(), "".clone(), "".clone(), "#c8102e".clone(), true, t0)?
+        let mids: Vec<i64> = [m.id]
+        set_status_page_monitors(page.id, mids)?
+        let date: [u8] = "Thu, 01 Jan 1970 00:00:00 GMT"
+        let tx_pub: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        handle_public_status("ops", "", date, true, mut tx_pub, http.BodyMode.Full)
+        let public_out: str = std.text.from_utf8_lossy(tx_pub.view_of())
+        assert std.text.contains(public_out, "200")
+        assert std.text.contains(public_out, "\"cert_expiry_state\":\"warning\"")
+        assert std.text.contains(public_out, "\"cert_days_remaining\":3")
+        assert !std.text.contains(public_out, "secret-target.example.test")
+        assert !std.text.contains(public_out, "token=abc")
+        assert !std.text.contains(public_out, "super-secret-header")
+        assert !std.text.contains(public_out, "Authorization")
+        assert !std.text.contains(public_out, "virtual.example.test")
+        assert !std.text.contains(public_out, "\"headers\"")
+    }
+}
+
+priv fn ct_https_monitor(port: u16) -> MonitorRow {
+    let m: MonitorRow = blank_monitor()
+    m.kind = "https".clone()
+    m.target = "https://127.0.0.1:${port}/health"
+    m.timeout_ms = 5000i64
+    m.keyword = "cert-ok".clone()
+    m.cert_warn_days = 14i64
+    m
+}
+
+test "HTTPS probe collects valid certificate expiry and near-expiry warning state" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Test,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        ct_install_root()?
+        let now: i64 = now_sec()
+        let not_after: i64 = now + 90i64 * 86_400i64
+        let validity: tls.CertValidity = tls.CertValidity {
+            not_before: ct_ts(now - 3600i64),
+            not_after: ct_ts(not_after),
+        }
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let m: MonitorRow = ct_https_monitor(port)
+        let res: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                ct_serve(listener, validity, 2i64)
+            }
+            let r: ProbeResult = probe_http(m)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert res.ok
+        assert res.status_code == 200i64
+        assert res.cert_not_after == not_after
+        assert cert_expiry_state(res.cert_not_after, now, 14i64) == "valid"
+
+        // Near-expiry validity is still reachable and computes warning state.
+        let near_not_after: i64 = now + 3i64 * 86_400i64
+        let near_validity: tls.CertValidity = tls.CertValidity {
+            not_before: ct_ts(now - 3600i64),
+            not_after: ct_ts(near_not_after),
+        }
+        let near_listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move near_listener)
+        let near_port: u16 = std.sys.Net.local_port(near_listener)?
+        let near_m: MonitorRow = ct_https_monitor(near_port)
+        let near_res: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                ct_serve(near_listener, near_validity, 2i64)
+            }
+            let r: ProbeResult = probe_http(near_m)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert near_res.ok
+        assert near_res.cert_not_after == near_not_after
+        assert cert_expiry_state(near_res.cert_not_after, now, 14i64) == "warning"
+    }
+}
+
+test "HTTPS probe reports expired certificate expiry and safe expired message" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Test,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        ct_install_root()?
+        let now: i64 = now_sec()
+        let expired_at: i64 = now - 10i64 * 86_400i64
+        let validity: tls.CertValidity = tls.CertValidity {
+            not_before: ct_ts(now - 200i64 * 86_400i64),
+            not_after: ct_ts(expired_at),
+        }
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 8i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let m: MonitorRow = ct_https_monitor(port)
+        let res: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                ct_serve(listener, validity, 3i64)
+            }
+            let r: ProbeResult = probe_http(m)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert !res.ok
+        assert std.text.contains(res.message, "certificate expired")
+        assert res.cert_not_after == expired_at
+        assert cert_expiry_state(res.cert_not_after, now, 14i64) == "expired"
+    }
+}
+
+test "HTTPS probe unreachable endpoint preserves no expiry and does not crash" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Test,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        ct_install_root()?
+        let port: u16 = ct_reserve_closed_port()?
+        let m: MonitorRow = ct_https_monitor(port)
+        m.timeout_ms = 800i64
+        let res: ProbeResult = probe_http(m)
+        assert !res.ok
+        assert res.cert_not_after == 0i64
+        assert res.message.len() > 0u64
+    }
+}
