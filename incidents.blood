@@ -1,0 +1,65 @@
+namespace buptime
+
+// Transition triggers run in the same transaction as state changes for both
+// groups and probes. A pending retry is not evidence of recovery.
+pub fn init_incidents() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER NOT NULL DEFAULT 0,
+  acknowledged_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS incident_open ON incidents(monitor_id) WHERE ended_at=0;
+CREATE INDEX IF NOT EXISTS incident_history ON incidents(monitor_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS incident_recent ON incidents(started_at DESC);
+CREATE TRIGGER IF NOT EXISTS incident_begin AFTER UPDATE OF last_status ON monitors
+WHEN NEW.last_status='down' AND NEW.last_checked_at>0
+BEGIN
+  INSERT OR IGNORE INTO incidents(monitor_id,started_at) VALUES(NEW.id,NEW.last_checked_at);
+END;
+CREATE TRIGGER IF NOT EXISTS incident_end AFTER UPDATE OF last_status ON monitors
+WHEN NEW.last_status='up'
+BEGIN
+  UPDATE incidents SET ended_at=NEW.last_checked_at
+  WHERE monitor_id=NEW.id AND ended_at=0 AND started_at<=NEW.last_checked_at;
+END;
+INSERT OR IGNORE INTO incidents(monitor_id,started_at)
+SELECT id,last_checked_at FROM monitors WHERE last_status='down' AND last_checked_at>0;
+""")?
+}
+
+@derive(sql.Row)
+struct IncidentRow {
+    id: i64,
+    monitor_id: i64,
+    started_at: i64,
+    ended_at: i64,
+    acknowledged_at: i64,
+}
+
+pub fn write_incidents(mut w: std.json.Writer, page_id: i64, monitor_id: i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<IncidentRow> = if page_id > 0 {
+        sql.query_as<IncidentRow>("SELECT i.* FROM incidents i JOIN status_page_monitors p ON p.monitor_id=i.monitor_id WHERE p.page_id=? ORDER BY (i.ended_at=0) DESC,i.started_at DESC LIMIT 20", [sql.int(page_id)])?
+    } else if monitor_id > 0 {
+        sql.query_as<IncidentRow>("SELECT * FROM incidents WHERE monitor_id=? ORDER BY started_at DESC,id DESC LIMIT 20", [sql.int(monitor_id)])?
+    } else {
+        sql.query_as<IncidentRow>("SELECT * FROM incidents ORDER BY (ended_at=0) DESC,started_at DESC LIMIT 100", [])?
+    }
+    w.key("incidents")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        w.begin_object()
+        w.field_i64("monitor_id", r.monitor_id)
+        w.field_i64("start", r.started_at)
+        w.field_i64("end", r.ended_at)
+        if page_id == 0 {
+            w.field_i64("id", r.id)
+            w.field_i64("acknowledged_at", r.acknowledged_at)
+        }
+        w.end_object()
+    }
+    w.end_array()
+}

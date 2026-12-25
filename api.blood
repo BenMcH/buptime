@@ -865,6 +865,7 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     w.end_object()
     w.key("stats")
     write_stats_bundle_nested(mut w, bundle)
+    try { write_incidents(mut w, 0i64, id)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
     w.key("notifications")
     try { w.raw(links)? } catch { _ => { w.begin_array(); w.end_array() } }
     w.end_object()
@@ -1307,7 +1308,9 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
     let now: i64 = now_sec()
     let bundles: Vec<StatsBundle> = try { stats_bundle_for_monitors(ids.clone(), now)? } catch { _ => Vec.new<StatsBundle>() }
     let any_down: bool = false
-    let any_pending: bool = false
+    let any_pending: bool = ids.len() == 0u64
+    let shown: Set<i64> = Set.new()
+    for i in 0..ids.len() { let _ = shown.insert(ids.get_cloned(i) ?? 0i64) }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("page")
@@ -1324,18 +1327,17 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
     for i in 0..ids.len() {
         let mid: i64 = ids.get_cloned(i) ?? 0i64
         let m_opt: Option<MonitorRow> = try { get_monitor(mid)? } catch { _ => .None }
-        let .Some(m) = m_opt else { continue }
-        if m.last_status == "down" { any_down = true }
-        else if m.last_status != "up" { any_pending = true }
+        let .Some(m) = m_opt else { any_pending = true; continue }
+        let status: str = if m.enabled == 0 { "paused".clone() }
+            else if m.next_check_at > 0 && now > m.next_check_at + m.timeout_ms / 1000 + 30 { "stale".clone() }
+            else { m.last_status.clone() }
+        if status == "down" { any_down = true }
+        else if status != "up" { any_pending = true }
         let recent: Vec<HeartbeatRow> = try { list_heartbeats(mid, now - 7 * 86_400, 90u64)? } catch { _ => Vec.new<HeartbeatRow>() }
         w.begin_object()
         w.field_i64("id", m.id)
         w.field_str("name", m.name)
         w.field_str("kind", m.kind)
-        w.field_str("target", m.target)
-        w.field_i64("port", m.port)
-        w.field_str("dns_type", m.dns_type)
-        w.field_str("dns_server", m.dns_server)
         let public_members: Vec<i64> = if m.kind == "group" {
             try { list_group_member_ids(m.id)? } catch { _ => Vec.new<i64>() }
         } else {
@@ -1344,10 +1346,11 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
         w.key("member_ids")
         w.begin_array()
         for k in 0..public_members.len() {
-            w.i64(public_members.get_cloned(k) ?? 0i64)
+            let member: i64 = public_members.get_cloned(k) ?? 0i64
+            if shown.contains(member) { w.i64(member) }
         }
         w.end_array()
-        w.field_str("status", m.last_status)
+        w.field_str("status", status)
         w.field_f64("latency_ms", m.last_latency_ms)
         w.field_i64("last_checked_at", m.last_checked_at)
         w.key("stats")
@@ -1375,6 +1378,7 @@ priv fn handle_public_status(slug_raw: str, date: [u8], close: bool, mut tx: std
     }
     w.end_array()
     let overall: str = if any_down { "down" } else if any_pending { "pending" } else { "up" }
+    try { write_incidents(mut w, page.id, 0i64)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
     w.field_str("overall_status", overall)
     w.field_i64("generated_at", now)
     w.end_object()
@@ -1557,6 +1561,21 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
             return
         }
 
+        if (method is .Get || method is .Head) && path == "/api/incidents" {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            try { write_incidents(mut w, 0i64, 0i64)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
+            w.end_object()
+            respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)
+            return
+        }
+        if method is .Post && path == "/api/incidents/acknowledge" {
+            let id: i64 = parse_i64_text(query_get(q, "id") ?? "") ?? 0i64
+            let n: i64 = try { sql.exec("UPDATE incidents SET acknowledged_at=? WHERE id=? AND ended_at=0 AND acknowledged_at=0", [sql.int(now_sec()),sql.int(id)])? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+            if n == 0 { respond_error(mut tx, 409u16, "Incident already acknowledged or closed", date, close, mode); return }
+            respond_json(mut tx, 200u16, "{}", "", date, close, mode)
+            return
+        }
         if (method is .Get || method is .Head) && (path == "/api/monitors" || path == "/api/dashboard" || path == "/api/monitors/options") {
             handle_monitors_list(path, date, close, mut tx, mode)
             return

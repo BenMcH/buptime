@@ -156,6 +156,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     ensure_monitor_column("dns_server", "TEXT NOT NULL DEFAULT ''")?
     ensure_monitor_column("headers", "TEXT NOT NULL DEFAULT '[]'")?
     init_stats_schema()?
+    init_incidents()?
 }
 
 @derive(sql.Row)

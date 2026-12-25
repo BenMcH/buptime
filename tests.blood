@@ -1043,3 +1043,21 @@ test "probe_http sends Host override on the wire without duplicating default Hos
         assert res.message == ""
     }
 }
+
+test "incident survives retries, restart and pruning until confirmed recovery" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Incident", "http", "http://localhost", Vec.new<i64>()), 1, 1)?
+        update_monitor_state(m.id, "down", 10.0, 10, 1, 20)?
+        update_monitor_state(m.id, "pending", 10.0, 20, 1, 30)?
+        update_monitor_state(m.id, "down", 10.0, 30, 2, 40)?
+        init_schema()?
+        let _ = prune_heartbeats(40)?
+        update_monitor_state(m.id, "up", 10.0, 40, 0, 50)?
+        let r = sql.query_one<IncidentRow>("SELECT * FROM incidents", [])?
+        assert r.started_at == 10 && r.ended_at == 40 && r.monitor_id == m.id
+        update_monitor_state(m.id, "down", 10.0, 50, 1, 60)?
+        let incidents = sql.query_as<IncidentRow>("SELECT * FROM incidents", [])?
+        assert incidents.len() == 2u64
+    }
+}
