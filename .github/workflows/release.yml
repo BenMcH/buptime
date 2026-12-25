@@ -171,12 +171,12 @@ jobs:
 
           ### Changes
 
-          - Phone layouts separate latency and uptime values from actions. Mobile navigation, bulk actions, low effects and hourly history strips improve fleet management.
-          - Incident records include first failures, private notes, resolutions, public updates and delivery history.
-          - Schedule public maintenance, configure dependencies, escalate unacknowledged incidents, suppress repeat alerts and retry failed deliveries.
-          - Probe scheduling keeps a stable cadence, prioritizes manual checks and supports 1–64 workers.
+          - Latency percentiles (p50/p90/p95/p99) and richer monitor analytics with explicit missing-data behavior in the API and monitor detail UI.
+          - Push monitors accept authenticated heartbeats from scheduled jobs, track interval and grace periods, and trigger missed-heartbeat incidents with recovery.
+          - HTTPS monitors track leaf certificate expiry, show remaining days and support deduplicated warning/expiry alerts through existing notification links.
+          - WAL-safe `buptime backup` and validated `buptime restore` workflows with automatic pre-restore safety copies and service-lock protection.
 
-          Back up SQLite before upgrading. Startup migrates existing databases automatically. Upgrade the binary and UI together.
+          Create a standalone backup with `buptime backup` before upgrading (safe while running). Startup migrates existing databases automatically. Upgrade the binary and UI together. Backups contain raw secrets and must be protected.
 
           ### Container image
 

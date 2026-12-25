@@ -1,7 +1,7 @@
 namespace buptime
 
 /// Version reported by the API and user agent.
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 /// Default heartbeat retention in days.
 pub const DEFAULT_RETENTION_DAYS: i64 = 14

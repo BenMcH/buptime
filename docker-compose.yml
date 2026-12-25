@@ -1,6 +1,6 @@
 services:
   buptime:
-    image: ghcr.io/benmch/buptime:0.4.0
+    image: ghcr.io/benmch/buptime:0.5.0
     container_name: buptime
     restart: unless-stopped
     ports:

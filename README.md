@@ -16,20 +16,17 @@ One native binary serves a JSON API, a dark blood-themed installable PWA dashboa
 - **Status pages**: public `/status/<slug>` pages with a live overall status hero, weighted 24h uptime and average response summaries, per-monitor status cards with 24h/7d/14d uptime, average latency, 90 UTC days of availability with keyboard and touch details, group member context, and persisted incidents. Pages auto-refresh every 30s, apply the configured accent color to the page glow/branding, and set a per-page meta description. Configurable from the dashboard (slug, title, description, logo, accent color, visibility, monitor subset and ordering).
 - **Auth**: single admin password from `BUPTIME_ADMIN_PASSWORD`, or first-run setup stored as a salted SHA-256 hash in SQLite. HttpOnly SameSite=Lax cookie sessions. Public status pages and health endpoints need no auth.
 - **PWA**: installable manifest, versioned service worker app-shell cache with network-first updates and offline shell fallback (never caches API responses), icons, apple-touch-icon, standalone display, URL-driven views/modals for native back/forward/reload behavior, and a reduced-motion-aware liquid background.
-- **Latency percentiles & analytics**: exact p50/p90/p95/p99 from retained completed heartbeats with null/unknown missing-data behavior, plus failure/pending rates, outage/downtime summaries and slowest checks in the API and monitor detail UI.
 - **Uptime Kuma import**: CLI imports monitors and up to the last N days of heartbeats (default 14) from a Kuma SQLite database without needing Kuma to be running.
 - **Backup and restore**: `buptime backup` captures a consistent logical snapshot of every application table (including IDs/sequences, monitors, history/rollups, incidents, settings, channels and secrets) into one standalone SQLite database while the service is running and writing in WAL mode. `buptime restore` validates the backup before touching the target, migrates older schemas on a staging copy, requires `--force` for non-empty targets, writes a complete pre-restore safety copy, refuses while a buptime service holds the database lock, cleans stale WAL/SHM sidecars and atomically swaps the restored database into place.
 
-## Upgrading to 0.4.0
+## Upgrading to 0.5.0
 
-Before upgrading, create a standalone backup with `./buptime backup buptime-before-upgrade.db --db buptime.db`. The backup is safe while buptime is running and writing in WAL mode. Upgrade the binary and UI together. If you need to roll back an upgraded database, stop buptime and run `./buptime restore buptime-before-upgrade.db --db buptime.db --force`; restore validates the file on a staging copy, migrates older schemas when needed, writes a pre-restore safety copy and atomically replaces the database. Startup preserves 0.3 incidents and acknowledgements, adds incident details, maintenance windows and alert rules, and seeds missing incidents for monitors already down. Earlier databases also gain daily totals from retained hourly history. For push monitors, startup automatically adds `push_grace_sec` (default `60`), `push_token` (default empty), and `push_last_heartbeat_at` (default `0`) columns with `ALTER TABLE` additions plus a partial unique index on non-empty push tokens; existing monitors keep working unchanged. Certificate monitoring similarly adds `cert_not_after` (default `0`, meaning unavailable), `cert_warn_days` (default `14`), and `cert_alert_state` (default empty) to `monitors`; existing links/routes keep working and new HTTPS probes begin populating expiry data automatically. Pruned data cannot be reconstructed.
+Before upgrading, create a standalone backup with `./buptime backup buptime-before-upgrade.db --db buptime.db`. The backup is safe while buptime is running and writing in WAL mode. Upgrade the binary and UI together. If you need to roll back an upgraded database, stop buptime and run `./buptime restore buptime-before-upgrade.db --db buptime.db --force`; restore validates the file on a staging copy, migrates older schemas when needed, writes a pre-restore safety copy and atomically replaces the database. Startup migrates existing databases automatically: push monitors add `push_grace_sec` (default `60`), `push_token` (default empty), and `push_last_heartbeat_at` (default `0`) plus a partial unique index on non-empty tokens; HTTPS certificate monitoring adds `cert_not_after` (default `0`, unavailable), `cert_warn_days` (default `14`), and `cert_alert_state` (default empty). The server also now holds an advisory `<db>.lock` file used by restore to avoid replacing an in-use database. Pruned data cannot be reconstructed.
 
-- **Dashboard** supports search, status filters, sorting, duplication, compact lists, cards and wallboards. Select monitors to pause, resume or associate a channel. Changes refresh every ten seconds. Percentages and 24 clock-hour strips refresh every minute. The newest hour is on the right. Tall red marks indicate failures, green marks indicate successful checks, and short grey marks indicate missing data. Enable low effects in Settings to reduce animation and blur.
-- **Incidents** shows up to 100 outages, with first failure, failed check count and delivery history. Notes and resolution stay private. Public updates appear on status pages that include the monitor. Recovery requires a confirmed up result.
-- **Alert rules** on each monitor can suppress alerts while a dependency is unhealthy, limit repeated down alerts with a cooldown, and escalate unacknowledged incidents once after a delay. Acknowledgement prevents future escalation. It leaves health unchanged. Review failed deliveries and retry them under Notifications.
-- **Maintenance** publishes a planned window and notice. A silence stays private. Each monitor can have one of each. Both mute new alerts during the window. Checks, measured availability, incident recording, existing deliveries and parent groups continue independently.
-- **History** shows mean and min–max latency for 5-minute, 30-minute or hourly buckets over 24 hours, 7 days or 14 days. Missing buckets break the line. Daily counts and incidents survive raw pruning until monitor deletion. No completed checks displays as unknown.
-- **Public API change** removes monitor targets, ports, DNS settings and IDs of group members outside the public page. Status can be paused or stale. Review names and descriptions before publication. Recent checks remain available in the default API response. The PWA requests `?history=daily` to skip them.
+- **Latency percentiles & analytics**: monitor detail and stats expose p50/p90/p95/p99 latency percentiles from retained completed checks plus failure/pending rates, outage/downtime summaries and slowest-check tables for 24h, 7d and 14d (stats also accepts 30d). Empty sample sets return `null` / `—` rather than zero. Pending checks remain excluded from uptime and latency. Exact percentiles cover only raw heartbeats still inside the retention window; count/average/min/max and daily availability still cover pruned data through rollups.
+- **Push monitors**: create a `push` monitor to receive authenticated heartbeats at `POST /api/push/<token>` from scheduled jobs. Configure the expected interval, grace period and retries; missed heartbeats enter `pending` and then `down` with normal incident and alert handling, and the next valid heartbeat recovers to `up`. Copy the secret URL from the authenticated monitor detail page or rotate it with `POST /api/monitors/:id/push/rotate`. Tokens are omitted from public status views and notifications, but stored recoverably in SQLite so the admin UI can display them. Uptime Kuma `push` monitors are still skipped by the importer; create native push monitors instead.
+- **Certificate expiry**: HTTPS monitors automatically record the leaf certificate expiry and show its state, date and days remaining in the API and monitor detail page. Configure `cert_warn_days` (default 14; `0` disables pre-expiry warnings). Warnings and expiry alerts deliver through existing notification links with `on_down` enabled, are deduplicated per monitor and re-arm after renewal beyond the threshold. Unreachable checks keep the last known expiry; expired certificates still report their real expiry date while the probe fails with `TLS error: certificate expired`. Public status pages expose only derived certificate state and days remaining.
+- **Backup and restore details**: backups are complete standalone SQLite files and include raw secrets (channel tokens/webhooks, HTTP headers, push tokens, password and session hashes), so protect and encrypt them appropriately. Restore replaces the entire database rather than merging rows and requires the service stopped; it refuses while the current buptime service lock is held. See [Backup, restore and upgrades](#backup-restore-and-upgrades) for commands, Docker examples and safety copies.
 - **Diagnostics** are in Settings. Use `/api/ready` for scheduler freshness and `/api/health` for liveness. On machines without a local DNS stub at 127.0.0.53, run `python3 .github/scripts/test-local.py` to supply a loopback DNS fixture to `blood test`.
 
 ## Screenshots
@@ -159,7 +156,7 @@ The `••••••••` masking in `/api/notifications` and omission from
 
 Prebuilt `linux/amd64` images are published to GitHub Container Registry:
 
-- `ghcr.io/benmch/buptime:0.4.0` (also tagged `0.4` and `latest`)
+- `ghcr.io/benmch/buptime:0.5.0` (also tagged `0.5` and `latest`)
 
 The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
 
@@ -171,7 +168,7 @@ docker run -d --name buptime --restart unless-stopped \
   -v buptime-data:/data \
   -e BUPTIME_ADMIN_PASSWORD='choose-a-long-password' \
   --cap-add=NET_RAW \
-  ghcr.io/benmch/buptime:0.4.0
+  ghcr.io/benmch/buptime:0.5.0
 ```
 
 Open <http://127.0.0.1:8080/>.
@@ -207,7 +204,7 @@ mkdir -p backups
 docker run --rm \
   -v buptime-data:/data \
   -v "$PWD/backups:/backup" \
-  ghcr.io/benmch/buptime:0.4.0 \
+  ghcr.io/benmch/buptime:0.5.0 \
   backup /backup/buptime-backup.db --db /data/buptime.db
 
 # Restore: stop the running service first. restore refuses while it holds /data/buptime.db.lock.
@@ -215,7 +212,7 @@ docker compose stop buptime
 docker run --rm \
   -v buptime-data:/data \
   -v "$PWD/backups:/backup" \
-  ghcr.io/benmch/buptime:0.4.0 \
+  ghcr.io/benmch/buptime:0.5.0 \
   restore /backup/buptime-backup.db --db /data/buptime.db --force
 docker compose start buptime
 ```
@@ -225,7 +222,7 @@ Treat the mounted backup directory as sensitive: backups contain raw channel/web
 ## CI and releases
 
 - `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build, and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
-- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.4.0`), minor (`0.4`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
+- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.5.0`), minor (`0.5`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
 
 Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
 
@@ -506,8 +503,8 @@ Verification during development used local mock HTTP services, loopback ping, th
 
 ## Roadmap
 
-The v0.4.0 release completes the original performance, dashboard and incident-management phases, and latency percentiles plus richer monitoring analytics are now included. Push monitors, certificate-expiration monitoring, and backup/restore workflows are also implemented; planned operational work remains for a later release.
+The v0.5.0 feature release adds latency percentiles and monitoring analytics, push monitors for scheduled jobs, TLS certificate-expiration monitoring, and WAL-safe backup/restore workflows.
 
-- Distributed agents for checks from multiple locations.
+- Distributed agents for checks from multiple locations remain planned for a later release.
 
-Scope and release timing for these items are not yet fixed.
+Scope and release timing for distributed agents are not yet fixed.
