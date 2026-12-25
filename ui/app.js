@@ -72,6 +72,7 @@
     return Math.floor(diff / 86400) + 'd ago';
   }
   function statusPill(status) {
+    if (status === 'paused' || status === 'stale') return '<span class="pill badge">' + status.toUpperCase() + '</span>';
     const s = status === 'up' || status === 'down' ? status : 'pending';
     const label = s === 'up' ? 'UP' : s === 'down' ? 'DOWN' : 'PENDING';
     return '<span class="pill ' + s + '">' + label + '</span>';
@@ -1237,7 +1238,7 @@
     let html =
       '<div class="row" style="margin-bottom:12px"><a class="navlink" href="/monitors">← All monitors</a></div>' +
       '<div class="detail-head">' +
-        '<div><h1 style="margin:0 0 4px">' + esc(m.name) + ' ' + statusPill(m.last_status) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h1>' +
+        '<div><h1 style="margin:0 0 4px">' + esc(m.name) + ' ' + statusPill(m.enabled ? m.last_status : 'paused') + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h1>' +
           '<div class="muted small mono">' + esc(monitorTarget(m)) + '</div>' +
           '<div class="muted small" style="margin-top:4px">' +
             (m.kind === 'group'
@@ -1249,17 +1250,23 @@
           (m.notes ? '<p class="muted small" style="white-space:pre-wrap;margin:8px 0 0">' + esc(m.notes) + '</p>' : '') +
         '</div>' +
         '<div class="row">' +
-          (m.kind === 'group' ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
+          (!m.enabled ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
           '<button class="btn" id="md-edit">Edit</button>' +
           '<button class="btn danger" id="md-delete">Delete</button>' +
         '</div>' +
       '</div>' +
       groupHtml +
+      ((detail.incidents || []).length ? '<section class="card glass"><h2 class="section-title">Incidents</h2>' +
+        detail.incidents.slice(0, 5).map(i => '<div class="incident-row ' + (i.end ? 'resolved' : 'ongoing') + '">' +
+          '<div class="incident-main">' + esc(fmtShortStamp(i.start)) + ' · ' + esc(fmtDuration((i.end || Math.floor(Date.now()/1000)) - i.start)) +
+          (i.end ? ' · Resolved ' + esc(fmtShortStamp(i.end)) : ' · Recovery unconfirmed') + '</div>' +
+          (i.acknowledged_at ? '<span class="muted small">Acknowledged ' + esc(fmtShortStamp(i.acknowledged_at)) + '</span>' :
+            i.end ? '' : '<button class="btn sm" data-ack="' + i.id + '">Acknowledge</button>') + '</div>').join('') + '</section>' : '') +
       '<div class="stat-grid">';
     for (const range of ['24h', '7d', '14d']) {
       const s = stats[range] || { uptime_pct: 100, samples: 0, avg_ms: 0, min_ms: 0, max_ms: 0, up: 0, down: 0, pending: 0 };
       html += '<div class="stat-box"><h4>Last ' + range + '</h4>' +
-        '<div class="big">' + fmtPct(s.uptime_pct, s.samples) + ' <span class="muted small" style="font-weight:500">uptime</span></div>' +
+        '<div class="big">' + fmtPct(s.uptime_pct, s.up + s.down) + ' <span class="muted small" style="font-weight:500">uptime</span></div>' +
         '<div class="sub">' + s.up + ' up · ' + s.down + ' down' + (s.pending ? ' · ' + s.pending + ' pending' : '') + '</div>' +
         '<div class="sub">avg ' + fmtMs(s.avg_ms) + ' · min ' + fmtMs(s.min_ms) + ' · max ' + fmtMs(s.max_ms) + '</div></div>';
     }
@@ -1299,6 +1306,12 @@
         '</tbody></table></div>' +
       '</section>';
     morphHtml(root, html);
+    root.querySelectorAll('[data-ack]').forEach(b => bind(b, 'click', async () => {
+      try {
+        await api('/api/incidents/acknowledge?id=' + b.dataset.ack, { method: 'POST' });
+        if (seq === state.routeSeq) await loadMonitorDetail(id, { routeSeq: seq, auto: true });
+      } catch (err) { toast(err.message, true); }
+    }));
     const checkBtn = document.getElementById('md-check');
     bind(checkBtn, 'click', () => probeNow(id));
     bind(document.getElementById('md-edit'), 'click', () => showMonitorForm(m, location.pathname + location.search));
@@ -1663,14 +1676,15 @@
     const p = page || { title: '', slug: '', description: '', logo_url: '', accent_color: '#c8102e', visible: true, monitor_ids: [] };
     const isEdit = !!page;
     const opts = modalOpts || {};
-    const selected = new Set((p.monitor_ids || []).map(Number));
+    const order = new Map((p.monitor_ids || []).map((id, index) => [Number(id), index]));
+    const selected = new Set(order.keys());
     const monitorsHtml = (state.monitors || []).length === 0
       ? '<p class="muted small">No monitors yet — create monitors first.</p>'
       : state.monitors.map((m, idx) => {
           const on = selected.has(Number(m.id));
           return '<div class="notify-assoc-row" data-mid="' + m.id + '">' +
             '<label class="checkbox-line grow"><input type="checkbox" class="sp-mon"' + (on ? ' checked' : '') + '> ' + esc(m.name) + ' <span class="muted small">(' + esc(kindLabel(m.kind)) + ')</span></label>' +
-            '<label class="muted small">order <input type="number" class="sp-order" min="0" max="999" value="' + idx + '" style="width:74px;display:inline-block;margin-left:4px"></label>' +
+            '<label class="muted small">order <input type="number" class="sp-order" min="0" value="' + (on ? order.get(Number(m.id)) : order.size + idx) + '" style="width:74px;display:inline-block;margin-left:4px"></label>' +
           '</div>';
         }).join('');
     const body = openModal(isEdit ? 'Edit status page' : 'New status page',
@@ -1827,31 +1841,6 @@
     if (overall === 'down') return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v9" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/><circle cx="12" cy="19" r="1.6" fill="currentColor"/></svg>';
     return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor" opacity=".7"/><circle cx="18" cy="12" r="1.7" fill="currentColor" opacity=".4"/></svg>';
   }
-  function collectRecentIncidents(monitors, now) {
-    const out = [];
-    for (const m of monitors) {
-      const bars = Array.isArray(m.bars) ? m.bars.filter((b) => b && Number.isFinite(Number(b.ts))) : [];
-      let run = null;
-      for (const b of bars) {
-        const ts = Number(b.ts);
-        if (b.status === 'down') {
-          if (!run) run = { monitor: m, start: ts, checks: 1 };
-          else run.checks += 1;
-        } else if (run) {
-          out.push(Object.assign({}, run, { end: ts, ongoing: false }));
-          run = null;
-        }
-      }
-      if (run) {
-        const ongoing = m.status === 'down';
-        const lastTs = bars.length ? Number(bars[bars.length - 1].ts) : run.start;
-        const end = ongoing ? now : Math.max(run.start, Number(m.last_checked_at) || lastTs || run.start);
-        out.push(Object.assign({}, run, { end: end, ongoing: ongoing }));
-      }
-    }
-    out.sort((a, b) => b.start - a.start);
-    return out;
-  }
   function publicErrorHtml(title, message) {
     return '<div class="status-shell">' +
       '<header class="status-header"><div class="status-top"><div class="status-brand">' + brandMarkup() + '</div></div></header>' +
@@ -1913,7 +1902,8 @@
           overallText = 'Some systems are down';
           overallSub = counts.down + ' of ' + total + ' ' + serviceWord(total) + ' currently down' + (counts.pending ? ' · ' + counts.pending + ' pending' : '');
         } else if (total > 0) {
-          overallSub = counts.pending + ' of ' + total + ' ' + serviceWord(total) + ' pending' + (counts.up ? ' · ' + counts.up + ' operational' : '');
+          overallText = 'Monitoring incomplete';
+          overallSub = counts.pending + ' of ' + total + ' ' + serviceWord(total) + ' awaiting a current result' + (counts.up ? ' · ' + counts.up + ' operational' : '');
         }
 
         let html = '<div class="status-shell" style="--page-accent:' + attr(accent) + '">';
@@ -2010,23 +2000,22 @@
                   '<span class="status-dot ' + st + '" aria-hidden="true"></span>' +
                   '<div class="pub-mon-info">' +
                     '<div class="pub-mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></div>' +
-                    '<div class="pub-mon-target">' + esc(monitorTarget(m)) + '</div>' +
                   '</div>' +
                 '</div>' +
                 '<div class="pub-mon-side">' +
                   (Number(m.latency_ms) > 0 ? '<span class="pub-latency">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') +
-                  statusPill(st) +
+                  statusPill(m.status) +
                 '</div>' +
               '</div>' +
               groupHtml +
               '<div class="pub-metrics">' +
                 '<div class="pub-uptime-main">' +
                   '<div class="pub-uptime-label">24h uptime</div>' +
-                  '<div class="pub-uptime-value ' + pctTone(s24.uptime_pct, s24.samples) + '">' + esc(fmtPct(s24.uptime_pct, s24.samples)) + '</div>' +
+                  '<div class="pub-uptime-value ' + pctTone(s24.uptime_pct, s24.up + s24.down) + '">' + esc(fmtPct(s24.uptime_pct, s24.up + s24.down)) + '</div>' +
                 '</div>' +
                 '<div class="pub-metric-grid">' +
-                  '<div><span>7 days</span><b>' + esc(fmtPct(s7.uptime_pct, s7.samples)) + '</b></div>' +
-                  '<div><span>14 days</span><b>' + esc(fmtPct(s14.uptime_pct, s14.samples)) + '</b></div>' +
+                  '<div><span>7 days</span><b>' + esc(fmtPct(s7.uptime_pct, s7.up + s7.down)) + '</b></div>' +
+                  '<div><span>14 days</span><b>' + esc(fmtPct(s14.uptime_pct, s14.up + s14.down)) + '</b></div>' +
                   '<div><span>Avg response</span><b>' + esc(Number.isFinite(avg24) && avg24 > 0 ? fmtMs(avg24) : '—') + '</b></div>' +
                   '<div><span>Last checked</span><b>' + esc(fmtRelative(m.last_checked_at)) + '</b></div>' +
                 '</div>' +
@@ -2035,11 +2024,13 @@
             '</article>';
           }
 
-          const incidents = collectRecentIncidents(monitors, nowSec);
+          const incidents = (data.incidents || []).map(i => ({
+            ...i, monitor: byId.get(i.monitor_id), ongoing: !i.end
+          })).filter(i => i.monitor);
           html += '<section class="incidents-section" aria-label="Recent incidents">' +
-            '<div class="incidents-head"><h2>Recent incidents</h2><span class="muted">From the checks shown above</span></div>';
+            '<div class="incidents-head"><h2>Recent incidents</h2><span class="muted">Confirmed outages</span></div>';
           if (incidents.length === 0) {
-            html += '<div class="incidents-empty glass"><span class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 6.5 9.4 17.1 4 11.7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>No downtime recorded in the recent checks.</span></div>';
+            html += '<div class="incidents-empty glass"><span class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 6.5 9.4 17.1 4 11.7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>No confirmed incidents recorded.</span></div>';
           } else {
             const shownIncidents = incidents.slice(0, 6);
             html += '<div class="incident-list">';
@@ -2053,7 +2044,7 @@
               html += '<div class="incident-row ' + (inc.ongoing ? 'ongoing' : 'resolved') + '" data-key="incident-' + attr(m.id || m.name || '') + '-' + attr(inc.start) + '">' +
                 '<span class="incident-dot" aria-hidden="true"></span>' +
                 '<div class="incident-main">' +
-                  '<div class="incident-title">' + esc(m.name) + (inc.ongoing ? ' is currently down' : ' experienced downtime') + '</div>' +
+                  '<div class="incident-title">' + esc(m.name) + (inc.ongoing ? ' · recovery unconfirmed' : ' experienced downtime') + '</div>' +
                   '<div class="incident-sub">' + esc(when) + '</div>' +
                 '</div>' +
                 '<span class="incident-status">' + (inc.ongoing ? '<span class="pill down">Ongoing</span>' : '<span class="pill badge">Resolved</span>') + '</span>' +
@@ -2061,7 +2052,7 @@
             }
             html += '</div>';
             if (incidents.length > shownIncidents.length) {
-              html += '<div class="incidents-more muted">Showing the 6 most recent of ' + incidents.length + ' downtime events in the checks shown above.</div>';
+              html += '<div class="incidents-more muted">Showing the 6 most recent of ' + incidents.length + ' recorded incidents.</div>';
             }
           }
           html += '</section>';
