@@ -1443,3 +1443,44 @@ td .mono { color: #e9cdd2; }
 .bars[role="slider"] { cursor: crosshair; touch-action: pan-y; }
 .bars .bar.selected { outline: 1px solid var(--text); transform: scaleY(1.1); }
 .day-value { margin-top: 7px; font-variant-numeric: tabular-nums; }
+
+/* Stack each caption above its number so values never run into adjacent
+   columns. The row itself opens details. Edit is also in the actions menu. */
+@media (max-width: 820px) {
+  .dash .dash-list .mon-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(max-content, 1fr));
+    gap: 5px;
+    min-width: 0;
+  }
+  .dash .dash-list .metric {
+    display: grid;
+    justify-items: start;
+    align-content: start;
+    gap: 2px;
+  }
+  .dash .dash-list .metric .k {
+    white-space: nowrap;
+    font-size: .57rem;
+    letter-spacing: .02em;
+    color: #c5a6ac;
+  }
+  .dash .dash-list .metric .v { font-size: .77rem; }
+  .dash .dash-list .mon-actions [data-action="view"] { display: none; }
+  .dash .dash-list .mon-actions .icon-btn { width: 40px; min-width: 40px; min-height: 40px; }
+  .dash .dash-list .monitor-card { grid-template-columns: minmax(0, 1fr) auto; }
+  .dash .dash-list .mon-top { min-width: 0; }
+  .dash .dash-wallboard .mon-actions { flex-wrap: wrap; }
+  .dash .dash-wallboard .mon-actions [data-action="view"],
+  .dash .dash-wallboard .mon-actions [data-action="edit"] { display: none; }
+  .dash .dash-wallboard .metric .v { white-space: normal; overflow-wrap: anywhere; }
+}
+@media (max-width: 420px) {
+  .dash .dash-list .mon-actions [data-action="edit"] { display: none; }
+}
+@media (max-width: 360px) {
+  .dash .dash-list .monitor-card { grid-template-areas: "top top" "metrics actions"; }
+}
+@media (max-width: 340px) {
+  .dash .dash-list .monitor-card { grid-template-areas: "top top" "metrics metrics" "actions actions"; }
+}

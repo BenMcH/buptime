@@ -143,7 +143,7 @@ async function apiCall(page, method, path, body) {
     assert(cardText.includes('GROUP') && cardText.includes('Group · 1 monitor'), 'group card should show badge and member count');
 
     // Group detail: members list, navigation, notifications options, edit deep link.
-    await page.locator('.monitor-card', { hasText: groupName }).locator('[data-action="view"]').click();
+    await page.locator('.monitor-card', { hasText: groupName }).locator('.mon-name').click();
     await page.waitForSelector('h1:has-text("' + groupName + '")');
     const groupUrl = page.url();
     const detail = await page.evaluate(() => ({
@@ -238,7 +238,8 @@ async function apiCall(page, method, path, body) {
     assert(await page.locator('#monitor-form button[type=submit]').isDisabled(), 'submit should be locked while saving');
     await page.goBack();
     await page.waitForFunction(() => location.pathname === '/monitors' && !document.querySelector('.modal'));
-    await page.locator('.monitor-card').first().locator('[data-action="edit"]').click();
+    await page.locator('.monitor-card').first().locator('[data-action="menu"]').click();
+    await page.locator('.mon-overflow-menu [data-action="edit"]').click();
     await page.waitForSelector('#monitor-form');
     await page.fill('#mf-name', 'Keep my draft ' + stamp);
     const draftEditUrl = page.url();
@@ -484,11 +485,11 @@ async function apiCall(page, method, path, body) {
     await page.waitForTimeout(300);
     const sw = await page.evaluate(async () => {
       const keys = await caches.keys();
-      const cache = await caches.open('buptime-shell-v8');
+      const cache = await caches.open('buptime-shell-v9');
       const paths = (await cache.keys()).map((r) => new URL(r.url).pathname);
       return { keys, paths, controller: !!navigator.serviceWorker.controller };
     });
-    assert(sw.keys.includes('buptime-shell-v8'), 'expected service worker cache v8');
+    assert(sw.keys.includes('buptime-shell-v9'), 'expected service worker cache v9');
     for (const path of ['/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icons/icon-maskable-512.png']) {
       assert(sw.paths.includes(path), 'shell cache missing ' + path);
     }
