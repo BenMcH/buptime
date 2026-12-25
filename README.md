@@ -35,27 +35,27 @@ Captured from a local demo instance with synthetic monitors, heartbeats, and pla
 
 ### Dashboard
 
-![buptime dashboard with HTTP, HTTPS, TCP, ping and DNS monitors](docs/screenshots/dashboard-desktop.png)
+![buptime dashboard with monitor statuses and recent health](docs/screenshots/dashboard-desktop-v0.4.png)
 
 ### Monitor detail
 
-![Monitor detail with latency chart, stats and heartbeat table](docs/screenshots/monitor-detail.png)
+![Monitor detail with latency chart, stats and heartbeat table](docs/screenshots/monitor-detail-v0.4.png)
 
 ### Notifications
 
-![Notification channels and recent delivery attempts](docs/screenshots/notifications.png)
+![Notification channels and recent delivery attempts](docs/screenshots/notifications-v0.4.png)
 
 ### Status pages editor
 
-![Status pages list and editor](docs/screenshots/status-pages.png)
+![Status page editor](docs/screenshots/status-pages-v0.4.png)
 
 ### Public status page
 
-![Public status page with overall status, summary tiles, service cards, heartbeat bars and recent incidents](docs/screenshots/public-status.png)
+![Public status page with overall status, summary tiles, service cards, heartbeat bars and recent incidents](docs/screenshots/public-status-v0.4.png)
 
 ### Mobile dashboard
 
-![Responsive mobile dashboard](docs/screenshots/dashboard-mobile.png)
+![Responsive mobile dashboard](docs/screenshots/dashboard-mobile-v0.4.png)
 
 ## Quickstart
 
