@@ -10,10 +10,19 @@ priv fn scheduler_sleep(ms: i64) needs { std.tasks.Tasks } {
 }
 
 /// Maximum number of network probes allowed to run concurrently.
-priv const MAX_CONCURRENT_PROBES: u64 = 8u64
+priv const MAX_CONCURRENT_PROBES: u64 = 16u64
 
-/// Scheduler loop wakeup interval (also bounds completion/check-now latency).
-priv const SCHEDULER_TICK_MS: i64 = 200i64
+/// Maximum group evaluations handled per scheduler tick (bounded fairness).
+priv const MAX_GROUPS_PER_TICK: i64 = 64i64
+
+/// Default scheduler wakeup interval and latency bound.
+priv const SCHEDULER_TICK_MS: i64 = 100i64
+
+/// Never busy-spin while waiting for future due work.
+priv const SCHEDULER_MIN_WAIT_MS: i64 = 10i64
+
+/// How often scheduler runtime/outbox health is persisted for API health views.
+priv const HEALTH_PUBLISH_INTERVAL_SEC: i64 = 5i64
 
 /// Deterministic jitter in seconds (0..20% of interval, capped at 30s).
 pub fn jitter_offset(seed: i64, interval_sec: i64) -> i64 {
@@ -68,9 +77,19 @@ pub fn transition_after_probe(
     ProbeTransition { new_status, new_failures, event }
 }
 
+/// Probe job snapshot capturing the monitor revision/check-request token so an
+/// edit/enable change/delete during flight can discard the stale result.
+pub struct ProbeJob {
+    pub monitor: MonitorRow
+    pub revision: i64
+    pub check_requested_at: i64
+}
+
 /// Portable completion sent from a background probe worker back to the scheduler.
 pub struct ProbeCompletion {
     pub monitor_id: i64
+    pub revision: i64
+    pub check_requested_at: i64
     pub ok: bool
     pub latency_ms: f64
     pub status_code: i64
@@ -78,10 +97,125 @@ pub struct ProbeCompletion {
     pub finished_at: i64
 }
 
+/// Outcome of atomically applying one probe completion.
+pub struct ProbeApplyResult {
+    pub applied: bool
+    pub stale: bool
+    pub monitor_id: i64
+    pub monitor_name: str
+    pub prev_status: str
+    pub new_status: str
+    pub new_failures: i64
+    pub event: str
+    pub message: str
+    pub latency_ms: f64
+    pub next_check_at: i64
+    pub queued_notifications: i64
+}
+
+priv fn stale_probe_result(monitor_id: i64) -> ProbeApplyResult {
+    ProbeApplyResult {
+        applied: false,
+        stale: true,
+        monitor_id,
+        monitor_name: "".clone(),
+        prev_status: "".clone(),
+        new_status: "".clone(),
+        new_failures: 0i64,
+        event: "".clone(),
+        message: "".clone(),
+        latency_ms: 0.0,
+        next_check_at: 0i64,
+        queued_notifications: 0i64,
+    }
+}
+
+/// Atomically record a probe completion: verify the monitor still matches the
+/// dispatched revision, insert heartbeat + hourly rollup, update state/next
+/// check, and enqueue transition alerts into the durable outbox in one SQLite
+/// transaction. Returns stale=true without writes if the monitor was edited,
+/// disabled, switched to a group, or deleted while the probe was in flight.
+pub fn apply_probe_completion(comp: view ProbeCompletion) -> ProbeApplyResult needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> ProbeApplyResult {
+        provide { sql.InTx(tx.id()) } {
+            let m_opt: Option<MonitorRow> = get_monitor(comp.monitor_id)?
+            let .Some(m) = m_opt else { return stale_probe_result(comp.monitor_id) }
+            if m.enabled != 1 || m.kind == "group" {
+                return stale_probe_result(comp.monitor_id)
+            }
+            let meta_opt: Option<MonitorMeta> = get_monitor_meta(comp.monitor_id)?
+            let .Some(meta) = meta_opt else { return stale_probe_result(comp.monitor_id) }
+            if meta.revision != comp.revision {
+                return stale_probe_result(comp.monitor_id)
+            }
+            let prev_status: str = m.last_status.clone()
+            let tr: ProbeTransition = transition_after_probe(
+                prev_status.clone(),
+                m.retries,
+                m.consecutive_failures,
+                comp.ok,
+            )
+            let next: i64 = next_check_at(comp.finished_at, m.interval_sec, m.id)
+            // Preserve a manual check requested while this probe was in flight.
+            if meta.check_requested_at > comp.check_requested_at {
+                next = comp.finished_at
+            }
+            insert_heartbeat_in_tx(
+                m.id,
+                comp.finished_at,
+                tr.new_status.clone(),
+                comp.latency_ms,
+                comp.status_code,
+                comp.message.clone(),
+            )?
+            update_monitor_state(
+                m.id,
+                tr.new_status.clone(),
+                comp.latency_ms,
+                comp.finished_at,
+                tr.new_failures,
+                next,
+            )?
+            let queued: i64 = 0i64
+            if tr.event.len() > 0 {
+                let alert_msg: str = if tr.event == "down" {
+                    if comp.message.len() > 0 { comp.message.clone() } else { "monitor is down".clone() }
+                } else {
+                    "recovered".clone()
+                }
+                queued = enqueue_monitor_alert_in_tx(
+                    m.id,
+                    m.name.clone(),
+                    tr.event.clone(),
+                    tr.new_status.clone(),
+                    alert_msg,
+                    comp.latency_ms,
+                    comp.finished_at,
+                )?
+            }
+            ProbeApplyResult {
+                applied: true,
+                stale: false,
+                monitor_id: m.id,
+                monitor_name: m.name.clone(),
+                prev_status,
+                new_status: tr.new_status.clone(),
+                new_failures: tr.new_failures,
+                event: tr.event.clone(),
+                message: comp.message.clone(),
+                latency_ms: comp.latency_ms,
+                next_check_at: next,
+                queued_notifications: queued,
+            }
+        }
+    })?
+}
+
 /// Background worker: owns only network probing, never the shared SQLite connection.
 priv fn probe_worker(
-    jobs: std.sync.Channel<MonitorRow>,
+    jobs: std.sync.Channel<ProbeJob>,
     done: std.sync.Channel<ProbeCompletion>,
+    wake: std.sync.Channel<u8>,
 ) -> () needs {
     http.Client,
     std.sys.Clock,
@@ -94,19 +228,21 @@ priv fn probe_worker(
     std.os.Libc,
 } {
     loop {
-        let job: Option<MonitorRow> = try {
+        let job_opt: Option<ProbeJob> = try {
             Option.Some(std.sync.Channel.recv(jobs)?)
         } catch {
             std.sync.ChannelClosed { .. } => Option.None,
         }
-        let monitor: MonitorRow = match job {
-            .Some(m) => m,
+        let job: ProbeJob = match job_opt {
+            .Some(j) => j,
             .None => break,
         }
-        let res: ProbeResult = probe_monitor(monitor)
+        let res: ProbeResult = probe_monitor(job.monitor)
         let finished: i64 = now_sec()
         let comp: ProbeCompletion = ProbeCompletion {
-            monitor_id: monitor.id,
+            monitor_id: job.monitor.id,
+            revision: job.revision,
+            check_requested_at: job.check_requested_at,
             ok: res.ok,
             latency_ms: res.latency_ms,
             status_code: res.status_code,
@@ -114,6 +250,7 @@ priv fn probe_worker(
             finished_at: finished,
         }
         let _ = std.sync.Channel.try_send(done, move comp)
+        let _ = std.sync.Channel.try_send(wake, 1u8)
     }
 }
 
@@ -133,12 +270,16 @@ priv fn prune_once(retention_default: i64) needs { sql.Db, std.sys.Clock, std.sy
     let cutoff: i64 = now - days * 86_400
     let removed: i64 = try { prune_heartbeats(cutoff)? } catch { _ => 0 }
     let _ = try { prune_sessions(now)? } catch { _ => 0 }
+    let outbox_removed: i64 = try { prune_notification_outbox(cutoff)? } catch { _ => 0 }
     if removed > 0 {
         std.sys.Stdio.eprintln("buptime: pruned ${removed} heartbeats older than ${days} days")
     }
+    if outbox_removed > 0 {
+        std.sys.Stdio.eprintln("buptime: pruned ${outbox_removed} completed notification outbox rows")
+    }
 }
 
-priv fn propagate_group_ancestors(monitor_id: i64, now: i64) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } {
+priv fn propagate_group_ancestors(monitor_id: i64, now: i64) needs { sql.Db, std.sys.Stdio } {
     let results: Vec<GroupEvalResult> = try {
         evaluate_group_ancestors(monitor_id, now)?
     } catch {
@@ -156,117 +297,327 @@ priv fn propagate_group_ancestors(monitor_id: i64, now: i64) needs { sql.Db, htt
     }
 }
 
+/// Returns 1 when the completion was discarded as stale, else 0.
 priv fn process_probe_completion(
     comp: ProbeCompletion,
     mut in_flight: Set<i64>,
-) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } {
+) -> i64 needs { sql.Db, std.sys.Stdio } {
     let _ = in_flight.remove(comp.monitor_id)
-    let m_opt: Option<MonitorRow> = try {
-        get_monitor(comp.monitor_id)?
+    let outcome: ProbeApplyResult = try {
+        apply_probe_completion(comp)?
     } catch {
         err => {
-            std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
-            Option.None
+            std.sys.Stdio.eprintln("buptime: failed to store probe for monitor ${comp.monitor_id}: ${std.text.show(err)}")
+            return 0i64
         },
     }
-    let .Some(m) = m_opt else { return }
-    if m.enabled != 1 || m.kind == "group" { return }
-    let prev_status: str = m.last_status.clone()
-    let tr: ProbeTransition = transition_after_probe(prev_status, m.retries, m.consecutive_failures, comp.ok)
-    let next: i64 = next_check_at(comp.finished_at, m.interval_sec, m.id)
-    try {
-        insert_heartbeat(m.id, comp.finished_at, tr.new_status.clone(), comp.latency_ms, comp.status_code, comp.message.clone())?
-        update_monitor_state(m.id, tr.new_status.clone(), comp.latency_ms, comp.finished_at, tr.new_failures, next)?
+    if outcome.stale || !outcome.applied {
+        std.sys.Stdio.eprintln("buptime: discarded stale probe completion for monitor ${comp.monitor_id}")
+        return 1i64
+    }
+    if outcome.event.len() > 0 {
+        std.sys.Stdio.eprintln("buptime: monitor ${outcome.monitor_id} (${outcome.monitor_name}) -> ${outcome.new_status}")
+    }
+    if outcome.new_status != outcome.prev_status {
+        propagate_group_ancestors(outcome.monitor_id, comp.finished_at)
+    }
+    0i64
+}
+
+/// Returns (remaining_in_flight, stale_delta) after recording one delivery attempt.
+priv fn process_delivery_completion(
+    comp: DeliveryCompletion,
+    mut leases: Map<i64, i64>,
+    deliveries_in_flight: i64,
+) -> (i64, i64) needs { sql.Db, std.sys.Stdio } {
+    let remaining: i64 = deliveries_in_flight
+    if remaining > 0i64 { remaining -= 1i64 }
+    let expected: Option<i64> = leases.lookup(comp.outbox_id)
+    let owned: bool = false
+    if expected is .Some(tok) && tok == comp.lease_token {
+        let _ = leases.remove(comp.outbox_id)
+        owned = true
+    }
+    let _ = owned
+    let accepted: bool = try {
+        complete_notification_delivery(comp)?
     } catch {
         err => {
-            std.sys.Stdio.eprintln("buptime: failed to store probe for monitor ${m.id}: ${std.text.show(err)}")
-            return
+            std.sys.Stdio.eprintln("buptime: failed to record notification delivery ${comp.outbox_id}: ${std.text.show(err)}")
+            false
         },
     }
-    if tr.event.len() > 0 {
-        let alert_msg: str = if tr.event == "down" {
-            if comp.message.len() > 0 { comp.message.clone() } else { "monitor is down".clone() }
-        } else {
-            "recovered".clone()
+    if accepted {
+        (remaining, 0i64)
+    } else {
+        (remaining, 1i64)
+    }
+}
+
+/// Claim due durable outbox rows and hand them to bounded delivery workers.
+/// Returns the new in-flight delivery count.
+priv fn dispatch_due_notifications(
+    jobs: std.sync.Channel<NotificationJob>,
+    now: i64,
+    mut leases: Map<i64, i64>,
+    deliveries_in_flight: i64,
+) -> i64 needs { sql.Db, std.sys.Stdio } {
+    let count: i64 = deliveries_in_flight
+    let free: i64 = MAX_CONCURRENT_DELIVERIES.to_i64() - count
+    if free <= 0i64 { return count }
+    let claimed: Vec<NotificationJob> = try {
+        claim_due_notifications(now, free)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: failed to claim notification outbox: ${std.text.show(err)}")
+            Vec.new<NotificationJob>()
+        },
+    }
+    for job in move claimed {
+        let oid: i64 = job.outbox_id
+        let tok: i64 = job.lease_token
+        match std.sync.Channel.try_send(jobs, move job) {
+            .Ok(_) => {
+                leases.insert(oid, tok)
+                count += 1i64
+            },
+            .Err(err) => {
+                let abandoned: i64 = match err {
+                    std.sync.SendError.Full { item } => item.outbox_id,
+                    std.sync.SendError.Closed { item } => item.outbox_id,
+                }
+                let _ = try { abandon_notification_claim(abandoned, tok, now)? } catch { _ => 0i64 }
+            },
         }
-        std.sys.Stdio.eprintln("buptime: monitor ${m.id} (${m.name}) -> ${tr.new_status}")
-        dispatch_monitor_event(m.id, m.name.clone(), tr.event.clone(), tr.new_status.clone(), alert_msg, comp.latency_ms)
     }
-    if tr.new_status != prev_status {
-        propagate_group_ancestors(m.id, comp.finished_at)
+    count
+}
+
+priv fn drain_wake(wake: std.sync.Channel<u8>) {
+    loop {
+        match std.sync.Channel.try_recv(wake) {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn scheduler_wait(wake: std.sync.Channel<u8>, wait_ms: i64) {
+    let ms: i64 = if wait_ms < SCHEDULER_MIN_WAIT_MS { SCHEDULER_MIN_WAIT_MS } else { wait_ms }
+    let ns: u64 = ms.to_u64() * 1_000_000u64
+    match std.sync.Channel.recv_timeout(wake, ns) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn publish_scheduler_health(
+    now: i64,
+    started_at: i64,
+    ticks: i64,
+    probes_in_flight: i64,
+    deliveries_in_flight: i64,
+    stale_probes: i64,
+    stale_deliveries: i64,
+    last_prune_at: i64,
+) needs { sql.Db, std.sys.Stdio } {
+    let stats: OutboxStats = try {
+        notification_outbox_stats(now)?
+    } catch {
+        _ => OutboxStats { pending: 0i64, due: 0i64, in_flight: 0i64, delivered: 0i64, dead: 0i64 },
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("started_at", started_at)
+    w.field_i64("last_tick_at", now)
+    w.field_i64("tick_ms", SCHEDULER_TICK_MS)
+    w.field_i64("ticks", ticks)
+    w.field_i64("probe_capacity", MAX_CONCURRENT_PROBES.to_i64())
+    w.field_i64("probes_in_flight", probes_in_flight)
+    w.field_i64("delivery_capacity", MAX_CONCURRENT_DELIVERIES.to_i64())
+    w.field_i64("deliveries_in_flight", deliveries_in_flight)
+    w.field_i64("stale_probe_completions", stale_probes)
+    w.field_i64("stale_delivery_completions", stale_deliveries)
+    w.field_i64("outbox_pending", stats.pending)
+    w.field_i64("outbox_due", stats.due)
+    w.field_i64("outbox_in_flight", stats.in_flight)
+    w.field_i64("outbox_delivered", stats.delivered)
+    w.field_i64("outbox_dead", stats.dead)
+    w.field_i64("last_prune_at", last_prune_at)
+    w.end_object()
+    let json: str = w.finish()
+    let _ = try {
+        set_setting("scheduler_health", json)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: failed to persist scheduler health: ${std.text.show(err)}")
+        },
+    }
+}
+
+/// Last scheduler health snapshot persisted by the scheduler task. API health
+/// handlers can embed this JSON directly (freshness via last_tick_at/started_at).
+pub fn scheduler_health_json() -> str needs { sql.Db } {
+    let stored: Option<str> = try { get_setting("scheduler_health")? } catch { _ => .None }
+    match stored {
+        .Some(json) => json,
+        .None => "{\"ok\":false,\"status\":\"unavailable\"}".clone(),
     }
 }
 
 priv fn scheduler_loop(
-    jobs: std.sync.Channel<MonitorRow>,
-    done: std.sync.Channel<ProbeCompletion>,
+    probe_jobs: std.sync.Channel<ProbeJob>,
+    probe_done: std.sync.Channel<ProbeCompletion>,
+    notify_jobs: std.sync.Channel<NotificationJob>,
+    notify_done: std.sync.Channel<DeliveryCompletion>,
+    wake: std.sync.Channel<u8>,
     retention_default: i64,
+    started_at: i64,
 ) -> () needs {
     sql.Db,
     std.sys.Stdio,
     std.sys.Clock,
     std.tasks.Tasks,
-    http.Client,
 } {
-    let in_flight: Set<i64> = Set.new()
-    let last_prune: i64 = now_sec()
+    let probe_in_flight: Set<i64> = Set.new()
+    let notify_leases: Map<i64, i64> = Map.new()
+    let deliveries_in_flight: i64 = 0i64
+    let stale_probes: i64 = 0i64
+    let stale_deliveries: i64 = 0i64
+    let ticks: i64 = 0i64
+    let last_prune_at: i64 = now_sec()
+    let last_health_publish: i64 = 0i64
+    let health_dirty: bool = false
     loop {
         if std.tasks.scope_cancelled() { break }
+        ticks += 1i64
+        drain_wake(wake)
         loop {
-            let comp: ProbeCompletion = match std.sync.Channel.try_recv(done) {
+            let comp: ProbeCompletion = match std.sync.Channel.try_recv(probe_done) {
                 .Ok(c) => c,
                 .Err(_) => break,
             }
-            process_probe_completion(comp, mut in_flight)
+            health_dirty = true
+            stale_probes += process_probe_completion(comp, mut probe_in_flight)
+        }
+        loop {
+            let comp: DeliveryCompletion = match std.sync.Channel.try_recv(notify_done) {
+                .Ok(c) => c,
+                .Err(_) => break,
+            }
+            health_dirty = true
+            let (remaining, stale_delta): (i64, i64) =
+                process_delivery_completion(comp, mut notify_leases, deliveries_in_flight)
+            deliveries_in_flight = remaining
+            stale_deliveries += stale_delta
         }
         let now: i64 = now_sec()
-        let due: Vec<MonitorRow> = try {
-            list_due_monitors(now)?
+
+        let due_groups: Vec<MonitorRow> = try {
+            list_due_group_monitors(now, MAX_GROUPS_PER_TICK)?
         } catch {
             err => {
                 std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
                 Vec.new<MonitorRow>()
             },
         }
-        for m in move due {
-            if m.kind == "group" {
-                let finished: i64 = now_sec()
-                let eval_opt: Option<GroupEvalResult> = try {
-                    evaluate_group_monitor(m.id, finished)?
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("buptime: failed to aggregate group ${m.id}: ${std.text.show(err)}")
-                        .None
-                    },
-                }
-                if eval_opt is .Some(ge) {
-                    if ge.event.len() > 0 {
-                        std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
-                        dispatch_group_result(ge)
-                    }
-                    if ge.changed {
-                        propagate_group_ancestors(m.id, finished)
-                    }
-                }
-                continue
+        for m in move due_groups {
+            health_dirty = true
+            let finished: i64 = now_sec()
+            let eval_opt: Option<GroupEvalResult> = try {
+                evaluate_group_monitor(m.id, finished)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("buptime: failed to aggregate group ${m.id}: ${std.text.show(err)}")
+                    .None
+                },
             }
-            if in_flight.contains(m.id) { continue }
-            if in_flight.len() >= MAX_CONCURRENT_PROBES { continue }
-            let monitor_id: i64 = m.id
-            let queued: bool = match std.sync.Channel.try_send(jobs, move m) {
-                .Ok(_) => true,
-                .Err(_) => false,
-            }
-            if queued {
-                let _ = in_flight.insert(monitor_id)
+            if eval_opt is .Some(ge) {
+                if ge.event.len() > 0 {
+                    std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
+                    dispatch_group_result(ge)
+                }
+                if ge.changed {
+                    propagate_group_ancestors(m.id, finished)
+                }
             }
         }
+
+        let free_slots: i64 = MAX_CONCURRENT_PROBES.to_i64() - probe_in_flight.len().to_i64()
+        if free_slots > 0i64 {
+            let exclude_ids: Vec<i64> = probe_in_flight.items()
+            let due: Vec<MonitorSnapshot> = try {
+                list_due_probe_snapshots(now, exclude_ids, free_slots)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
+                    Vec.new<MonitorSnapshot>()
+                },
+            }
+            for snap in move due {
+                let MonitorSnapshot { monitor, revision, check_requested_at } = snap
+                if probe_in_flight.contains(monitor.id) { continue }
+                if probe_in_flight.len().to_i64() >= MAX_CONCURRENT_PROBES.to_i64() { break }
+                let monitor_id: i64 = monitor.id
+                let job: ProbeJob = ProbeJob {
+                    monitor,
+                    revision,
+                    check_requested_at,
+                }
+                let queued: bool = match std.sync.Channel.try_send(probe_jobs, move job) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if queued {
+                    let _ = probe_in_flight.insert(monitor_id)
+                    health_dirty = true
+                }
+            }
+        }
+
+        let deliveries_before: i64 = deliveries_in_flight
+        deliveries_in_flight = dispatch_due_notifications(
+            notify_jobs,
+            now_sec(),
+            mut notify_leases,
+            deliveries_in_flight,
+        )
+        if deliveries_in_flight != deliveries_before {
+            health_dirty = true
+        }
+
         let now_after: i64 = now_sec()
-        if now_after - last_prune >= 300 {
+        if now_after - last_prune_at >= 300i64 {
             prune_once(retention_default)
-            last_prune = now_after
+            last_prune_at = now_after
         }
-        scheduler_sleep(SCHEDULER_TICK_MS)
+        let health_due: bool = last_health_publish == 0i64
+            || now_after - last_health_publish >= HEALTH_PUBLISH_INTERVAL_SEC
+            || (health_dirty && now_after > last_health_publish)
+        if health_due {
+            publish_scheduler_health(
+                now_after,
+                started_at,
+                ticks,
+                probe_in_flight.len().to_i64(),
+                deliveries_in_flight,
+                stale_probes,
+                stale_deliveries,
+                last_prune_at,
+            )
+            last_health_publish = now_after
+            health_dirty = false
+        }
+
+        let wait_ms: i64 = SCHEDULER_TICK_MS
+        let next_wake: i64 = try { next_scheduler_wake_at(now_after)? } catch { _ => 0i64 }
+        if next_wake > now_after {
+            let diff_ms: i64 = (next_wake - now_after) * 1000i64
+            if diff_ms < wait_ms { wait_ms = diff_ms }
+        }
+        if wait_ms < SCHEDULER_MIN_WAIT_MS { wait_ms = SCHEDULER_MIN_WAIT_MS }
+        scheduler_wait(wake, wait_ms)
     }
 }
 
@@ -283,18 +634,30 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
     std.tasks.Tasks,
     http.Client,
 } {
-    let jobs: std.sync.Channel<MonitorRow> = std.sync.Channel.new<MonitorRow>(MAX_CONCURRENT_PROBES)
-    let done: std.sync.Channel<ProbeCompletion> = std.sync.Channel.new<ProbeCompletion>(0u64)
+    let probe_jobs: std.sync.Channel<ProbeJob> = std.sync.Channel.new<ProbeJob>(MAX_CONCURRENT_PROBES)
+    let probe_done: std.sync.Channel<ProbeCompletion> = std.sync.Channel.new<ProbeCompletion>(0u64)
+    let notify_jobs: std.sync.Channel<NotificationJob> = std.sync.Channel.new<NotificationJob>(MAX_CONCURRENT_DELIVERIES)
+    let notify_done: std.sync.Channel<DeliveryCompletion> = std.sync.Channel.new<DeliveryCompletion>(0u64)
+    let wake: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
+    let started_at: i64 = now_sec()
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
             Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let wi: u64 = 0u64
         while wi < MAX_CONCURRENT_PROBES {
             let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
-                probe_worker(jobs, done)
+                probe_worker(probe_jobs, probe_done, wake)
             }
             workers.push_linear(move worker)
             wi += 1u64
+        }
+        let di: u64 = 0u64
+        while di < MAX_CONCURRENT_DELIVERIES {
+            let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+                notification_delivery_worker(notify_jobs, notify_done, wake)
+            }
+            workers.push_linear(move worker)
+            di += 1u64
         }
         let attempts: i64 = 0i64
         let started_once: bool = false
@@ -305,8 +668,20 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
                 provide { sql.sqlite.Open(db_path, .{}) } {
                     started_once = true
                     std.sys.Stdio.eprintln("buptime: scheduler started (db=${db_path})")
+                    let recovered: i64 = try { recover_notification_outbox(now_sec())? } catch { _ => 0i64 }
+                    if recovered > 0i64 {
+                        std.sys.Stdio.eprintln("buptime: recovered ${recovered} in-flight notification outbox rows")
+                    }
                     prune_once(retention_default)
-                    scheduler_loop(jobs, done, retention_default)
+                    scheduler_loop(
+                        probe_jobs,
+                        probe_done,
+                        notify_jobs,
+                        notify_done,
+                        wake,
+                        retention_default,
+                        started_at,
+                    )
                 }
                 true
             } catch {
@@ -324,11 +699,15 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
         if attempts >= 100i64 && last_err.len() > 0 && !started_once {
             std.sys.Stdio.eprintln("buptime: scheduler failed to start: ${last_err}")
         }
-        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(probe_jobs)
+        std.sync.Channel.close(notify_jobs)
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers, |move t: std.tasks.Task<(), std.tasks.NoError>| {
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
         })
     }
-    std.sync.Channel.close_drain<MonitorRow>(move jobs, |move _m: MonitorRow| {})
-    std.sync.Channel.close_drain<ProbeCompletion>(move done, |move _c: ProbeCompletion| {})
+    std.sync.Channel.close_drain<ProbeJob>(move probe_jobs, |move _j: ProbeJob| {})
+    std.sync.Channel.close_drain<ProbeCompletion>(move probe_done, |move _c: ProbeCompletion| {})
+    std.sync.Channel.close_drain<NotificationJob>(move notify_jobs, |move _j: NotificationJob| {})
+    std.sync.Channel.close_drain<DeliveryCompletion>(move notify_done, |move _c: DeliveryCompletion| {})
+    std.sync.Channel.close_drain<u8>(move wake, |move _w: u8| {})
 }

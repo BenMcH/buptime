@@ -579,7 +579,67 @@ pub fn send_with_retry(kind: str, config_json: str, ev: NotifyEvent) -> SendResu
     }
 }
 
+/// Queue a state-transition alert for every enabled linked channel in the
+/// caller's transaction. Must be called inside an active transaction rebound
+/// with sql.InTx so heartbeat/state/outbox rows commit atomically.
+pub fn enqueue_monitor_alert_in_tx(
+    monitor_id: i64,
+    monitor_name: str,
+    event: str,
+    status: str,
+    message: str,
+    latency_ms: f64,
+    event_ts: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let channels: Vec<LinkedChannelRow> = list_linked_channels(monitor_id, event.clone())?
+    let queued: i64 = 0i64
+    for i in 0..channels.len() {
+        let .Some(ch) = channels.get_view(i) else { continue }
+        let n: i64 = enqueue_notification_outbox_row(
+            ch.id,
+            monitor_id,
+            event,
+            monitor_name,
+            status,
+            message,
+            latency_ms,
+            event_ts,
+        )?
+        queued += n
+    }
+    queued
+}
+
+/// Transactional wrapper for callers outside an existing transaction (for
+/// example group propagation invoked from the API task). Delivery is performed
+/// asynchronously by the scheduler's bounded notification workers.
+pub fn enqueue_monitor_alert(
+    monitor_id: i64,
+    monitor_name: str,
+    event: str,
+    status: str,
+    message: str,
+    latency_ms: f64,
+    event_ts: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            enqueue_monitor_alert_in_tx(
+                monitor_id,
+                monitor_name.clone(),
+                event.clone(),
+                status.clone(),
+                message.clone(),
+                latency_ms,
+                event_ts,
+            )?
+        }
+    })?
+}
+
 /// Dispatch a state-transition alert to every channel linked to the monitor.
+/// Now durably enqueues into SQLite instead of blocking the caller on network
+/// delivery; scheduler workers perform retries with backoff and log attempts.
 pub fn dispatch_monitor_event(
     monitor_id: i64,
     monitor_name: str,
@@ -587,25 +647,19 @@ pub fn dispatch_monitor_event(
     status: str,
     message: str,
     latency_ms: f64,
-) needs { sql.Db, http.Client, std.sys.Clock } {
+) needs { sql.Db, std.sys.Clock } {
     let now: i64 = now_sec()
-    let channels: Vec<LinkedChannelRow> = try { list_linked_channels(monitor_id, event)? } catch { _ => return }
-    for i in 0..channels.len() {
-        let .Some(ch) = channels.get_view(i) else { continue }
-        let ev: NotifyEvent = NotifyEvent {
-            event: event.clone(),
-            monitor_name: monitor_name.clone(),
-            status: status.clone(),
-            message: message.clone(),
-            latency_ms: latency_ms,
-            timestamp: now,
-            monitor_id: monitor_id,
-        }
-        let res: SendResult = send_with_retry(ch.kind, ch.config, ev)
-        let _ = try {
-            insert_notification_event(ch.id, monitor_id, event, res.ok, res.error, now)?
-        } catch {
-            _ => (),
-        }
+    let _ = try {
+        enqueue_monitor_alert(
+            monitor_id,
+            monitor_name,
+            event,
+            status,
+            message,
+            latency_ms,
+            now,
+        )?
+    } catch {
+        _ => 0i64
     }
 }

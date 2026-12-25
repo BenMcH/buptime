@@ -1,0 +1,344 @@
+namespace buptime
+
+/// Retry/lease policy for the durable notification outbox. Workers only own
+/// network delivery; the scheduler owns SQLite claims, retries and event logs.
+pub const DEFAULT_MAX_DELIVERY_ATTEMPTS: i64 = 5i64
+pub const MAX_CONCURRENT_DELIVERIES: u64 = 4u64
+pub const NOTIFICATION_LEASE_SEC: i64 = 30i64
+
+/// One claimed notification delivery handed from the scheduler to a bounded
+/// background delivery worker.
+pub struct NotificationJob {
+    pub outbox_id: i64
+    pub lease_token: i64
+    pub channel_id: i64
+    pub channel_kind: str
+    pub channel_config: str
+    pub monitor_id: i64
+    pub event: str
+    pub monitor_name: str
+    pub status: str
+    pub message: str
+    pub latency_ms: f64
+    pub event_ts: i64
+}
+
+/// Result of one network delivery attempt returned to the scheduler.
+pub struct DeliveryCompletion {
+    pub outbox_id: i64
+    pub lease_token: i64
+    pub ok: bool
+    pub error: str
+    pub finished_at: i64
+}
+
+pub struct OutboxStats {
+    pub pending: i64
+    pub due: i64
+    pub in_flight: i64
+    pub delivered: i64
+    pub dead: i64
+}
+
+/// Stable idempotency key for one monitor/channel transition. Re-enqueueing the
+/// same transition (for example when group propagation is evaluated again or
+/// after a scheduler restart) is ignored by the UNIQUE index.
+pub fn notification_dedup_key(
+    monitor_id: i64,
+    channel_id: i64,
+    event: str,
+    event_ts: i64,
+) -> str {
+    "m${monitor_id}:c${channel_id}:${event}@${event_ts}"
+}
+
+/// Exponential retry delay after the given number of failed attempts.
+/// Attempts 1..4 wait 2s, 8s, 32s, 128s before the final dead-letter attempt.
+pub fn notification_retry_delay_sec(failed_attempts: i64) -> i64 {
+    if failed_attempts <= 1i64 { 2i64 }
+    else if failed_attempts == 2i64 { 8i64 }
+    else if failed_attempts == 3i64 { 32i64 }
+    else if failed_attempts == 4i64 { 128i64 }
+    else { 300i64 }
+}
+
+/// Insert one durable outbox row. Must run inside the caller's transaction
+/// (rebound with sql.InTx) so heartbeat/state/queue changes commit atomically.
+pub fn enqueue_notification_outbox_row(
+    channel_id: i64,
+    monitor_id: i64,
+    event: str,
+    monitor_name: str,
+    status: str,
+    message: str,
+    latency_ms: f64,
+    event_ts: i64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    let key: str = notification_dedup_key(monitor_id, channel_id, event.clone(), event_ts)
+    sql.exec(
+        "INSERT OR IGNORE INTO notification_outbox(dedup_key, channel_id, monitor_id, event, monitor_name, status, message, latency_ms, event_ts, attempts, max_attempts, next_attempt_at, state, lease_until, lease_token, last_error, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,'',?,?)",
+        [
+            sql.text(key),
+            sql.int(channel_id),
+            sql.int(monitor_id),
+            sql.text(event),
+            sql.text(monitor_name),
+            sql.text(status),
+            sql.text(message),
+            sql.real(latency_ms),
+            sql.int(event_ts),
+            sql.int(0i64),
+            sql.int(DEFAULT_MAX_DELIVERY_ATTEMPTS),
+            sql.int(event_ts),
+            sql.int(event_ts),
+            sql.int(event_ts),
+        ],
+    )?
+}
+
+/// Startup recovery: any delivery that was in flight when the process stopped
+/// becomes pending again and is eligible immediately. Attempt counts survive.
+pub fn recover_notification_outbox(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            sql.exec(
+                "UPDATE notification_outbox SET state='pending', lease_until=0, next_attempt_at=?, updated_at=? WHERE state='in_flight'",
+                [sql.int(now), sql.int(now)],
+            )?
+        }
+    })?
+}
+
+@derive(sql.Row)
+priv struct OutboxDueRow {
+    priv id: i64,
+    priv channel_id: i64,
+    priv monitor_id: i64,
+    priv event: str,
+    priv monitor_name: str,
+    priv status: str,
+    priv message: str,
+    priv latency_ms: f64,
+    priv event_ts: i64,
+    priv attempts: i64,
+    priv max_attempts: i64,
+    priv lease_token: i64,
+}
+
+priv fn mark_outbox_unavailable_in_tx(
+    row: view OutboxDueRow,
+    now: i64,
+    reason: str,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE notification_outbox SET state='dead', lease_until=0, last_error=?, updated_at=? WHERE id=? AND state='pending'",
+        [sql.text(reason.clone()), sql.int(now), sql.int(row.id)],
+    )?
+    let _ = insert_notification_event(
+        row.channel_id,
+        row.monitor_id,
+        row.event.clone(),
+        false,
+        reason,
+        now,
+    )?
+}
+
+/// Atomically requeue expired leases and claim up to `limit` due pending rows
+/// for delivery. Missing/disabled channels are dead-lettered with a log row.
+pub fn claim_due_notifications(now: i64, limit: i64) -> Vec<NotificationJob> needs { sql.Db } fails { sql.Error } {
+    if limit <= 0i64 { return Vec.new<NotificationJob>() }
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<NotificationJob> {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec(
+                "UPDATE notification_outbox SET state='pending', lease_until=0, next_attempt_at=?, updated_at=? WHERE state='in_flight' AND lease_until > 0 AND lease_until <= ?",
+                [sql.int(now), sql.int(now), sql.int(now)],
+            )?
+            let fetch_limit: i64 = limit * 3i64 + 4i64
+            let rows: Vec<OutboxDueRow> = sql.query_as<OutboxDueRow>(
+                "SELECT id, channel_id, monitor_id, event, monitor_name, status, message, latency_ms, event_ts, attempts, max_attempts, lease_token FROM notification_outbox WHERE state = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC, id ASC LIMIT ?",
+                [sql.int(now), sql.int(fetch_limit)],
+            )?
+            let jobs: Vec<NotificationJob> = Vec.with_capacity(limit.to_u64())
+            for i in 0..rows.len() {
+                if jobs.len() >= limit.to_u64() { break }
+                let .Some(row) = rows.get_view(i) else { continue }
+                let ch_opt: Option<ChannelRow> = get_channel(row.channel_id)?
+                let .Some(ch) = ch_opt else {
+                    mark_outbox_unavailable_in_tx(row, now, "channel unavailable".clone())?
+                    continue
+                }
+                if ch.enabled == 0 {
+                    mark_outbox_unavailable_in_tx(row, now, "channel disabled".clone())?
+                    continue
+                }
+                let new_token: i64 = row.lease_token + 1i64
+                let lease_until: i64 = now + NOTIFICATION_LEASE_SEC
+                let changed: i64 = sql.exec(
+                    "UPDATE notification_outbox SET state='in_flight', lease_token=?, lease_until=?, updated_at=? WHERE id=? AND state='pending'",
+                    [sql.int(new_token), sql.int(lease_until), sql.int(now), sql.int(row.id)],
+                )?
+                if changed == 1i64 {
+                    jobs.push(NotificationJob {
+                        outbox_id: row.id,
+                        lease_token: new_token,
+                        channel_id: ch.id,
+                        channel_kind: ch.kind.clone(),
+                        channel_config: ch.config.clone(),
+                        monitor_id: row.monitor_id,
+                        event: row.event.clone(),
+                        monitor_name: row.monitor_name.clone(),
+                        status: row.status.clone(),
+                        message: row.message.clone(),
+                        latency_ms: row.latency_ms,
+                        event_ts: row.event_ts,
+                    })
+                }
+            }
+            jobs
+        }
+    })?
+}
+
+/// Return a claimed row to pending without consuming a delivery attempt when a
+/// worker slot/channel was unavailable before the job was sent.
+pub fn abandon_notification_claim(outbox_id: i64, lease_token: i64, now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE notification_outbox SET state='pending', lease_until=0, next_attempt_at=?, updated_at=? WHERE id=? AND state='in_flight' AND lease_token=?",
+        [sql.int(now), sql.int(now), sql.int(outbox_id), sql.int(lease_token)],
+    )?
+}
+
+@derive(sql.Row)
+priv struct OutboxClaimRow {
+    priv channel_id: i64,
+    priv monitor_id: i64,
+    priv event: str,
+    priv attempts: i64,
+    priv max_attempts: i64,
+}
+
+/// Atomically record one attempt: log it to notification_events and either mark
+/// delivered, schedule a backed-off retry, or dead-letter the last attempt.
+/// Returns false when the lease token is stale or the row was already resolved.
+pub fn complete_notification_delivery(comp: view DeliveryCompletion) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let row_opt: Option<OutboxClaimRow> = sql.query_opt<OutboxClaimRow>(
+                "SELECT channel_id, monitor_id, event, attempts, max_attempts FROM notification_outbox WHERE id = ? AND state = 'in_flight' AND lease_token = ?",
+                [sql.int(comp.outbox_id), sql.int(comp.lease_token)],
+            )?
+            let .Some(r) = row_opt else { return false }
+            let new_attempts: i64 = r.attempts + 1i64
+            if comp.ok {
+                let _ = sql.exec(
+                    "UPDATE notification_outbox SET state='delivered', attempts=?, last_error='', lease_until=0, updated_at=? WHERE id=? AND lease_token=?",
+                    [sql.int(new_attempts), sql.int(comp.finished_at), sql.int(comp.outbox_id), sql.int(comp.lease_token)],
+                )?
+                let _ = insert_notification_event(
+                    r.channel_id,
+                    r.monitor_id,
+                    r.event.clone(),
+                    true,
+                    "".clone(),
+                    comp.finished_at,
+                )?
+                true
+            } else {
+                let err_msg: str = if comp.error.len() > 0 { comp.error.clone() } else { "delivery failed".clone() }
+                if new_attempts >= r.max_attempts {
+                    let _ = sql.exec(
+                        "UPDATE notification_outbox SET state='dead', attempts=?, last_error=?, lease_until=0, updated_at=? WHERE id=? AND lease_token=?",
+                        [sql.int(new_attempts), sql.text(err_msg.clone()), sql.int(comp.finished_at), sql.int(comp.outbox_id), sql.int(comp.lease_token)],
+                    )?
+                } else {
+                    let delay: i64 = notification_retry_delay_sec(new_attempts)
+                    let next_at: i64 = comp.finished_at + delay
+                    let _ = sql.exec(
+                        "UPDATE notification_outbox SET state='pending', attempts=?, next_attempt_at=?, last_error=?, lease_until=0, updated_at=? WHERE id=? AND lease_token=?",
+                        [sql.int(new_attempts), sql.int(next_at), sql.text(err_msg.clone()), sql.int(comp.finished_at), sql.int(comp.outbox_id), sql.int(comp.lease_token)],
+                    )?
+                }
+                let _ = insert_notification_event(
+                    r.channel_id,
+                    r.monitor_id,
+                    r.event.clone(),
+                    false,
+                    err_msg,
+                    comp.finished_at,
+                )?
+                true
+            }
+        }
+    })?
+}
+
+/// Delete old delivered/dead outbox rows during retention pruning.
+pub fn prune_notification_outbox(cutoff_ts: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "DELETE FROM notification_outbox WHERE state IN ('delivered','dead') AND updated_at < ?",
+        [sql.int(cutoff_ts)],
+    )?
+}
+
+@derive(sql.Row)
+priv struct OutboxStatsRow {
+    priv pending: i64,
+    priv due: i64,
+    priv in_flight: i64,
+    priv delivered: i64,
+    priv dead: i64,
+}
+
+pub fn notification_outbox_stats(now: i64) -> OutboxStats needs { sql.Db } fails { sql.Error } {
+    let row: OutboxStatsRow = sql.query_one<OutboxStatsRow>(
+        "SELECT COALESCE(SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END), 0) AS pending, COALESCE(SUM(CASE WHEN state = 'pending' AND next_attempt_at <= ? THEN 1 ELSE 0 END), 0) AS due, COALESCE(SUM(CASE WHEN state = 'in_flight' THEN 1 ELSE 0 END), 0) AS in_flight, COALESCE(SUM(CASE WHEN state = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered, COALESCE(SUM(CASE WHEN state = 'dead' THEN 1 ELSE 0 END), 0) AS dead FROM notification_outbox",
+        [sql.int(now)],
+    )?
+    OutboxStats {
+        pending: row.pending,
+        due: row.due,
+        in_flight: row.in_flight,
+        delivered: row.delivered,
+        dead: row.dead,
+    }
+}
+
+/// Bounded background delivery worker: performs at most one network attempt per
+/// claimed job and reports the outcome. It never touches SQLite.
+pub fn notification_delivery_worker(
+    jobs: std.sync.Channel<NotificationJob>,
+    done: std.sync.Channel<DeliveryCompletion>,
+    wake: std.sync.Channel<u8>,
+) -> () needs { http.Client, std.sys.Clock } {
+    loop {
+        let job_opt: Option<NotificationJob> = try {
+            Option.Some(std.sync.Channel.recv(jobs)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option.None,
+        }
+        let job: NotificationJob = match job_opt {
+            .Some(j) => j,
+            .None => break,
+        }
+        let ev: NotifyEvent = NotifyEvent {
+            event: job.event.clone(),
+            monitor_name: job.monitor_name.clone(),
+            status: job.status.clone(),
+            message: job.message.clone(),
+            latency_ms: job.latency_ms,
+            timestamp: job.event_ts,
+            monitor_id: job.monitor_id,
+        }
+        let res: SendResult = send_once(job.channel_kind.clone(), job.channel_config.clone(), ev)
+        let comp: DeliveryCompletion = DeliveryCompletion {
+            outbox_id: job.outbox_id,
+            lease_token: job.lease_token,
+            ok: res.ok,
+            error: res.error,
+            finished_at: now_sec(),
+        }
+        let _ = std.sync.Channel.try_send(done, comp)
+        let _ = std.sync.Channel.try_send(wake, 1u8)
+    }
+}

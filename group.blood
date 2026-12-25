@@ -58,8 +58,16 @@ pub fn group_would_cycle(group_id: i64, member_ids: Vec<i64>) -> bool needs { sq
 }
 
 /// Aggregate existing member results into a group without probing any member.
-/// Persists a heartbeat and updates the group's state/next check time.
+/// Persists heartbeat + rollup, state and queued transition alerts atomically.
 pub fn evaluate_group_monitor(group_id: i64, now: i64) -> Option<GroupEvalResult> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Option<GroupEvalResult> {
+        provide { sql.InTx(tx.id()) } {
+            evaluate_group_monitor_in_tx(group_id, now)?
+        }
+    })?
+}
+
+priv fn evaluate_group_monitor_in_tx(group_id: i64, now: i64) -> Option<GroupEvalResult> needs { sql.Db } fails { sql.Error } {
     let .Some(group) = get_monitor(group_id)? else { return .None }
     if group.kind != "group" { return .None }
     let member_ids: Vec<i64> = list_group_member_ids(group_id)?
@@ -116,8 +124,24 @@ pub fn evaluate_group_monitor(group_id: i64, now: i64) -> Option<GroupEvalResult
         "".clone()
     }
     let next: i64 = next_check_at(now, group.interval_sec, group.id)
-    insert_heartbeat(group_id, now, new_status.clone(), max_latency, 0i64, message.clone())?
+    insert_heartbeat_in_tx(group_id, now, new_status.clone(), max_latency, 0i64, message.clone())?
     update_monitor_state(group_id, new_status.clone(), max_latency, now, new_failures, next)?
+    if event.len() > 0 {
+        let alert_msg: str = if event == "down" {
+            if message.len() > 0 { message.clone() } else { "group is down".clone() }
+        } else {
+            "recovered".clone()
+        }
+        let _ = enqueue_monitor_alert_in_tx(
+            group_id,
+            group.name.clone(),
+            event.clone(),
+            new_status.clone(),
+            alert_msg,
+            max_latency,
+            now,
+        )?
+    }
     let fresh: Option<MonitorRow> = get_monitor(group_id)?
     if fresh is .Some(m) {
         .Some(GroupEvalResult {
@@ -230,20 +254,27 @@ pub fn evaluate_group_ancestors(monitor_id: i64, now: i64) -> Vec<GroupEvalResul
     evaluate_group_chain(parents, now)?
 }
 
-/// Dispatch a group transition alert to linked channels, honoring on_down/on_up.
-pub fn dispatch_group_result(res: view GroupEvalResult) needs { sql.Db, http.Client, std.sys.Clock } {
+/// Queue a group transition alert (idempotent with the alert already enqueued
+/// atomically by evaluate_group_monitor). Never blocks on network delivery.
+pub fn dispatch_group_result(res: view GroupEvalResult) needs { sql.Db } {
     if res.event.len() == 0 { return }
     let alert_msg: str = if res.event == "down" {
         if res.message.len() > 0 { res.message.clone() } else { "group is down".clone() }
     } else {
         "recovered".clone()
     }
-    dispatch_monitor_event(
-        res.monitor.id,
-        res.monitor.name.clone(),
-        res.event.clone(),
-        res.monitor.last_status.clone(),
-        alert_msg,
-        res.latency_ms,
-    )
+    let ts: i64 = if res.monitor.last_checked_at > 0i64 { res.monitor.last_checked_at } else { 0i64 }
+    let _ = try {
+        enqueue_monitor_alert(
+            res.monitor.id,
+            res.monitor.name.clone(),
+            res.event.clone(),
+            res.monitor.last_status.clone(),
+            alert_msg,
+            res.latency_ms,
+            ts,
+        )?
+    } catch {
+        _ => 0i64
+    }
 }

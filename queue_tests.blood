@@ -1,0 +1,300 @@
+namespace buptime
+
+priv fn queue_test_input(name: str, kind: str, target: str, enabled: bool) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: kind.clone(),
+        target: target.clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 2000i64,
+        retries: 0i64,
+        enabled,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+    }
+}
+
+priv fn queue_link_channel(monitor_id: i64, channel_id: i64) needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MonitorChannelRow> = [
+        MonitorChannelRow {
+            monitor_id,
+            channel_id,
+            on_down: 1i64,
+            on_up: 1i64,
+        },
+    ]
+    set_monitor_channels(monitor_id, rows)?
+}
+
+test "notification outbox deduplicates retries and recovers after restart" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(queue_test_input("Outbox", "http", "http://outbox.test/", true), 100i64, 160i64)?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\",\"method\":\"POST\"}", true, 100i64)?
+        queue_link_channel(m.id, ch.id)?
+
+        let first: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "down".clone(), "down".clone(), "probe failed".clone(), 12.5, 1000i64)?
+        assert first == 1i64
+        let dup: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "down".clone(), "down".clone(), "probe failed".clone(), 12.5, 1000i64)?
+        assert dup == 0i64
+        let stats0: OutboxStats = notification_outbox_stats(1000i64)?
+        assert stats0.pending == 1i64 && stats0.due == 1i64 && stats0.in_flight == 0i64
+
+        let claimed1: Vec<NotificationJob> = claim_due_notifications(1000i64, 4i64)?
+        assert claimed1.len() == 1u64
+        let .Some(job1) = claimed1.get_view(0) else { assert false; return }
+        assert job1.channel_id == ch.id
+        assert job1.channel_kind == "webhook"
+        assert job1.event == "down"
+        assert job1.lease_token == 1i64
+        let stats1: OutboxStats = notification_outbox_stats(1000i64)?
+        assert stats1.in_flight == 1i64 && stats1.pending == 0i64
+        assert claim_due_notifications(1000i64, 4i64)?.len() == 0u64
+
+        // Restart recovery requeues an in-flight row immediately without losing attempts.
+        let recovered: i64 = recover_notification_outbox(1001i64)?
+        assert recovered == 1i64
+        let stats2: OutboxStats = notification_outbox_stats(1001i64)?
+        assert stats2.pending == 1i64 && stats2.in_flight == 0i64
+        let claimed2: Vec<NotificationJob> = claim_due_notifications(1001i64, 4i64)?
+        assert claimed2.len() == 1u64
+        let .Some(job2) = claimed2.get_view(0) else { assert false; return }
+        assert job2.lease_token == 2i64
+
+        // A completion from the pre-restart lease is stale and logs nothing.
+        let stale_comp: DeliveryCompletion = DeliveryCompletion {
+            outbox_id: job1.outbox_id,
+            lease_token: job1.lease_token,
+            ok: true,
+            error: "".clone(),
+            finished_at: 1001i64,
+        }
+        assert !complete_notification_delivery(stale_comp)?
+        assert list_notification_events(100u64)?.len() == 0u64
+
+        // First real failure schedules a backed-off retry (2s) and logs one event.
+        let fail1: DeliveryCompletion = DeliveryCompletion {
+            outbox_id: job2.outbox_id,
+            lease_token: job2.lease_token,
+            ok: false,
+            error: "request timed out".clone(),
+            finished_at: 1002i64,
+        }
+        assert complete_notification_delivery(fail1)?
+        assert list_notification_events(100u64)?.len() == 1u64
+        assert claim_due_notifications(1003i64, 4i64)?.len() == 0u64
+        assert notification_retry_delay_sec(1i64) == 2i64
+        assert notification_retry_delay_sec(2i64) == 8i64
+        assert notification_retry_delay_sec(4i64) == 128i64
+
+        // Drive the remaining attempts to dead-letter; every failure is logged.
+        let now: i64 = 1002i64
+        let failures_left: i64 = 4i64
+        while failures_left > 0i64 {
+            now = now + notification_retry_delay_sec(5i64 - failures_left)
+            let claimed: Vec<NotificationJob> = claim_due_notifications(now, 4i64)?
+            if claimed.len() != 1u64 {
+                // Use exact scheduled retry time if accumulator overshot.
+                now = now + 300i64
+                continue
+            }
+            let .Some(j) = claimed.get_view(0) else { assert false; return }
+            assert j.lease_token == 3i64 + (4i64 - failures_left)
+            let comp: DeliveryCompletion = DeliveryCompletion {
+                outbox_id: j.outbox_id,
+                lease_token: j.lease_token,
+                ok: false,
+                error: "still failing".clone(),
+                finished_at: now,
+            }
+            assert complete_notification_delivery(comp)?
+            failures_left -= 1i64
+        }
+        let stats_dead: OutboxStats = notification_outbox_stats(now)?
+        assert stats_dead.dead == 1i64 && stats_dead.pending == 0i64
+        assert list_notification_events(100u64)?.len() == 5u64
+
+        // A later transition uses a distinct dedup key and can still deliver.
+        let up_queued: i64 = enqueue_monitor_alert(m.id, m.name.clone(), "up".clone(), "up".clone(), "recovered".clone(), 8.0, 2000i64)?
+        assert up_queued == 1i64
+        let claimed_up: Vec<NotificationJob> = claim_due_notifications(2000i64, 4i64)?
+        assert claimed_up.len() == 1u64
+        let .Some(j_up) = claimed_up.get_view(0) else { assert false; return }
+        let ok_comp: DeliveryCompletion = DeliveryCompletion {
+            outbox_id: j_up.outbox_id,
+            lease_token: j_up.lease_token,
+            ok: true,
+            error: "".clone(),
+            finished_at: 2001i64,
+        }
+        assert complete_notification_delivery(ok_comp)?
+        let stats_done: OutboxStats = notification_outbox_stats(2001i64)?
+        assert stats_done.delivered == 1i64 && stats_done.dead == 1i64
+        let events: Vec<NotificationEventRow> = list_notification_events(100u64)?
+        assert events.len() == 6u64
+        let .Some(latest) = events.get_view(0) else { assert false; return }
+        assert latest.ok == 1i64 && latest.event == "up"
+    }
+}
+
+test "probe completion applies rollup state and queue atomically and rejects stale edits" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(queue_test_input("Atomic", "http", "http://atomic.test/", true), 100i64, 160i64)?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 100i64)?
+        queue_link_channel(m.id, ch.id)?
+        let .Some(meta0) = get_monitor_meta(m.id)? else { assert false; return }
+        let comp: ProbeCompletion = ProbeCompletion {
+            monitor_id: m.id,
+            revision: meta0.revision,
+            check_requested_at: meta0.check_requested_at,
+            ok: false,
+            latency_ms: 25.0,
+            status_code: 500i64,
+            message: "HTTP 500".clone(),
+            finished_at: 200i64,
+        }
+        let outcome: ProbeApplyResult = apply_probe_completion(comp)?
+        assert outcome.applied && !outcome.stale
+        assert outcome.event == "down"
+        assert outcome.new_status == "down"
+        assert outcome.queued_notifications == 1i64
+        assert outcome.next_check_at > 200i64
+        let hbs: Vec<HeartbeatRow> = list_heartbeats(m.id, 0i64, 100u64)?
+        assert hbs.len() == 1u64
+        let .Some(hb) = hbs.get_view(0) else { assert false; return }
+        assert hb.status == "down" && hb.status_code == 500i64
+        let st: Stats = compute_stats(m.id, 0i64)?
+        assert st.down_count == 1u64 && st.sample_count == 1u64
+        let stats1: OutboxStats = notification_outbox_stats(200i64)?
+        assert stats1.pending == 1i64
+        assert list_notification_events(100u64)?.len() == 0u64
+
+        // Editing the monitor while a probe is in flight bumps revision, so the
+        // old completion is discarded without heartbeat/state/outbox writes.
+        let m2 = insert_monitor(queue_test_input("Edited", "http", "http://edit.test/", true), 100i64, 160i64)?
+        queue_link_channel(m2.id, ch.id)?
+        let .Some(meta_old) = get_monitor_meta(m2.id)? else { assert false; return }
+        let edited_input = queue_test_input("Edited Renamed", "http", "http://edit.test/", true)
+        let updated: Option<MonitorRow> = update_monitor(m2.id, edited_input, 201i64, 261i64)?
+        assert updated is .Some(_)
+        let .Some(meta_new) = get_monitor_meta(m2.id)? else { assert false; return }
+        assert meta_new.revision == meta_old.revision + 1i64
+        let stale_comp: ProbeCompletion = ProbeCompletion {
+            monitor_id: m2.id,
+            revision: meta_old.revision,
+            check_requested_at: meta_old.check_requested_at,
+            ok: false,
+            latency_ms: 30.0,
+            status_code: 500i64,
+            message: "HTTP 500".clone(),
+            finished_at: 202i64,
+        }
+        let stale_out: ProbeApplyResult = apply_probe_completion(stale_comp)?
+        assert !stale_out.applied && stale_out.stale
+        assert list_heartbeats(m2.id, 0i64, 100u64)?.len() == 0u64
+        let .Some(m2_after) = get_monitor(m2.id)? else { assert false; return }
+        assert m2_after.last_status == "pending"
+        assert notification_outbox_stats(202i64)?.pending == 1i64
+
+        // Disabling the monitor mid-flight also invalidates the in-flight probe.
+        let disabled_input = queue_test_input("Edited Renamed", "http", "http://edit.test/", false)
+        let disabled: Option<MonitorRow> = update_monitor(m2.id, disabled_input, 203i64, 263i64)?
+        assert disabled is .Some(_)
+        let .Some(meta_disabled) = get_monitor_meta(m2.id)? else { assert false; return }
+        let stale_disabled: ProbeCompletion = ProbeCompletion {
+            monitor_id: m2.id,
+            revision: meta_new.revision,
+            check_requested_at: meta_new.check_requested_at,
+            ok: true,
+            latency_ms: 9.0,
+            status_code: 200i64,
+            message: "".clone(),
+            finished_at: 204i64,
+        }
+        assert apply_probe_completion(stale_disabled)?.stale
+        assert list_heartbeats(m2.id, 0i64, 100u64)?.len() == 0u64
+
+        // A manual check requested during an in-flight probe keeps the monitor
+        // due immediately after the completion commits.
+        let m3 = insert_monitor(queue_test_input("Manual", "http", "http://manual.test/", true), 100i64, 160i64)?
+        let .Some(meta_m3) = get_monitor_meta(m3.id)? else { assert false; return }
+        set_monitor_due(m3.id, 205i64)?
+        let manual_comp: ProbeCompletion = ProbeCompletion {
+            monitor_id: m3.id,
+            revision: meta_m3.revision,
+            check_requested_at: meta_m3.check_requested_at,
+            ok: true,
+            latency_ms: 7.0,
+            status_code: 200i64,
+            message: "".clone(),
+            finished_at: 210i64,
+        }
+        let applied_manual: ProbeApplyResult = apply_probe_completion(manual_comp)?
+        assert applied_manual.applied
+        assert applied_manual.next_check_at == 210i64
+        let .Some(m3_after) = get_monitor(m3.id)? else { assert false; return }
+        assert m3_after.next_check_at == 210i64
+    }
+}
+
+test "group evaluation enqueues durable alerts once and skips disabled channels" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(queue_test_input("Member", "http", "http://member.test/", true), 100i64, 160i64)?
+        update_monitor_state(m.id, "down", 1.0, 100i64, 1i64, 160i64)?
+        let g = insert_monitor(queue_test_input("Group", "group", "", true), 100i64, 160i64)?
+        set_group_member_ids(g.id, [m.id])?
+        let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 100i64)?
+        queue_link_channel(g.id, ch.id)?
+
+        let .Some(e1) = evaluate_group_monitor(g.id, 100i64)? else { assert false; return }
+        assert e1.event == "down" && e1.monitor.last_status == "down"
+        let stats1: OutboxStats = notification_outbox_stats(100i64)?
+        assert stats1.pending == 1i64
+        // Re-dispatching the same result must not duplicate the queued alert.
+        dispatch_group_result(e1)
+        assert notification_outbox_stats(100i64)?.pending == 1i64
+        let .Some(e2) = evaluate_group_monitor(g.id, 101i64)? else { assert false; return }
+        assert e2.event == "" && e2.monitor.last_status == "down"
+        assert notification_outbox_stats(101i64)?.pending == 1i64
+
+        // Channels disabled at enqueue time are skipped; a channel disabled
+        // after enqueueing is dead-lettered atomically by the claim path.
+        let ch2 = insert_channel("Disabled Hook", "webhook", "{\"url\":\"http://hook.test/off\"}", false, 101i64)?
+        let m2 = insert_monitor(queue_test_input("Member Two", "http", "http://member2.test/", true), 100i64, 160i64)?
+        queue_link_channel(m2.id, ch2.id)?
+        let queued_disabled: i64 = enqueue_monitor_alert(m2.id, m2.name.clone(), "down".clone(), "down".clone(), "member down".clone(), 1.0, 101i64)?
+        assert queued_disabled == 0i64
+        let raw: i64 = enqueue_notification_outbox_row(ch2.id, m2.id, "down".clone(), m2.name.clone(), "down".clone(), "late".clone(), 1.0, 102i64)?
+        assert raw == 1i64
+        let claimed: Vec<NotificationJob> = claim_due_notifications(103i64, 4i64)?
+        assert claimed.len() == 1u64
+        let .Some(job_disabled) = claimed.get_view(0) else { assert false; return }
+        assert job_disabled.channel_id == ch.id
+        let stats_dead: OutboxStats = notification_outbox_stats(103i64)?
+        assert stats_dead.dead == 1i64
+        let events: Vec<NotificationEventRow> = list_notification_events(100u64)?
+        assert events.len() == 1u64
+        let .Some(ev) = events.get_view(0) else { assert false; return }
+        assert ev.ok == 0i64 && ev.error == "channel disabled"
+    }
+}
+
+test "scheduler health snapshot reads persisted JSON safely" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        assert std.text.contains(scheduler_health_json(), "\"ok\":false")
+        set_setting("scheduler_health", "{\"ok\":true,\"ticks\":7}")?
+        assert scheduler_health_json() == "{\"ok\":true,\"ticks\":7}"
+        let removed: i64 = prune_notification_outbox(1000i64)?
+        assert removed == 0i64
+    }
+}

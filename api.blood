@@ -1419,6 +1419,8 @@ priv fn settings_json(default_days: i64, env_pw: Option<str>) -> str needs { sql
     w.begin_object()
     w.field_i64("retention_days", days)
     w.field_str("auth_mode", amode)
+    w.key("scheduler")
+    try { w.raw(scheduler_health_json())? } catch { _ => { w.begin_object(); w.end_object() } }
     w.field_str("version", VERSION)
     w.end_object()
     w.finish()
@@ -1532,6 +1534,20 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
             return
         }
 
+        if (method is .Get || method is .Head) && path == "/api/ready" {
+            let snapshot = scheduler_health_json()
+            let tick: i64 = try {
+                let doc = std.json.Doc.parse(snapshot)?
+                j_i64(doc.root(), "last_tick_at") ?? 0i64
+            } catch { _ => 0i64 }
+            let age = now_sec() - tick
+            if tick > 0 && age >= 0 && age <= 20 {
+                respond_json(mut tx, 200u16, "{\"ok\":true}", "", date, close, mode)
+            } else {
+                respond_error(mut tx, 503u16, "scheduler unavailable", date, close, mode)
+            }
+            return
+        }
         if (method is .Get || method is .Head) && path == "/api/health" {
             let w: std.json.Writer = std.json.Writer.new()
             w.begin_object()

@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS monitors (
   last_checked_at INTEGER NOT NULL DEFAULT 0,
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
   next_check_at INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0,
+  check_requested_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -81,6 +83,29 @@ CREATE TABLE IF NOT EXISTS notification_events (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_notification_events_created ON notification_events(created_at DESC);
+CREATE TABLE IF NOT EXISTS notification_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedup_key TEXT NOT NULL UNIQUE,
+  channel_id INTEGER NOT NULL,
+  monitor_id INTEGER NOT NULL DEFAULT 0,
+  event TEXT NOT NULL,
+  monitor_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  message TEXT NOT NULL DEFAULT '',
+  latency_ms REAL NOT NULL DEFAULT 0,
+  event_ts INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  next_attempt_at INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  lease_token INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notification_outbox_due ON notification_outbox(state, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_notification_outbox_monitor ON notification_outbox(monitor_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS status_pages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   slug TEXT NOT NULL UNIQUE,
@@ -155,6 +180,8 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     ensure_monitor_column("dns_type", "TEXT NOT NULL DEFAULT 'A'")?
     ensure_monitor_column("dns_server", "TEXT NOT NULL DEFAULT ''")?
     ensure_monitor_column("headers", "TEXT NOT NULL DEFAULT '[]'")?
+    ensure_monitor_column("revision", "INTEGER NOT NULL DEFAULT 0")?
+    ensure_monitor_column("check_requested_at", "INTEGER NOT NULL DEFAULT 0")?
     init_stats_schema()?
     init_incidents()?
 }
@@ -231,6 +258,153 @@ pub fn list_due_monitors(now: i64) -> Vec<MonitorRow> needs { sql.Db } fails { s
     )?
 }
 
+@derive(sql.Row)
+priv struct MonitorSnapshotRow {
+    priv id: i64
+    priv name: str
+    priv kind: str
+    priv target: str
+    priv port: i64
+    priv interval_sec: i64
+    priv timeout_ms: i64
+    priv retries: i64
+    priv enabled: i64
+    priv method: str
+    priv expected_status: i64
+    priv keyword: str
+    priv dns_type: str
+    priv dns_server: str
+    priv headers: str
+    priv notes: str
+    priv last_status: str
+    priv last_latency_ms: f64
+    priv last_checked_at: i64
+    priv consecutive_failures: i64
+    priv next_check_at: i64
+    priv created_at: i64
+    priv updated_at: i64
+    priv revision: i64
+    priv check_requested_at: i64
+}
+
+/// Monitor row plus its edit/check-request version captured in one query.
+pub struct MonitorSnapshot {
+    pub monitor: MonitorRow
+    pub revision: i64
+    pub check_requested_at: i64
+}
+
+priv fn snapshot_from_row(r: view MonitorSnapshotRow) -> MonitorSnapshot {
+    MonitorSnapshot {
+        monitor: MonitorRow {
+            id: r.id,
+            name: r.name.clone(),
+            kind: r.kind.clone(),
+            target: r.target.clone(),
+            port: r.port,
+            interval_sec: r.interval_sec,
+            timeout_ms: r.timeout_ms,
+            retries: r.retries,
+            enabled: r.enabled,
+            method: r.method.clone(),
+            expected_status: r.expected_status,
+            keyword: r.keyword.clone(),
+            dns_type: r.dns_type.clone(),
+            dns_server: r.dns_server.clone(),
+            headers: r.headers.clone(),
+            notes: r.notes.clone(),
+            last_status: r.last_status.clone(),
+            last_latency_ms: r.last_latency_ms,
+            last_checked_at: r.last_checked_at,
+            consecutive_failures: r.consecutive_failures,
+            next_check_at: r.next_check_at,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        },
+        revision: r.revision,
+        check_requested_at: r.check_requested_at,
+    }
+}
+
+/// Due network probes, excluding monitors already in flight, with the revision
+/// and check-request version from the same row snapshot. Bounded so a large
+/// backlog cannot monopolize a scheduler tick.
+pub fn list_due_probe_snapshots(now: i64, exclude_ids: Vec<i64>, limit: i64) -> Vec<MonitorSnapshot> needs { sql.Db } fails { sql.Error } {
+    if limit <= 0i64 { return Vec.new<MonitorSnapshot>() }
+    let q: str = "SELECT ${MONITOR_COLS}, revision, check_requested_at FROM monitors WHERE enabled = 1 AND kind != 'group' AND next_check_at <= ?".clone()
+    let params: Vec<sql.Val> = Vec.with_capacity(exclude_ids.len() + 2u64)
+    params.push(sql.int(now))
+    if exclude_ids.len() > 0u64 {
+        q.push(" AND id NOT IN (")
+        for i in 0..exclude_ids.len() {
+            if i > 0u64 { q.push(",") }
+            q.push("?")
+            params.push(sql.int(exclude_ids.get_cloned(i) ?? 0i64))
+        }
+        q.push(")")
+    }
+    q.push(" ORDER BY next_check_at ASC, id ASC LIMIT ?")
+    params.push(sql.int(limit))
+    let rows: Vec<MonitorSnapshotRow> = sql.query_as<MonitorSnapshotRow>(q, params.view_of())?
+    let out: Vec<MonitorSnapshot> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        out.push(snapshot_from_row(r))
+    }
+    out
+}
+
+/// Due group monitors ordered by due time. Groups perform no network probes.
+pub fn list_due_group_monitors(now: i64, limit: i64) -> Vec<MonitorRow> needs { sql.Db } fails { sql.Error } {
+    if limit <= 0i64 { return Vec.new<MonitorRow>() }
+    sql.query_as<MonitorRow>(
+        "SELECT ${MONITOR_COLS} FROM monitors WHERE enabled = 1 AND kind = 'group' AND next_check_at <= ? ORDER BY next_check_at ASC, id ASC LIMIT ?",
+        [sql.int(now), sql.int(limit)],
+    )?
+}
+
+/// Earliest future scheduler work (monitor due time or notification retry).
+/// Returns 0 when there is no future work (due/in-flight work wakes on completion).
+pub fn next_scheduler_wake_at(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let m_opt: Option<IdRow> = sql.query_opt<IdRow>(
+        "SELECT COALESCE(MIN(next_check_at), 0) AS id FROM monitors WHERE enabled = 1 AND next_check_at > ?",
+        [sql.int(now)],
+    )?
+    let o_opt: Option<IdRow> = sql.query_opt<IdRow>(
+        "SELECT COALESCE(MIN(next_attempt_at), 0) AS id FROM notification_outbox WHERE state = 'pending' AND next_attempt_at > ?",
+        [sql.int(now)],
+    )?
+    let m_next: i64 = if m_opt is .Some(r) { r.id } else { 0i64 }
+    let o_next: i64 = if o_opt is .Some(r) { r.id } else { 0i64 }
+    if m_next <= 0i64 { o_next }
+    else if o_next <= 0i64 || m_next <= o_next { m_next }
+    else { o_next }
+}
+
+@derive(sql.Row)
+priv struct MonitorMetaRow {
+    priv revision: i64,
+    priv check_requested_at: i64,
+}
+
+/// Revision/check-request snapshot used to reject stale in-flight probe results.
+pub struct MonitorMeta {
+    pub revision: i64,
+    pub check_requested_at: i64,
+}
+
+pub fn get_monitor_meta(id: i64) -> Option<MonitorMeta> needs { sql.Db } fails { sql.Error } {
+    let row: Option<MonitorMetaRow> = sql.query_opt<MonitorMetaRow>(
+        "SELECT revision, check_requested_at FROM monitors WHERE id = ?",
+        [sql.int(id)],
+    )?
+    if row is .Some(r) {
+        .Some(MonitorMeta { revision: r.revision, check_requested_at: r.check_requested_at })
+    } else {
+        .None
+    }
+}
+
 pub fn list_group_member_ids(group_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let rows: Vec<IdPosRow> = sql.query_as<IdPosRow>(
         "SELECT member_id AS monitor_id FROM monitor_group_members WHERE group_id = ? ORDER BY position ASC, member_id ASC",
@@ -257,90 +431,102 @@ pub fn list_group_parent_ids(member_id: i64) -> Vec<i64> needs { sql.Db } fails 
     out
 }
 
-pub fn set_group_member_ids(group_id: i64, member_ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+priv fn set_group_member_ids_in_tx(group_id: i64, member_ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(group_id)])?
+    let pos: i64 = 0
+    for mid in member_ids {
+        let _ = sql.exec(
+            "INSERT OR IGNORE INTO monitor_group_members(group_id, member_id, position) VALUES(?,?,?)",
+            [sql.int(group_id), sql.int(mid), sql.int(pos)],
+        )?
+        pos += 1
+    }
+}
+
+priv fn set_group_member_ids(group_id: i64, member_ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = provide { sql.InTx(tx.id()) } {
-            let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(group_id)])?
-            let pos: i64 = 0
-            for mid in member_ids {
-                let _ = sql.exec(
-                    "INSERT OR IGNORE INTO monitor_group_members(group_id, member_id, position) VALUES(?,?,?)",
-                    [sql.int(group_id), sql.int(mid), sql.int(pos)],
-                )?
-                pos += 1
-            }
+            set_group_member_ids_in_tx(group_id, member_ids)?
         }
     })?
 }
 
 pub fn insert_monitor(input: MonitorInput, now: i64, next_check_at: i64) -> MonitorRow needs { sql.Db } fails { sql.Error } {
-    let params: [sql.Val] = [
-        sql.text(input.name.clone()),
-        sql.text(input.kind.clone()),
-        sql.text(input.target.clone()),
-        sql.int(input.port),
-        sql.int(input.interval_sec),
-        sql.int(input.timeout_ms),
-        sql.int(input.retries),
-        sql.int(if input.enabled { 1i64 } else { 0i64 }),
-        sql.text(input.method.clone()),
-        sql.int(input.expected_status),
-        sql.text(input.keyword.clone()),
-        sql.text(input.dns_type.clone()),
-        sql.text(input.dns_server.clone()),
-        sql.text(input.headers.clone()),
-        sql.text(input.notes.clone()),
-        sql.text("pending"),
-        sql.real(0.0),
-        sql.int(0i64),
-        sql.int(0i64),
-        sql.int(next_check_at),
-        sql.int(now),
-        sql.int(now),
-    ]
-    let row: MonitorRow = sql.returning_one<MonitorRow>(
-        "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
-        params,
-    )?
-    if input.kind == "group" {
-        set_group_member_ids(row.id, input.member_ids)?
-    }
-    row
+    sql.tx_write(|mut tx: sql.Tx| -> MonitorRow {
+        provide { sql.InTx(tx.id()) } {
+            let params: [sql.Val] = [
+                sql.text(input.name.clone()),
+                sql.text(input.kind.clone()),
+                sql.text(input.target.clone()),
+                sql.int(input.port),
+                sql.int(input.interval_sec),
+                sql.int(input.timeout_ms),
+                sql.int(input.retries),
+                sql.int(if input.enabled { 1i64 } else { 0i64 }),
+                sql.text(input.method.clone()),
+                sql.int(input.expected_status),
+                sql.text(input.keyword.clone()),
+                sql.text(input.dns_type.clone()),
+                sql.text(input.dns_server.clone()),
+                sql.text(input.headers.clone()),
+                sql.text(input.notes.clone()),
+                sql.text("pending"),
+                sql.real(0.0),
+                sql.int(0i64),
+                sql.int(0i64),
+                sql.int(next_check_at),
+                sql.int(now),
+                sql.int(now),
+            ]
+            let row: MonitorRow = sql.returning_one<MonitorRow>(
+                "INSERT INTO monitors (name, kind, target, port, interval_sec, timeout_ms, retries, enabled, method, expected_status, keyword, dns_type, dns_server, headers, notes, last_status, last_latency_ms, last_checked_at, consecutive_failures, next_check_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING ${MONITOR_COLS}",
+                params,
+            )?
+            if input.kind == "group" {
+                set_group_member_ids_in_tx(row.id, input.member_ids)?
+            }
+            row
+        }
+    })?
 }
 
 pub fn update_monitor(id: i64, input: MonitorInput, now: i64, next_check_at: i64) -> Option<MonitorRow> needs { sql.Db } fails { sql.Error } {
-    let params: [sql.Val] = [
-        sql.text(input.name.clone()),
-        sql.text(input.kind.clone()),
-        sql.text(input.target.clone()),
-        sql.int(input.port),
-        sql.int(input.interval_sec),
-        sql.int(input.timeout_ms),
-        sql.int(input.retries),
-        sql.int(if input.enabled { 1i64 } else { 0i64 }),
-        sql.text(input.method.clone()),
-        sql.int(input.expected_status),
-        sql.text(input.keyword.clone()),
-        sql.text(input.dns_type.clone()),
-        sql.text(input.dns_server.clone()),
-        sql.text(input.headers.clone()),
-        sql.text(input.notes.clone()),
-        sql.int(next_check_at),
-        sql.int(now),
-        sql.int(id),
-    ]
-    let updated: Option<MonitorRow> = sql.returning_opt<MonitorRow>(
-        "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, notes=?, next_check_at=?, updated_at=? WHERE id=? RETURNING ${MONITOR_COLS}",
-        params,
-    )?
-    if updated is .Some(_) {
-        if input.kind == "group" {
-            set_group_member_ids(id, input.member_ids)?
-        } else {
-            let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(id)])?
+    sql.tx_write(|mut tx: sql.Tx| -> Option<MonitorRow> {
+        provide { sql.InTx(tx.id()) } {
+            let params: [sql.Val] = [
+                sql.text(input.name.clone()),
+                sql.text(input.kind.clone()),
+                sql.text(input.target.clone()),
+                sql.int(input.port),
+                sql.int(input.interval_sec),
+                sql.int(input.timeout_ms),
+                sql.int(input.retries),
+                sql.int(if input.enabled { 1i64 } else { 0i64 }),
+                sql.text(input.method.clone()),
+                sql.int(input.expected_status),
+                sql.text(input.keyword.clone()),
+                sql.text(input.dns_type.clone()),
+                sql.text(input.dns_server.clone()),
+                sql.text(input.headers.clone()),
+                sql.text(input.notes.clone()),
+                sql.int(next_check_at),
+                sql.int(now),
+                sql.int(id),
+            ]
+            let updated: Option<MonitorRow> = sql.returning_opt<MonitorRow>(
+                "UPDATE monitors SET name=?, kind=?, target=?, port=?, interval_sec=?, timeout_ms=?, retries=?, enabled=?, method=?, expected_status=?, keyword=?, dns_type=?, dns_server=?, headers=?, notes=?, next_check_at=?, updated_at=?, revision=revision+1 WHERE id=? RETURNING ${MONITOR_COLS}",
+                params,
+            )?
+            if updated is .Some(_) {
+                if input.kind == "group" {
+                    set_group_member_ids_in_tx(id, input.member_ids)?
+                } else {
+                    let _ = sql.exec("DELETE FROM monitor_group_members WHERE group_id = ?", [sql.int(id)])?
+                }
+            }
+            updated
         }
-    }
-    updated
+    })?
 }
 
 pub fn delete_monitor(id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -390,7 +576,7 @@ pub fn insert_heartbeat_in_tx(
     rollup_record_heartbeat(monitor_id, ts, status, latency_ms)?
 }
 
-pub fn insert_heartbeat(
+priv fn insert_heartbeat(
     monitor_id: i64,
     ts: i64,
     status: str,
@@ -620,7 +806,10 @@ pub fn set_status_page_monitors(page_id: i64, monitor_ids: Vec<i64>) needs { sql
 }
 
 pub fn set_monitor_due(id: i64, due_at: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("UPDATE monitors SET next_check_at = ? WHERE id = ?", [sql.int(due_at), sql.int(id)])?
+    let _ = sql.exec(
+        "UPDATE monitors SET next_check_at = ?, check_requested_at = check_requested_at + 1 WHERE id = ?",
+        [sql.int(due_at), sql.int(id)],
+    )?
 }
 
 pub fn find_monitor_identity(name: str, kind: str, target: str) -> Option<MonitorRow> needs { sql.Db } fails { sql.Error } {
