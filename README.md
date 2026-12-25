@@ -29,7 +29,7 @@ Back up the SQLite database using the SQLite backup command or copy it with the 
 - **Public API change** removes monitor targets, ports, DNS settings and IDs of group members outside the public page. Status can be paused or stale. Review names and descriptions before publication. Recent checks remain available in the default API response. The PWA requests `?history=daily` to skip them.
 - **Diagnostics** are in Settings. Use `/api/ready` for scheduler freshness and `/api/health` for liveness. On machines without a local DNS stub at 127.0.0.53, run `python3 .github/scripts/test-local.py` to supply a loopback DNS fixture to `blood test`.
 
-## Screenshots (previous dashboard design)
+## Screenshots
 
 Captured from a local demo instance with synthetic monitors, heartbeats, and placeholder notification endpoints (no real tokens or secrets).
 
@@ -39,7 +39,7 @@ Captured from a local demo instance with synthetic monitors, heartbeats, and pla
 
 ### Monitor detail
 
-![DNS monitor detail with latency chart, stats and heartbeat table](docs/screenshots/monitor-detail.png)
+![Monitor detail with latency chart, stats and heartbeat table](docs/screenshots/monitor-detail.png)
 
 ### Notifications
 
@@ -364,5 +364,16 @@ Verification during development used local mock HTTP services, loopback ping, th
 - TLS uses Blood's pre-alpha/unaudited `pkg/http`/`pkg/tls` stack and system trust roots; HTTP is supported reliably. No custom CA/insecure-skip-verify option per monitor yet. HTTP(S) probes with a `Host` override use the built-in raw HTTP/1.1 path (no redirect following, same as the normal client) with partial-write/backpressure handling for large (>16 KiB) headers; other custom headers use Blood's HTTP client. Trusted TLS Host override is covered by a process-local test trust fixture without changing system trust. Request headers are stored in plaintext in SQLite and are visible on authenticated admin monitor API responses, so protect the admin login and database.
 - Single admin user and in-DB sessions; no multi-user RBAC or password change endpoint (set a new password via `BUPTIME_ADMIN_PASSWORD` or remove the DB hash).
 - Hourly heartbeat rollups accelerate dashboard and public-status stats, with separate daily availability archives. Raw heartbeats are kept for the retention window (default 14 days) and older rows are deleted. Uptime Kuma import does not import notifications/status pages and may duplicate heartbeats on repeated runs.
-- Exhausted deliveries are marked dead. Settings shows their count. Manual requeue is not yet available.
+- Exhausted deliveries are marked failed. Settings shows their count, and Notifications offers manual retry while the monitor and channel remain available.
 - No CSV/JSON export endpoint (the SQLite DB is directly portable).
+
+## Roadmap
+
+The v0.4.0 release completes the original performance, dashboard and incident-management phases. Advanced monitoring remains planned for a later release.
+
+- Latency percentiles and richer monitoring analytics.
+- Push monitors and certificate-expiration monitoring.
+- Backup and restore workflows. Back up the SQLite database before upgrades in the meantime.
+- Distributed agents for checks from multiple locations.
+
+Scope and release timing for these items are not yet fixed.
