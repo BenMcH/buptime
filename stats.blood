@@ -54,6 +54,8 @@ priv struct StatAcc {
 }
 
 pub struct StatsBundle {
+    pub up_hours: u64,
+    pub down_hours: u64,
     pub s24: Stats,
     pub s7: Stats,
     pub s14: Stats,
@@ -109,7 +111,7 @@ pub fn zero_stats() -> Stats {
 }
 
 pub fn empty_stats_bundle() -> StatsBundle {
-    StatsBundle { s24: zero_stats(), s7: zero_stats(), s14: zero_stats() }
+    StatsBundle { up_hours: 0u64, down_hours: 0u64, s24: zero_stats(), s7: zero_stats(), s14: zero_stats() }
 }
 
 priv fn acc_add_sample(mut a: StatAcc, status: str, latency_ms: f64) {
@@ -434,6 +436,7 @@ pub fn stats_bundle_for_monitors(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> ne
         let .Some(a7) = accs7.get_view(i) else { continue }
         let .Some(a14) = accs14.get_view(i) else { continue }
         out.push(StatsBundle {
+            up_hours: 0u64, down_hours: 0u64,
             s24: finish_acc(a24),
             s7: finish_acc(a7),
             s14: finish_acc(a14),
@@ -498,7 +501,7 @@ pub fn stats_bundle_for_monitor(id: i64, now: i64) -> StatsBundle needs { sql.Db
             acc_add_sample(mut acc14, row.status, row.latency_ms)
         }
     }
-    StatsBundle { s24: finish_acc(acc24), s7: finish_acc(acc7), s14: finish_acc(acc14) }
+    StatsBundle { up_hours: 0u64, down_hours: 0u64, s24: finish_acc(acc24), s7: finish_acc(acc7), s14: finish_acc(acc14) }
 }
 
 pub fn compute_stats(monitor_id: i64, since_ts: i64) -> Stats needs { sql.Db } fails { sql.Error } {

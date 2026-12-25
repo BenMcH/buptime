@@ -851,6 +851,8 @@ priv fn handle_monitors_list(path: str, q: str, date: [u8], close: bool, mut tx:
             w.key("stats")
             if path == "/api/dashboard" {
                 w.begin_object()
+                w.field_u64("up_hours", b.up_hours)
+                w.field_u64("down_hours", b.down_hours)
                 w.key("24h")
                 write_summary(mut w, b.s24)
                 w.key("7d")

@@ -33,6 +33,14 @@ pub fn dashboard_stats(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> needs { sql.
         let .Some(j) = index.lookup(r.monitor_id) else { continue }
         out[j].s7.up_count += r.up_count.to_u64()
         out[j].s7.down_count += r.down_count.to_u64()
+        // Bit zero is the current clock hour. The oldest partial hour
+        // contributes to uptime but lies outside the 24 displayed buckets.
+        let age = now / 3600 - r.hour_start / 3600
+        if age >= 0 && age < 24 {
+            let bit = 1u64 << age.to_u64()
+            if r.up_count > 0 { out[j].up_hours += bit }
+            if r.down_count > 0 { out[j].down_hours += bit }
+        }
         if r.hour_start >= day {
             out[j].s24.up_count += r.up_count.to_u64()
             out[j].s24.down_count += r.down_count.to_u64()
