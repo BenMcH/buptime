@@ -333,12 +333,9 @@ priv fn process_delivery_completion(
     let remaining: i64 = deliveries_in_flight
     if remaining > 0i64 { remaining -= 1i64 }
     let expected: Option<i64> = leases.lookup(comp.outbox_id)
-    let owned: bool = false
     if expected is .Some(tok) && tok == comp.lease_token {
         let _ = leases.remove(comp.outbox_id)
-        owned = true
     }
-    let _ = owned
     let accepted: bool = try {
         complete_notification_delivery(comp)?
     } catch {
