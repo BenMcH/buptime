@@ -4,13 +4,13 @@
 
 Lightweight, self-hosted uptime monitoring in [Blood](https://github.com/anomalyco/blood) 0.0.22 — a small homelab-friendly alternative to Uptime Kuma.
 
-One native binary serves a JSON API, a dark blood-themed installable PWA dashboard, public status pages, notification dispatch, and SQLite (WAL) storage. The scheduler runs alongside the HTTP server in structured tasks and probes HTTP(S), TCP, ICMP ping and DNS targets with jittered offsets so monitors do not all fire at once.
+One native binary serves a JSON API, a dark blood-themed installable PWA dashboard, public status pages, notification dispatch, and SQLite (WAL) storage. The scheduler runs alongside the HTTP server in structured tasks and dispatches HTTP(S), TCP, ICMP ping and DNS probes to a bounded background worker pool with jittered offsets so monitors refresh concurrently without all firing at once.
 
 ## Features
 
 - **Monitors**: CRUD for HTTP/HTTPS, TCP, ICMP `ping`, `dns`, and `group` monitors with interval, timeout, retries, enable/disable, notes, HTTP method/expected status/keyword, optional arbitrary request headers (including a single `Host` override), DNS record type/resolver/expected answer, and ping targets. Group monitors aggregate selected existing monitors (and nested groups) without re-probing: down if any member is down, up only when all are healthy, with transition alerts using existing notification links.
 - **History & uptime**: every probe persists status, latency, HTTP status code, message, and timestamp. Uptime % and latency stats are available for 24h / 7d / 14d ranges. Raw heartbeats are pruned automatically after 14 days by default (configurable).
-- **Scheduler**: jittered per-monitor scheduling (up to 20% of the interval, capped at 30s), state machine with retries (`up` → `pending` → `down`, recovery `down` → `up`), and transition alerts.
+- **Scheduler**: jittered per-monitor scheduling (up to 20% of the interval, capped at 30s), a bounded background probe worker pool (up to 8 concurrent network probes) while one scheduler thread owns SQLite writes, state machine with retries (`up` → `pending` → `down`, recovery `down` → `up`), and transition alerts.
 - **Notifications**: Discord webhooks (with optional embed), ntfy (server URL, topic, access token or basic auth, priority/tags/click/title), and generic JSON/text webhooks (method, headers, body template or default payload). Test-send button, delivery retry, and persisted delivery attempt log. Secrets are masked in API responses and preserved on update.
 - **Status pages**: public `/status/<slug>` pages with overall status, per-monitor status, uptime percentages, recent heartbeat bars, and auto-refresh. Configurable from the dashboard (slug, title, description, logo, accent color, visibility, monitor subset and ordering).
 - **Auth**: single admin password from `BUPTIME_ADMIN_PASSWORD`, or first-run setup stored as a salted SHA-256 hash in SQLite. HttpOnly SameSite=Lax cookie sessions. Public status pages and health endpoints need no auth.
@@ -88,7 +88,7 @@ Environment variables:
 
 Prebuilt `linux/amd64` images are published to GitHub Container Registry:
 
-- `ghcr.io/benmch/buptime:0.1.3` (also tagged `0.1` and `latest`)
+- `ghcr.io/benmch/buptime:0.2.0` (also tagged `0.2` and `latest`)
 
 The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
 
@@ -100,7 +100,7 @@ docker run -d --name buptime --restart unless-stopped \
   -v buptime-data:/data \
   -e BUPTIME_ADMIN_PASSWORD='choose-a-long-password' \
   --cap-add=NET_RAW \
-  ghcr.io/benmch/buptime:0.1.3
+  ghcr.io/benmch/buptime:0.2.0
 ```
 
 Open <http://127.0.0.1:8080/>.
@@ -129,7 +129,7 @@ The compose file uses the named volume `buptime-data` for `/data`, publishes por
 ## CI and releases
 
 - `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build, and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
-- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.1.3`), minor (`0.1`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
+- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.2.0`), minor (`0.2`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
 
 Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
 
@@ -143,7 +143,7 @@ Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <ht
   - `group`: aggregates the persisted `last_status` of selected monitors (including other groups) without running any member probes. The scheduler still periodically evaluates enabled groups when due using the group's own `interval_sec`/jitter, and also promptly propagates committed member/group status transitions to enabled parent groups and ancestors so outages shorter than a group interval are not missed. Affected groups are evaluated child-first in topological order; disabled groups are skipped and act as propagation barriers, including on edits and deletes. Each evaluation persists a group heartbeat and updates state. Any `down` member makes the group `down`; only all members `up` (with at least one member) makes it `up`; empty members, pending members, missing/unknown statuses remain `pending`. Group latency is the max member latency. Down alerts fire on entering `down`; the failure marker remains latched through `pending`, so `down -> pending -> down` does not repeat the outage alert until recovery. Recovery alerts fire once when a previously-down group finally reaches all-healthy `up` (including after passing through `pending`); repeated evaluations do not duplicate alerts. No member probes are triggered by group evaluation.
 - **Unsupported Kuma monitor types**: types such as `docker` and `push` are skipped and counted during import.
 - **Retries / state machine**: each failed probe increments `consecutive_failures`. While failures are within `retries`, the monitor enters `pending` and the heartbeat is recorded as `pending`. Once failures exceed retries, the monitor becomes `down` and a down alert fires. A successful probe sets `up`; recovery from `down` fires an up alert. Uptime % counts `up` / (`up` + `down`); `pending` probes are shown separately and excluded from the denominator.
-- **Jitter**: monitors are scheduled at `interval + jitter`, with deterministic jitter of 0..20% of the interval capped at 30s; new/imported monitors get an initial jittered offset too. Due probes run sequentially in the scheduler task, while the HTTP server runs in another structured task.
+- **Jitter**: monitors are scheduled at `interval + jitter`, with deterministic jitter of 0..20% of the interval capped at 30s; new/imported monitors get an initial jittered offset too. The scheduler thread runs on a 200ms tick and keeps ownership of SQLite, state transitions, group evaluation/propagation, notifications and pruning; due non-group monitors are dispatched (with in-flight deduplication per monitor) to a fixed pool of 8 background probe worker tasks that only perform network probing and return completion messages. Remaining due monitors wait for a free probe slot on a later tick, manual `POST /api/monitors/:id/check` refreshes are picked up promptly, and the HTTP server runs in another structured task. Group monitors are still evaluated on the scheduler thread without network probes.
 - **Storage**: SQLite in WAL mode with `synchronous=NORMAL` and foreign keys enabled via Blood's `sql.sqlite.Open`. Indexes cover monitor due times, heartbeat `(monitor_id, ts DESC)`, and heartbeat `ts`. Hourly `heartbeat_rollups` summarize per-monitor status counts and latency aggregates; they are updated in the same transaction as each heartbeat insert (including Kuma imports) and pruned/rebuilt atomically with heartbeat retention. Existing databases are migrated automatically on startup: the rollup table is created if missing and backfilled from retained raw heartbeats in one transaction, so the first startup after upgrading may take a moment for the backfill while later starts skip it. Raw heartbeats remain the source of truth and are still the fallback for partial-hour boundaries. The scheduler prunes heartbeats older than the retention window on startup and every 5 minutes; `POST /api/maintenance/prune` and Settings offer an immediate prune. Uptime Kuma imports are batched in transactions of 500 heartbeats.
 
 ## API overview
@@ -228,8 +228,8 @@ The UI is plain HTML/CSS/JS with no CDN, no external fonts, and no build step:
 
 - Visceral oxblood/crimson design: wet layered panels, a flowing plasma backdrop with vein lattice and slow drips, glossy blood-drop brand mark and status droplets, and a gooey blood puddle that slides between navigation tabs. All motion respects `prefers-reduced-motion`.
 - Mobile-native interaction: path-based URL state (`/monitors`, `/monitors/:id?range=7d`, `/monitors/new`, `/monitors/:id/edit`, `/notifications/new`, `/status-pages/:id/edit`, `/settings`, plus legacy `#/...` redirects), so back/forward/reload and deep links restore the same view and overlays. Modals are route-backed mobile bottom sheets with scroll locking, safe-area padding, focus trapping/restoration, Escape/backdrop dismissal, and scroll-position restoration.
-- Touch details: badges, status pills, navigation, picker rows, request-header rows and buttons disable accidental text selection/callouts while monitor names, targets, notes and table prose remain selectable; interactive targets have >=40px hit areas and 16px inputs prevent mobile focus zoom. HTTP(S) monitors offer mobile-friendly add/edit/remove request-header rows (stacked layout on narrow screens), with Host override and secret-header guidance in the form. Group monitors offer a scrollable full-row checkbox picker, member list on detail with navigation/status, and the existing notification options.
-- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v4`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached.
+- Touch details: cards and card content disable accidental text selection/callouts and open monitor details on tap while inputs, textareas, selects and tables remain selectable; interactive targets have >=40px hit areas and 16px inputs prevent mobile focus zoom. Modal bottom sheets and focused fields follow the visual viewport so lower inputs stay visible above the on-screen keyboard. HTTP(S) monitors offer mobile-friendly add/edit/remove request-header rows (stacked layout on narrow screens), with Host override and secret-header guidance in the form. Group monitors offer a scrollable full-row checkbox picker, member list on detail with navigation/status, and the existing notification options.
+- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v5`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing.
 - Views: login/first-run setup, dashboard with summary + monitor cards, group monitor picker, monitor create/edit modal, monitor detail with group members, SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
 - All user-supplied text is HTML-escaped before rendering; inputs are validated server-side.
 - Icons are generated locally in `ui/icons/` (192/512/apple-touch + maskable 512) plus `favicon.svg`.
@@ -289,7 +289,7 @@ probe.blood           HTTP(S), TCP, ICMP ping (raw socket + /bin/ping fallback) 
 raw_http.blood        raw HTTP/1.1 custom-Host probe path preserving URL dial/TLS semantics
 group.blood           group monitor aggregation, cycle guard, ancestor evaluation and dispatch
 notify.blood          channel config validation/redaction and Discord/ntfy/webhook delivery
-scheduler.blood       jittered scheduler, retry/state transitions, group aggregation, retention pruning
+scheduler.blood       jittered scheduler with bounded background probe worker pool, retry/state transitions, group aggregation, retention pruning
 api.blood             API router, auth enforcement, static file serving
 import_kuma.blood     Uptime Kuma schema-tolerant importer
 tests.blood           Blood unit tests (mapping, import, migration/stats/pruning, masking, jitter, ping/DNS/ICMP parsing, local probes, request header validation/persistence, wire Host override, group aggregation/cycles/persistence/propagation/ordering/alerts)
@@ -337,7 +337,7 @@ Verification during development used local mock HTTP services, loopback ping, th
 ## Known limitations & next steps
 
 - Native raw ICMP is IPv4-only; IPv6 targets, raw-socket permission failures, and resolution-to-non-IPv4 fall back to `/bin/ping`. The fallback expects an iputils-compatible ping binary. DNS probes use UDP only (no TCP fallback for truncated responses, no EDNS0/DNSSEC validation); `AAAA` answers are rendered as full 8-group hex, and `PTR` expects an already-reversed `in-addr.arpa`/`ip6.arpa` name.
-- Scheduler probes run sequentially per tick; a very slow probe delays other due probes in that tick (jitter still prevents thundering herds). A bounded parallel per-probe task pool would be a straightforward next step.
+- Probe concurrency is bounded to 8 in-flight monitors; extra due monitors are dispatched on later scheduler ticks as slots free up. A very slow probe only occupies one worker slot and no longer blocks other monitors, state persistence, group propagation, or manual check requests; probes are not individually cancelled when a monitor is disabled/edited mid-flight (stale completions are discarded once the monitor is deleted, disabled, or switched to a group).
 - TLS uses Blood's pre-alpha/unaudited `pkg/http`/`pkg/tls` stack and system trust roots; HTTP is supported reliably. No custom CA/insecure-skip-verify option per monitor yet. HTTP(S) probes with a `Host` override use the built-in raw HTTP/1.1 path (no redirect following, same as the normal client) with partial-write/backpressure handling for large (>16 KiB) headers; other custom headers use Blood's HTTP client. Trusted TLS Host override is covered by a process-local test trust fixture without changing system trust. Request headers are stored in plaintext in SQLite and are visible on authenticated admin monitor API responses, so protect the admin login and database.
 - Single admin user and in-DB sessions; no multi-user RBAC or password change endpoint (set a new password via `BUPTIME_ADMIN_PASSWORD` or remove the DB hash).
 - Hourly heartbeat rollups accelerate dashboard and public-status stats, but there are no longer-term rollups/archives: raw heartbeats are kept for the retention window (default 14 days) and older rows are deleted. Uptime Kuma import does not import notifications/status pages and may duplicate heartbeats on repeated runs.

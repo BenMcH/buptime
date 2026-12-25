@@ -8,6 +8,8 @@
     auth: null,
     pollTimer: null,
     poll: null,
+    pollKey: null,
+    pollInterval: 0,
     detailRange: '24h',
     publicTimer: null,
     route: '',
@@ -120,6 +122,184 @@
     setTimeout(() => { el.remove(); }, 3600);
   }
 
+  // ---------- in-place DOM updates (no flash, no lost focus) ----------
+  function nodeKey(node) {
+    if (!node || node.nodeType !== 1) return null;
+    if (node.id) return '#' + node.id;
+    const key = node.getAttribute('data-key');
+    return key ? 'k:' + key : null;
+  }
+  function sameNodeShape(a, b) {
+    if (!a || !b || a.nodeType !== b.nodeType) return false;
+    if (a.nodeType === 1) return a.tagName === b.tagName;
+    return true;
+  }
+  function syncAttributes(fromEl, toEl) {
+    const focused = document.activeElement === fromEl;
+    const tag = fromEl.tagName;
+    const control = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const protect = focused && control;
+    for (const attrNode of Array.from(toEl.attributes)) {
+      if (protect && (attrNode.name === 'value' || attrNode.name === 'checked')) continue;
+      if (fromEl.getAttribute(attrNode.name) !== attrNode.value) {
+        try { fromEl.setAttribute(attrNode.name, attrNode.value); } catch (_) {}
+      }
+    }
+    for (const attrNode of Array.from(fromEl.attributes)) {
+      if (toEl.hasAttribute(attrNode.name)) continue;
+      if (protect && (attrNode.name === 'value' || attrNode.name === 'checked')) continue;
+      fromEl.removeAttribute(attrNode.name);
+    }
+    if (!control || focused) return;
+    if (tag === 'INPUT') {
+      const type = (toEl.getAttribute('type') || 'text').toLowerCase();
+      if (type === 'checkbox' || type === 'radio') {
+        const next = toEl.hasAttribute('checked');
+        if (fromEl.checked !== next) fromEl.checked = next;
+      } else if (type !== 'file') {
+        const next = toEl.getAttribute('value');
+        const val = next == null ? '' : next;
+        if (fromEl.value !== val) fromEl.value = val;
+      }
+    } else if (tag === 'TEXTAREA') {
+      if (fromEl.value !== toEl.value) fromEl.value = toEl.value;
+    }
+  }
+  function morphElement(fromEl, toEl) {
+    syncAttributes(fromEl, toEl);
+    morphChildren(fromEl, toEl);
+    if (fromEl.tagName === 'SELECT' && document.activeElement !== fromEl) {
+      if (fromEl.selectedIndex !== toEl.selectedIndex) fromEl.selectedIndex = toEl.selectedIndex;
+    } else if (fromEl.tagName === 'TEXTAREA' && document.activeElement !== fromEl) {
+      if (fromEl.value !== toEl.value) fromEl.value = toEl.value;
+    }
+  }
+  function morphChildren(fromParent, toParent) {
+    const oldNodes = Array.prototype.slice.call(fromParent.childNodes);
+    const newNodes = Array.prototype.slice.call(toParent.childNodes);
+    const keyedOld = new Map();
+    for (const node of oldNodes) {
+      const key = nodeKey(node);
+      if (key && !keyedOld.has(key)) keyedOld.set(key, node);
+    }
+    const used = new Set();
+    for (let i = 0; i < newNodes.length; i++) {
+      const next = newNodes[i];
+      const key = nodeKey(next);
+      let old = null;
+      if (key && keyedOld.has(key)) {
+        const keyed = keyedOld.get(key);
+        if (!used.has(keyed) && sameNodeShape(keyed, next)) old = keyed;
+      }
+      if (!old && !key) {
+        for (let j = 0; j < oldNodes.length; j++) {
+          const candidate = oldNodes[j];
+          if (used.has(candidate) || nodeKey(candidate)) continue;
+          if (sameNodeShape(candidate, next)) { old = candidate; break; }
+        }
+      }
+      if (old) {
+        used.add(old);
+        const current = fromParent.childNodes[i] || null;
+        if (current !== old) fromParent.insertBefore(old, current);
+        if (old.nodeType === 1) morphElement(old, next);
+        else if ((old.nodeType === 3 || old.nodeType === 8) && old.nodeValue !== next.nodeValue) {
+          old.nodeValue = next.nodeValue;
+        }
+      } else {
+        const clone = next.cloneNode(true);
+        const current = fromParent.childNodes[i] || null;
+        fromParent.insertBefore(clone, current);
+      }
+    }
+    for (const node of oldNodes) {
+      if (!used.has(node) && node.parentNode === fromParent) fromParent.removeChild(node);
+    }
+  }
+  function morphHtml(container, html) {
+    if (!container) return;
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    morphChildren(container, template.content);
+  }
+  function bind(el, type, handler) {
+    if (!el) return;
+    const store = el.__buptimeBind || (el.__buptimeBind = Object.create(null));
+    if (!store['bound:' + type]) {
+      store['bound:' + type] = true;
+      el.addEventListener(type, (event) => {
+        const fn = el.__buptimeBind && el.__buptimeBind[type];
+        if (typeof fn === 'function') fn.call(el, event);
+      });
+    }
+    store[type] = handler;
+  }
+  function isEditableElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+  function hasPendingEdits(root) {
+    if (!root) return false;
+    const active = document.activeElement;
+    if (active && root.contains(active) && isEditableElement(active)) return true;
+    const controls = root.querySelectorAll('input, textarea, select');
+    for (let i = 0; i < controls.length; i++) {
+      const el = controls[i];
+      if (el.type === 'hidden') continue;
+      if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {
+        if (el.checked !== el.defaultChecked) return true;
+      } else if (el.tagName === 'SELECT') {
+        for (let j = 0; j < el.options.length; j++) {
+          if (el.options[j].selected !== el.options[j].defaultSelected) return true;
+        }
+      } else if (el.value !== el.defaultValue) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ---------- mobile keyboard / visual viewport ----------
+  const viewportState = { raf: 0, activeInput: null };
+  function syncViewport() {
+    const vv = window.visualViewport;
+    const height = vv ? vv.height : window.innerHeight;
+    const top = vv ? vv.offsetTop : 0;
+    const layoutHeight = window.innerHeight || document.documentElement.clientHeight || height;
+    const keyboardInset = Math.max(0, layoutHeight - (height + top));
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--vv-height', Math.round(height) + 'px');
+    rootStyle.setProperty('--vv-top', Math.round(top) + 'px');
+    rootStyle.setProperty('--kb-inset', Math.round(keyboardInset) + 'px');
+    if (keyboardInset > 80) document.documentElement.classList.add('keyboard-open');
+    else document.documentElement.classList.remove('keyboard-open');
+  }
+  function scheduleViewportSync() {
+    if (viewportState.raf) return;
+    viewportState.raf = requestAnimationFrame(() => {
+      viewportState.raf = 0;
+      syncViewport();
+    });
+  }
+  function revealField(el) {
+    if (!el || !document.contains(el) || document.activeElement !== el) return;
+    try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); }
+    catch (_) { try { el.scrollIntoView(); } catch (__) {} }
+  }
+  function scheduleReveal(el) {
+    if (!el) return;
+    viewportState.activeInput = el;
+    const run = () => {
+      if (viewportState.activeInput !== el) return;
+      syncViewport();
+      requestAnimationFrame(() => revealField(el));
+    };
+    setTimeout(run, 60);
+    setTimeout(run, 320);
+    setTimeout(run, 640);
+  }
+
   // ---------- modal ----------
   const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -174,6 +354,7 @@
     document.removeEventListener('keydown', modal.keyHandler, true);
     unlockBodyScroll();
     modalRoot.innerHTML = '';
+    syncViewport();
     if (opts && opts.restoreFocus && modal.previousFocus && document.contains(modal.previousFocus)) {
       try { modal.previousFocus.focus({ preventScroll: true }); } catch (_) {}
     }
@@ -237,6 +418,7 @@
       fallback: opts.fallback || fallbackForPath(location.pathname)
     };
     lockBodyScroll();
+    syncViewport();
     try { dialog.focus({ preventScroll: true }); } catch (_) { dialog.focus(); }
     return document.getElementById('modal-body');
   }
@@ -315,16 +497,32 @@
     state.routeScroll = null;
     mount();
   }
-  function startPolling(fn, ms) {
-    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-    state.poll = fn;
-    if (fn) {
-      state.pollTimer = setInterval(() => {
-        if (document.visibilityState !== 'visible') return;
-        if (state.modal || modalRoot.innerHTML.trim() !== '') return;
-        if (state.poll) { try { state.poll(); } catch (_) {} }
-      }, ms || 10000);
+  function startPolling(fn, ms, key) {
+    const interval = ms || 10000;
+    const pollKey = key || fn || null;
+    state.poll = fn || null;
+    if (!fn) {
+      if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+      state.pollKey = null;
+      state.pollInterval = 0;
+      return;
     }
+    if (state.pollTimer && state.pollKey === pollKey && state.pollInterval === interval) return;
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    state.pollKey = pollKey;
+    state.pollInterval = interval;
+    let inFlight = false;
+    state.pollTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (state.modal || modalRoot.innerHTML.trim() !== '') return;
+      if (!state.poll || inFlight) return;
+      const root = viewRoot();
+      if (root && hasPendingEdits(root)) return;
+      inFlight = true;
+      let result;
+      try { result = state.poll(); } catch (_) { inFlight = false; return; }
+      Promise.resolve(result).catch(() => {}).finally(() => { inFlight = false; });
+    }, interval);
   }
 
   // ---------- shell ----------
@@ -480,6 +678,7 @@
 
   async function renderAdminRoute() {
     const seq = ++state.routeSeq;
+    startPolling(null);
     clearModalDom({ restoreFocus: false });
     const route = parseRoute();
     const parts = route.parts;
@@ -549,19 +748,22 @@
   }
 
   // ---------- dashboard ----------
-  async function loadDashboard(routeSeq) {
+  async function loadDashboard(routeSeq, options) {
     const seq = routeSeq == null ? state.routeSeq : routeSeq;
+    const opts = options || {};
     const root = viewRoot();
     if (!root) return;
     let data;
     try { data = await api('/api/monitors'); } catch (err) {
       if (seq !== state.routeSeq) return;
       if (err.status === 401) { await boot(); return; }
-      root.innerHTML = '<div class="empty"><h3>Could not load monitors</h3><p>' + esc(err.message) + '</p><button class="btn" id="retry-btn">Retry</button></div>';
-      document.getElementById('retry-btn').addEventListener('click', () => loadDashboard());
+      if (opts.auto) return;
+      morphHtml(root, '<div class="empty"><h3>Could not load monitors</h3><p>' + esc(err.message) + '</p><button class="btn" id="retry-btn">Retry</button></div>');
+      bind(document.getElementById('retry-btn'), 'click', () => loadDashboard());
       return;
     }
     if (seq !== state.routeSeq) return;
+    if (opts.auto && hasPendingEdits(root)) return;
     document.title = 'Monitors — buptime';
     state.monitors = data.monitors || [];
     const monitors = state.monitors;
@@ -587,7 +789,7 @@
         const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
         const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
         html +=
-          '<article class="monitor-card glass">' +
+          '<article class="monitor-card glass" data-key="monitor-' + attr(m.id) + '" data-monitor-card data-id="' + attr(m.id) + '" role="link" tabindex="0" aria-label="View details for ' + attr(m.name) + '">' +
             '<div class="mon-head"><div><h3 class="mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h3>' +
               '<div class="mon-target">' + esc(monitorTarget(m)) + '</div></div>' +
               statusPill(st) + '</div>' +
@@ -599,7 +801,6 @@
             '<div class="row" style="justify-content:space-between">' +
               '<span class="muted small">Checked ' + esc(fmtRelative(m.last_checked_at)) + (m.enabled ? '' : ' · disabled') + '</span>' +
               '<div class="mon-actions">' +
-                '<button class="btn sm" data-action="view" data-id="' + m.id + '">Details</button>' +
                 '<button class="btn sm ghost" data-action="edit" data-id="' + m.id + '">Edit</button>' +
                 '<button class="btn sm ghost" data-action="delete" data-id="' + m.id + '">Delete</button>' +
               '</div>' +
@@ -608,19 +809,31 @@
       }
       html += '</div>';
     }
-    root.innerHTML = html;
-    document.getElementById('refresh-btn').addEventListener('click', () => loadDashboard());
-    document.getElementById('add-monitor-btn').addEventListener('click', () => showMonitorForm(null, '/monitors'));
-    const emptyAdd = document.getElementById('empty-add-btn');
-    if (emptyAdd) emptyAdd.addEventListener('click', () => showMonitorForm(null, '/monitors'));
-    root.querySelectorAll('[data-action="view"]').forEach((b) => b.addEventListener('click', () => navigate('/monitors/' + b.dataset.id)));
-    root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
+    morphHtml(root, html);
+    bind(document.getElementById('refresh-btn'), 'click', () => loadDashboard());
+    bind(document.getElementById('add-monitor-btn'), 'click', () => showMonitorForm(null, '/monitors'));
+    bind(document.getElementById('empty-add-btn'), 'click', () => showMonitorForm(null, '/monitors'));
+    root.querySelectorAll('[data-action="edit"]').forEach((b) => bind(b, 'click', () => {
       const m = state.monitors.find((x) => String(x.id) === b.dataset.id);
       if (m) showMonitorForm(m, '/monitors');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', () => deleteMonitor(Number(b.dataset.id), () => loadDashboard())));
-    state.poll = loadDashboard;
-    startPolling(loadDashboard, 10000);
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', () => deleteMonitor(Number(b.dataset.id), () => loadDashboard())));
+    root.querySelectorAll('[data-monitor-card]').forEach((card) => {
+      const openDetails = () => navigate('/monitors/' + card.dataset.id);
+      bind(card, 'click', (e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        if (e.target && e.target.closest && e.target.closest('button, a, input, select, textarea, label')) return;
+        openDetails();
+      });
+      bind(card, 'keydown', (e) => {
+        if (e.target !== card) return;
+        if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+          e.preventDefault();
+          openDetails();
+        }
+      });
+    });
+    startPolling(() => loadDashboard(null, { auto: true }), 10000, 'dashboard');
   }
 
   async function deleteMonitor(id, after) {
@@ -941,10 +1154,12 @@
     } catch (err) {
       if (seq !== state.routeSeq) return null;
       if (err.status === 401) { await boot(); return null; }
-      root.innerHTML = '<div class="empty"><h3>Monitor not found</h3><p>' + esc(err.message) + '</p><a class="btn" href="/monitors">Back to monitors</a></div>';
+      if (options.auto) return null;
+      morphHtml(root, '<div class="empty"><h3>Monitor not found</h3><p>' + esc(err.message) + '</p><a class="btn" href="/monitors">Back to monitors</a></div>');
       return null;
     }
     if (seq !== state.routeSeq) return null;
+    if (options.auto && hasPendingEdits(root)) return null;
     document.title = detail.monitor.name + ' — buptime';
     const m = detail.monitor;
     const allMonitors = monData.monitors || [];
@@ -967,7 +1182,7 @@
             if (!mem) {
               return '<div class="group-member-row"><span class="muted small">Monitor #' + esc(mid) + ' is not available</span></div>';
             }
-            return '<a class="group-member-row" href="/monitors/' + mem.id + '">' +
+            return '<a class="group-member-row" href="/monitors/' + mem.id + '" data-key="group-member-' + attr(mem.id) + '">' +
               '<span class="picker-main"><span class="name">' + esc(mem.name) + '</span>' +
                 '<span class="muted small">' + esc(kindLabel(mem.kind)) + ' · ' + esc(monitorTarget(mem)) + '</span></span>' +
               statusPill(mem.last_status) +
@@ -1026,7 +1241,7 @@
           ? '<p class="muted small">No notification channels configured yet. Create one in <a href="/notifications">Notifications</a>.</p>'
           : '<div class="notify-assoc" id="md-notify">' + channels.map((ch) => {
               const link = linkMap[ch.id] || { on_down: false, on_up: false };
-              return '<div class="notify-assoc-row" data-ch="' + ch.id + '">' +
+              return '<div class="notify-assoc-row" data-key="assoc-' + attr(ch.id) + '" data-ch="' + ch.id + '">' +
                 '<label class="checkbox-line"><input type="checkbox" class="nc-enabled"' + (link.on_down || link.on_up ? ' checked' : '') + '> <span class="name">' + esc(ch.name) + '</span></label>' +
                 '<span class="kind-badge">' + esc(ch.kind) + '</span>' +
                 '<label class="checkbox-line small"><input type="checkbox" class="nc-down"' + (link.on_down ? ' checked' : '') + '> on down</label>' +
@@ -1044,12 +1259,12 @@
           ).join('')) +
         '</tbody></table></div>' +
       '</section>';
-    root.innerHTML = html;
+    morphHtml(root, html);
     const checkBtn = document.getElementById('md-check');
-    if (checkBtn) checkBtn.addEventListener('click', () => probeNow(id));
-    document.getElementById('md-edit').addEventListener('click', () => showMonitorForm(m, location.pathname + location.search));
-    document.getElementById('md-delete').addEventListener('click', () => deleteMonitor(id, () => navigate('/monitors', { replace: true })));
-    root.querySelectorAll('[data-range]').forEach((b) => b.addEventListener('click', () => {
+    bind(checkBtn, 'click', () => probeNow(id));
+    bind(document.getElementById('md-edit'), 'click', () => showMonitorForm(m, location.pathname + location.search));
+    bind(document.getElementById('md-delete'), 'click', () => deleteMonitor(id, () => navigate('/monitors', { replace: true })));
+    root.querySelectorAll('[data-range]').forEach((b) => bind(b, 'click', () => {
       const next = b.dataset.range;
       if (next === range) return;
       const url = '/monitors/' + id + '?range=' + encodeURIComponent(next);
@@ -1057,7 +1272,7 @@
       loadMonitorDetail(id, { range: next, routeSeq: seq });
     }));
     const saveBtn = document.getElementById('md-notify-save');
-    if (saveBtn) saveBtn.addEventListener('click', async () => {
+    bind(saveBtn, 'click', async () => {
       const rows = [];
       root.querySelectorAll('#md-notify .notify-assoc-row').forEach((row) => {
         const enabled = row.querySelector('.nc-enabled').checked;
@@ -1071,14 +1286,14 @@
         loadMonitorDetail(id, { routeSeq: seq });
       } catch (err) { toast(err.message, true); }
     });
-    state.poll = () => loadMonitorDetail(id);
-    startPolling(state.poll, 10000);
+    startPolling(() => loadMonitorDetail(id, { auto: true }), 10000, 'monitor-detail:' + id);
     return m;
   }
 
   // ---------- notifications ----------
-  async function loadNotifications(routeSeq) {
+  async function loadNotifications(routeSeq, options) {
     const seq = routeSeq == null ? state.routeSeq : routeSeq;
+    const opts = options || {};
     const root = viewRoot();
     if (!root) return false;
     let chData, evData, monData;
@@ -1092,10 +1307,12 @@
     } catch (err) {
       if (seq !== state.routeSeq) return false;
       if (err.status === 401) { await boot(); return false; }
-      root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
+      if (opts.auto) return false;
+      morphHtml(root, '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>');
       return false;
     }
     if (seq !== state.routeSeq) return false;
+    if (opts.auto && hasPendingEdits(root)) return false;
     document.title = 'Notifications — buptime';
     state.channels = chData.channels || [];
     state.events = evData.events || [];
@@ -1114,7 +1331,7 @@
         if (ch.kind === 'discord') summary = 'Webhook ' + (cfg.webhook_url || '') + (cfg.username ? ' · as ' + cfg.username : '') + (cfg.embed ? ' · embed' : '');
         else if (ch.kind === 'ntfy') summary = (cfg.server_url || '') + '/' + (cfg.topic || '') + ' · priority ' + (cfg.priority || 3);
         else if (ch.kind === 'webhook') summary = (cfg.method || 'POST') + ' ' + (cfg.url || '');
-        html += '<div class="channel-row">' +
+        html += '<div class="channel-row" data-key="channel-' + attr(ch.id) + '">' +
           '<div style="min-width:0"><div class="row" style="gap:8px"><strong>' + esc(ch.name) + '</strong><span class="kind-badge">' + esc(ch.kind) + '</span>' + (ch.enabled ? '<span class="pill up">enabled</span>' : '<span class="pill pending">disabled</span>') + '</div>' +
           '<div class="muted small mono" style="margin-top:4px;word-break:break-all">' + esc(summary) + '</div></div>' +
           '<div class="row">' +
@@ -1136,11 +1353,10 @@
           '<td class="small">' + esc(ev.error || '') + '</td></tr>'
         ).join('')) +
       '</tbody></table></div></section>';
-    root.innerHTML = html;
-    document.getElementById('add-channel-btn').addEventListener('click', () => showChannelForm(null, '/notifications'));
-    const emptyBtn = document.getElementById('empty-channel-btn');
-    if (emptyBtn) emptyBtn.addEventListener('click', () => showChannelForm(null, '/notifications'));
-    root.querySelectorAll('[data-action="test"]').forEach((b) => b.addEventListener('click', async () => {
+    morphHtml(root, html);
+    bind(document.getElementById('add-channel-btn'), 'click', () => showChannelForm(null, '/notifications'));
+    bind(document.getElementById('empty-channel-btn'), 'click', () => showChannelForm(null, '/notifications'));
+    root.querySelectorAll('[data-action="test"]').forEach((b) => bind(b, 'click', async () => {
       b.disabled = true;
       try {
         const res = await api('/api/notifications/' + b.dataset.id + '/test', { method: 'POST' });
@@ -1149,17 +1365,16 @@
         await loadNotifications();
       } catch (err) { toast(err.message, true); b.disabled = false; }
     }));
-    root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
+    root.querySelectorAll('[data-action="edit"]').forEach((b) => bind(b, 'click', () => {
       const ch = state.channels.find((c) => String(c.id) === b.dataset.id);
       if (ch) showChannelForm(ch, '/notifications');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', async () => {
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', async () => {
       if (!confirm('Delete this notification channel?')) return;
       try { await api('/api/notifications/' + b.dataset.id, { method: 'DELETE' }); toast('Channel deleted'); await loadNotifications(); }
       catch (err) { toast(err.message, true); }
     }));
-    state.poll = loadNotifications;
-    startPolling(loadNotifications, 15000);
+    startPolling(() => loadNotifications(null, { auto: true }), 15000, 'notifications');
     return true;
   }
 
@@ -1302,8 +1517,9 @@
   }
 
   // ---------- status pages ----------
-  async function loadStatusPages(routeSeq) {
+  async function loadStatusPages(routeSeq, options) {
     const seq = routeSeq == null ? state.routeSeq : routeSeq;
+    const opts = options || {};
     const root = viewRoot();
     if (!root) return false;
     let pgData, monData;
@@ -1313,10 +1529,12 @@
     } catch (err) {
       if (seq !== state.routeSeq) return false;
       if (err.status === 401) { await boot(); return false; }
-      root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
+      if (opts.auto) return false;
+      morphHtml(root, '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>');
       return false;
     }
     if (seq !== state.routeSeq) return false;
+    if (opts.auto && hasPendingEdits(root)) return false;
     document.title = 'Status pages — buptime';
     state.pages = pgData.status_pages || [];
     state.monitors = monData.monitors || [];
@@ -1327,7 +1545,7 @@
       html += '<div class="empty"><h3>No status pages</h3><p>Publish a responsive public page showing selected monitors and uptime bars.</p><button class="btn primary" id="empty-page-btn" type="button">+ New status page</button></div>';
     } else {
       for (const p of state.pages) {
-        html += '<div class="page-row">' +
+        html += '<div class="page-row" data-key="page-' + attr(p.id) + '">' +
           '<div style="min-width:0"><div class="row" style="gap:8px"><strong>' + esc(p.title) + '</strong>' +
             (p.visible ? '<span class="pill up">visible</span>' : '<span class="pill pending">hidden</span>') +
             '<span class="kind-badge">' + esc(p.slug) + '</span></div>' +
@@ -1340,21 +1558,19 @@
           '</div></div>';
       }
     }
-    root.innerHTML = html;
-    document.getElementById('add-page-btn').addEventListener('click', () => showStatusPageForm(null, '/status-pages'));
-    const emptyBtn = document.getElementById('empty-page-btn');
-    if (emptyBtn) emptyBtn.addEventListener('click', () => showStatusPageForm(null, '/status-pages'));
-    root.querySelectorAll('[data-action="edit"]').forEach((b) => b.addEventListener('click', () => {
+    morphHtml(root, html);
+    bind(document.getElementById('add-page-btn'), 'click', () => showStatusPageForm(null, '/status-pages'));
+    bind(document.getElementById('empty-page-btn'), 'click', () => showStatusPageForm(null, '/status-pages'));
+    root.querySelectorAll('[data-action="edit"]').forEach((b) => bind(b, 'click', () => {
       const p = state.pages.find((x) => String(x.id) === b.dataset.id);
       if (p) showStatusPageForm(p, '/status-pages');
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => b.addEventListener('click', async () => {
+    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', async () => {
       if (!confirm('Delete this status page?')) return;
       try { await api('/api/status-pages/' + b.dataset.id, { method: 'DELETE' }); toast('Status page deleted'); await loadStatusPages(); }
       catch (err) { toast(err.message, true); }
     }));
-    state.poll = loadStatusPages;
-    startPolling(loadStatusPages, 20000);
+    startPolling(() => loadStatusPages(null, { auto: true }), 20000, 'status-pages');
     return true;
   }
 
@@ -1445,12 +1661,12 @@
     try { s = await api('/api/settings'); } catch (err) {
       if (seq !== state.routeSeq) return;
       if (err.status === 401) { await boot(); return; }
-      root.innerHTML = '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>';
+      morphHtml(root, '<div class="empty"><h3>Error</h3><p>' + esc(err.message) + '</p></div>');
       return;
     }
     if (seq !== state.routeSeq) return;
     document.title = 'Settings — buptime';
-    root.innerHTML =
+    morphHtml(root,
       '<div class="page-head"><div><h1>Settings</h1><p class="subtitle">Retention, authentication and maintenance.</p></div></div>' +
       '<section class="card glass">' +
         '<h2 class="section-title">Heartbeat retention</h2>' +
@@ -1471,8 +1687,8 @@
         '<div class="row" style="justify-content:space-between;margin-top:6px"><span class="muted">Authentication mode</span><span class="mono">' + esc(s.auth_mode) + '</span></div>' +
         (s.auth_mode === 'env' ? '<p class="muted small" style="margin:10px 0 0">Password is supplied by <span class="mono">BUPTIME_ADMIN_PASSWORD</span>.</p>' : '') +
         '<p class="muted small" style="margin:10px 0 0">buptime is a single-binary Blood application with an embedded-style PWA UI and SQLite (WAL) storage.</p>' +
-      '</section>';
-    document.getElementById('settings-form').addEventListener('submit', async (e) => {
+      '</section>');
+    bind(document.getElementById('settings-form'), 'submit', async (e) => {
       e.preventDefault();
       try {
         await api('/api/settings', { method: 'PUT', body: { retention_days: Number(document.getElementById('st-days').value) } });
@@ -1480,14 +1696,13 @@
         await loadSettings();
       } catch (err) { toast(err.message, true); }
     });
-    document.getElementById('prune-btn').addEventListener('click', async () => {
+    bind(document.getElementById('prune-btn'), 'click', async () => {
       try {
         const res = await api('/api/maintenance/prune', { method: 'POST' });
         toast('Pruned ' + res.deleted + ' heartbeats (keeping ' + res.retention_days + ' days)');
       } catch (err) { toast(err.message, true); }
     });
-    state.poll = loadSettings;
-    startPolling(loadSettings, 30000);
+    startPolling(null);
   }
 
   // ---------- public status page ----------
@@ -1496,65 +1711,72 @@
     startPolling(null);
     const publicSeq = ++state.routeSeq;
     document.title = 'Status — buptime';
+    let drawing = false;
     const draw = async () => {
-      let data;
+      if (drawing) return;
+      drawing = true;
       try {
-        const res = await fetch('/api/public/status/' + encodeURIComponent(slug), { headers: { 'Accept': 'application/json' } });
-        if (publicSeq !== state.routeSeq) return;
-        if (res.status === 404) {
-          app.innerHTML = '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Status page not found</h3><p>This status page does not exist or is hidden.</p></div></div>';
+        let data;
+        try {
+          const res = await fetch('/api/public/status/' + encodeURIComponent(slug), { headers: { 'Accept': 'application/json' } });
+          if (publicSeq !== state.routeSeq) return;
+          if (res.status === 404) {
+            morphHtml(app, '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Status page not found</h3><p>This status page does not exist or is hidden.</p></div></div>');
+            return;
+          }
+          if (!res.ok) throw new Error('request failed (' + res.status + ')');
+          data = await res.json();
+          if (publicSeq !== state.routeSeq) return;
+        } catch (err) {
+          if (publicSeq !== state.routeSeq) return;
+          morphHtml(app, '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Unable to load status</h3><p>' + esc(err.message) + '</p></div></div>');
           return;
         }
-        if (!res.ok) throw new Error('request failed (' + res.status + ')');
-        data = await res.json();
-        if (publicSeq !== state.routeSeq) return;
-      } catch (err) {
-        if (publicSeq !== state.routeSeq) return;
-        app.innerHTML = '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Unable to load status</h3><p>' + esc(err.message) + '</p></div></div>';
-        return;
+        const page = data.page || {};
+        const monitors = data.monitors || [];
+        const overall = data.overall_status || 'pending';
+        document.title = (page.title || 'Status') + ' — buptime';
+        const accent = /^#[0-9a-fA-F]{6}$/.test(page.accent_color || '') ? page.accent_color : '#c8102e';
+        const overallText = overall === 'up' ? 'All systems operational' : overall === 'down' ? 'Some systems are down' : 'Checking systems…';
+        let html = '<div class="status-shell" style="--page-accent:' + attr(accent) + '">';
+        html += '<header class="status-header">';
+        if (page.logo_url) html += '<img class="status-logo" src="' + attr(page.logo_url) + '" alt="">';
+        else html += '<div class="auth-brand" style="margin-bottom:8px">' + brandMarkup() + '</div>';
+        html += '<h1 class="status-title">' + esc(page.title) + '</h1>';
+        if (page.description) html += '<p class="status-desc">' + esc(page.description) + '</p>';
+        html += '</header>';
+        html += '<div class="overall ' + (overall === 'up' ? 'up' : overall === 'down' ? 'down' : 'pending') + '"><span>' + esc(overallText) + '</span></div>';
+        if (monitors.length === 0) {
+          html += '<div class="empty"><h3>No services listed</h3><p>This status page has no monitors assigned yet.</p></div>';
+        }
+        for (const m of monitors) {
+          const st = m.status || 'pending';
+          const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
+          const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
+          const s14 = (m.stats && m.stats['14d']) || { uptime_pct: 100, samples: 0 };
+          const bars = (m.bars || []).map((b) => {
+            const cls = b.status === 'up' ? 'up' : b.status === 'down' ? 'down' : 'pending';
+            const title = new Date(b.ts * 1000).toLocaleString() + ' · ' + b.status + ' · ' + fmtMs(b.latency_ms);
+            return '<span class="bar ' + cls + '" data-key="bar-' + attr(b.ts) + '" title="' + attr(title) + '"></span>';
+          }).join('');
+          html += '<article class="pub-monitor glass" data-key="pub-monitor-' + attr(m.id || m.name || '') + '">' +
+            '<div class="pub-mon-head"><div><div class="pub-mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></div>' +
+              '<div class="muted small mono" style="margin-top:2px">' + esc(monitorTarget(m)) + '</div></div>' +
+              '<div class="row">' + (m.latency_ms ? '<span class="muted small">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') + statusPill(st) + '</div></div>' +
+            '<div class="pub-stats">' +
+              '<span>24h <b>' + fmtPct(s24.uptime_pct, s24.samples) + '</b></span>' +
+              '<span>7d <b>' + fmtPct(s7.uptime_pct, s7.samples) + '</b></span>' +
+              '<span>14d <b>' + fmtPct(s14.uptime_pct, s14.samples) + '</b></span>' +
+              '<span>last checked <b>' + esc(fmtRelative(m.last_checked_at)) + '</b></span>' +
+            '</div>' +
+            (bars ? '<div class="bars" aria-label="Recent heartbeat history">' + bars + '</div>' : '') +
+          '</article>';
+        }
+        html += '<div class="status-footer">Powered by <a href="/">buptime</a> · updated ' + esc(new Date().toLocaleTimeString()) + '</div></div>';
+        morphHtml(app, html);
+      } finally {
+        drawing = false;
       }
-      const page = data.page || {};
-      const monitors = data.monitors || [];
-      const overall = data.overall_status || 'pending';
-      document.title = (page.title || 'Status') + ' — buptime';
-      const accent = /^#[0-9a-fA-F]{6}$/.test(page.accent_color || '') ? page.accent_color : '#c8102e';
-      const overallText = overall === 'up' ? 'All systems operational' : overall === 'down' ? 'Some systems are down' : 'Checking systems…';
-      let html = '<div class="status-shell" style="--page-accent:' + attr(accent) + '">';
-      html += '<header class="status-header">';
-      if (page.logo_url) html += '<img class="status-logo" src="' + attr(page.logo_url) + '" alt="">';
-      else html += '<div class="auth-brand" style="margin-bottom:8px">' + brandMarkup() + '</div>';
-      html += '<h1 class="status-title">' + esc(page.title) + '</h1>';
-      if (page.description) html += '<p class="status-desc">' + esc(page.description) + '</p>';
-      html += '</header>';
-      html += '<div class="overall ' + (overall === 'up' ? 'up' : overall === 'down' ? 'down' : 'pending') + '"><span>' + esc(overallText) + '</span></div>';
-      if (monitors.length === 0) {
-        html += '<div class="empty"><h3>No services listed</h3><p>This status page has no monitors assigned yet.</p></div>';
-      }
-      for (const m of monitors) {
-        const st = m.status || 'pending';
-        const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
-        const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
-        const s14 = (m.stats && m.stats['14d']) || { uptime_pct: 100, samples: 0 };
-        const bars = (m.bars || []).map((b) => {
-          const cls = b.status === 'up' ? 'up' : b.status === 'down' ? 'down' : 'pending';
-          const title = new Date(b.ts * 1000).toLocaleString() + ' · ' + b.status + ' · ' + fmtMs(b.latency_ms);
-          return '<span class="bar ' + cls + '" title="' + attr(title) + '"></span>';
-        }).join('');
-        html += '<article class="pub-monitor glass">' +
-          '<div class="pub-mon-head"><div><div class="pub-mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></div>' +
-            '<div class="muted small mono" style="margin-top:2px">' + esc(monitorTarget(m)) + '</div></div>' +
-            '<div class="row">' + (m.latency_ms ? '<span class="muted small">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') + statusPill(st) + '</div></div>' +
-          '<div class="pub-stats">' +
-            '<span>24h <b>' + fmtPct(s24.uptime_pct, s24.samples) + '</b></span>' +
-            '<span>7d <b>' + fmtPct(s7.uptime_pct, s7.samples) + '</b></span>' +
-            '<span>14d <b>' + fmtPct(s14.uptime_pct, s14.samples) + '</b></span>' +
-            '<span>last checked <b>' + esc(fmtRelative(m.last_checked_at)) + '</b></span>' +
-          '</div>' +
-          (bars ? '<div class="bars" aria-label="Recent heartbeat history">' + bars + '</div>' : '') +
-        '</article>';
-      }
-      html += '<div class="status-footer">Powered by <a href="/">buptime</a> · updated ' + esc(new Date().toLocaleTimeString()) + '</div></div>';
-      app.innerHTML = html;
     };
     await draw();
     state.publicTimer = setInterval(() => { if (document.visibilityState === 'visible') draw(); }, 30000);
@@ -1606,6 +1828,32 @@
     if (document.querySelector('.nav-puddle')) positionNavPuddle(false);
   });
   window.addEventListener('beforeunload', () => { if (state.pollTimer) clearInterval(state.pollTimer); if (state.publicTimer) clearInterval(state.publicTimer); });
+
+  // Keep focused form fields above the soft keyboard and keep fixed overlays
+  // fitted to the visible viewport while typing on mobile.
+  document.addEventListener('focusin', (e) => {
+    const el = e.target;
+    if (!isEditableElement(el)) return;
+    syncViewport();
+    scheduleReveal(el);
+  });
+  document.addEventListener('focusout', (e) => {
+    if (!isEditableElement(e.target)) return;
+    viewportState.activeInput = null;
+    setTimeout(syncViewport, 80);
+  });
+  const onViewportChange = () => {
+    scheduleViewportSync();
+    const active = document.activeElement;
+    if (active && isEditableElement(active)) setTimeout(() => revealField(active), 60);
+  };
+  window.addEventListener('resize', onViewportChange);
+  window.addEventListener('orientationchange', onViewportChange);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', onViewportChange);
+    window.visualViewport.addEventListener('scroll', scheduleViewportSync);
+  }
+  syncViewport();
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {

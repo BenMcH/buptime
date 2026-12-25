@@ -346,6 +346,43 @@ test "scheduler jitter stays bounded" {
     assert initial >= 1000i64 && initial <= 1012i64
 }
 
+test "probe state transitions cover retries, pending, down and recovery" {
+    let ok_up: ProbeTransition = transition_after_probe("up", 2i64, 0i64, true)
+    assert ok_up.new_status == "up"
+    assert ok_up.new_failures == 0i64
+    assert ok_up.event.len() == 0
+
+    let fail_pending: ProbeTransition = transition_after_probe("up", 2i64, 0i64, false)
+    assert fail_pending.new_status == "pending"
+    assert fail_pending.new_failures == 1i64
+    assert fail_pending.event.len() == 0
+
+    let fail_down_from_pending: ProbeTransition = transition_after_probe("pending", 2i64, 2i64, false)
+    assert fail_down_from_pending.new_status == "down"
+    assert fail_down_from_pending.new_failures == 3i64
+    assert fail_down_from_pending.event == "down"
+
+    let fail_down_from_up: ProbeTransition = transition_after_probe("up", 0i64, 0i64, false)
+    assert fail_down_from_up.new_status == "down"
+    assert fail_down_from_up.new_failures == 1i64
+    assert fail_down_from_up.event == "down"
+
+    let fail_still_down: ProbeTransition = transition_after_probe("down", 2i64, 5i64, false)
+    assert fail_still_down.new_status == "down"
+    assert fail_still_down.new_failures == 6i64
+    assert fail_still_down.event.len() == 0
+
+    let recover_down: ProbeTransition = transition_after_probe("down", 2i64, 6i64, true)
+    assert recover_down.new_status == "up"
+    assert recover_down.new_failures == 0i64
+    assert recover_down.event == "up"
+
+    let recover_pending: ProbeTransition = transition_after_probe("pending", 2i64, 1i64, true)
+    assert recover_pending.new_status == "up"
+    assert recover_pending.new_failures == 0i64
+    assert recover_pending.event.len() == 0
+}
+
 test "slugify and validation helpers" {
     assert slugify("My Homelab Status!") == "my-homelab-status"
     assert slugify("  Hello   World  ") == "hello-world"

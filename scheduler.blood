@@ -1,5 +1,20 @@
 namespace buptime
 
+/// Cooperative scheduler sleep that wakes on scope cancellation.
+priv fn scheduler_sleep(ms: i64) needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+    } catch {
+        std.tasks.Cancelled { .. } => (),
+    }
+}
+
+/// Maximum number of network probes allowed to run concurrently.
+priv const MAX_CONCURRENT_PROBES: u64 = 8u64
+
+/// Scheduler loop wakeup interval (also bounds completion/check-now latency).
+priv const SCHEDULER_TICK_MS: i64 = 200i64
+
 /// Deterministic jitter in seconds (0..20% of interval, capped at 30s).
 pub fn jitter_offset(seed: i64, interval_sec: i64) -> i64 {
     let interval: i64 = if interval_sec < 5 { 5 } else { interval_sec }
@@ -19,6 +34,87 @@ pub fn initial_check_at(now: i64, interval_sec: i64, id: i64) -> i64 {
 pub fn next_check_at(now: i64, interval_sec: i64, id: i64) -> i64 {
     let interval: i64 = if interval_sec < 5 { 5 } else { interval_sec }
     now + interval + jitter_offset(now + id * 104729, interval)
+}
+
+/// Pure state-machine result after one probe completes.
+pub struct ProbeTransition {
+    pub new_status: str
+    pub new_failures: i64
+    pub event: str
+}
+
+/// Apply retry/pending/down/up and transition-event rules for a probe outcome.
+pub fn transition_after_probe(
+    prev_status: str,
+    retries: i64,
+    consecutive_failures: i64,
+    ok: bool,
+) -> ProbeTransition {
+    let new_failures: i64 = if ok { 0i64 } else { consecutive_failures + 1 }
+    let new_status: str = if ok {
+        "up".clone()
+    } else if new_failures > retries {
+        "down".clone()
+    } else {
+        "pending".clone()
+    }
+    let event: str = if ok {
+        if prev_status == "down" { "up".clone() } else { "".clone() }
+    } else if new_failures > retries && prev_status != "down" {
+        "down".clone()
+    } else {
+        "".clone()
+    }
+    ProbeTransition { new_status, new_failures, event }
+}
+
+/// Portable completion sent from a background probe worker back to the scheduler.
+pub struct ProbeCompletion {
+    pub monitor_id: i64
+    pub ok: bool
+    pub latency_ms: f64
+    pub status_code: i64
+    pub message: str
+    pub finished_at: i64
+}
+
+/// Background worker: owns only network probing, never the shared SQLite connection.
+priv fn probe_worker(
+    jobs: std.sync.Channel<MonitorRow>,
+    done: std.sync.Channel<ProbeCompletion>,
+) -> () needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    loop {
+        let job: Option<MonitorRow> = try {
+            Option.Some(std.sync.Channel.recv(jobs)?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option.None,
+        }
+        let monitor: MonitorRow = match job {
+            .Some(m) => m,
+            .None => break,
+        }
+        let res: ProbeResult = probe_monitor(monitor)
+        let finished: i64 = now_sec()
+        let comp: ProbeCompletion = ProbeCompletion {
+            monitor_id: monitor.id,
+            ok: res.ok,
+            latency_ms: res.latency_ms,
+            status_code: res.status_code,
+            message: res.message.clone(),
+            finished_at: finished,
+        }
+        let _ = std.sync.Channel.try_send(done, move comp)
+    }
 }
 
 priv fn retention_days_or(default_days: i64) -> i64 needs { sql.Db } {
@@ -60,6 +156,120 @@ priv fn propagate_group_ancestors(monitor_id: i64, now: i64) needs { sql.Db, htt
     }
 }
 
+priv fn process_probe_completion(
+    comp: ProbeCompletion,
+    mut in_flight: Set<i64>,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio } {
+    let _ = in_flight.remove(comp.monitor_id)
+    let m_opt: Option<MonitorRow> = try {
+        get_monitor(comp.monitor_id)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
+            Option.None
+        },
+    }
+    let .Some(m) = m_opt else { return }
+    if m.enabled != 1 || m.kind == "group" { return }
+    let prev_status: str = m.last_status.clone()
+    let tr: ProbeTransition = transition_after_probe(prev_status, m.retries, m.consecutive_failures, comp.ok)
+    let next: i64 = next_check_at(comp.finished_at, m.interval_sec, m.id)
+    try {
+        insert_heartbeat(m.id, comp.finished_at, tr.new_status.clone(), comp.latency_ms, comp.status_code, comp.message.clone())?
+        update_monitor_state(m.id, tr.new_status.clone(), comp.latency_ms, comp.finished_at, tr.new_failures, next)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("buptime: failed to store probe for monitor ${m.id}: ${std.text.show(err)}")
+            return
+        },
+    }
+    if tr.event.len() > 0 {
+        let alert_msg: str = if tr.event == "down" {
+            if comp.message.len() > 0 { comp.message.clone() } else { "monitor is down".clone() }
+        } else {
+            "recovered".clone()
+        }
+        std.sys.Stdio.eprintln("buptime: monitor ${m.id} (${m.name}) -> ${tr.new_status}")
+        dispatch_monitor_event(m.id, m.name.clone(), tr.event.clone(), tr.new_status.clone(), alert_msg, comp.latency_ms)
+    }
+    if tr.new_status != prev_status {
+        propagate_group_ancestors(m.id, comp.finished_at)
+    }
+}
+
+priv fn scheduler_loop(
+    jobs: std.sync.Channel<MonitorRow>,
+    done: std.sync.Channel<ProbeCompletion>,
+    retention_default: i64,
+) -> () needs {
+    sql.Db,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let in_flight: Set<i64> = Set.new()
+    let last_prune: i64 = now_sec()
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        loop {
+            let comp: ProbeCompletion = match std.sync.Channel.try_recv(done) {
+                .Ok(c) => c,
+                .Err(_) => break,
+            }
+            process_probe_completion(comp, mut in_flight)
+        }
+        let now: i64 = now_sec()
+        let due: Vec<MonitorRow> = try {
+            list_due_monitors(now)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
+                Vec.new<MonitorRow>()
+            },
+        }
+        for m in move due {
+            if m.kind == "group" {
+                let finished: i64 = now_sec()
+                let eval_opt: Option<GroupEvalResult> = try {
+                    evaluate_group_monitor(m.id, finished)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("buptime: failed to aggregate group ${m.id}: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if eval_opt is .Some(ge) {
+                    if ge.event.len() > 0 {
+                        std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
+                        dispatch_group_result(ge)
+                    }
+                    if ge.changed {
+                        propagate_group_ancestors(m.id, finished)
+                    }
+                }
+                continue
+            }
+            if in_flight.contains(m.id) { continue }
+            if in_flight.len() >= MAX_CONCURRENT_PROBES { continue }
+            let monitor_id: i64 = m.id
+            let queued: bool = match std.sync.Channel.try_send(jobs, move m) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if queued {
+                let _ = in_flight.insert(monitor_id)
+            }
+        }
+        let now_after: i64 = now_sec()
+        if now_after - last_prune >= 300 {
+            prune_once(retention_default)
+            last_prune = now_after
+        }
+        scheduler_sleep(SCHEDULER_TICK_MS)
+    }
+}
+
 pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -70,115 +280,55 @@ pub fn run_scheduler(db_path: str, retention_default: i64) -> () needs {
     std.sys.TlsRoots,
     std.sys.Process,
     std.os.Libc,
+    std.tasks.Tasks,
     http.Client,
 } {
-    let attempts: i64 = 0i64
-    let started_once: bool = false
-    let last_err: str = "".clone()
-    while attempts < 100i64 {
-        attempts += 1i64
-        let started_ok: bool = try {
-            provide { sql.sqlite.Open(db_path, .{}) } {
-                started_once = true
-                std.sys.Stdio.eprintln("buptime: scheduler started (db=${db_path})")
-                prune_once(retention_default)
-                let last_prune: i64 = now_sec()
-                while true {
-                    let now: i64 = now_sec()
-                    let due: Vec<MonitorRow> = try {
-                        list_due_monitors(now)?
-                    } catch {
-                        err => {
-                            std.sys.Stdio.eprintln("buptime: scheduler db error: ${std.text.show(err)}")
-                            Vec.new<MonitorRow>()
-                        },
-                    }
-                    for i in 0..due.len() {
-                        let .Some(m) = due.get_view(i) else { continue }
-                        if m.kind == "group" {
-                            let finished: i64 = now_sec()
-                            let eval_opt: Option<GroupEvalResult> = try {
-                                evaluate_group_monitor(m.id, finished)?
-                            } catch {
-                                err => {
-                                    std.sys.Stdio.eprintln("buptime: failed to aggregate group ${m.id}: ${std.text.show(err)}")
-                                    .None
-                                },
-                            }
-                            if eval_opt is .Some(ge) {
-                                if ge.event.len() > 0 {
-                                    std.sys.Stdio.eprintln("buptime: group ${m.id} (${m.name}) -> ${ge.monitor.last_status}")
-                                    dispatch_group_result(ge)
-                                }
-                                if ge.changed {
-                                    propagate_group_ancestors(m.id, finished)
-                                }
-                            }
-                            continue
-                        }
-                        let res: ProbeResult = probe_monitor(m)
-                        let finished: i64 = now_sec()
-                        let prev_status: str = m.last_status.clone()
-                        let new_failures: i64 = if res.ok { 0i64 } else { m.consecutive_failures + 1 }
-                        let new_status: str = if res.ok {
-                            "up"
-                        } else if new_failures > m.retries {
-                            "down"
-                        } else {
-                            "pending"
-                        }
-                        let event: str = if res.ok {
-                            if prev_status == "down" { "up" } else { "" }
-                        } else if new_failures > m.retries && prev_status != "down" {
-                            "down"
-                        } else {
-                            ""
-                        }
-                        let next: i64 = next_check_at(finished, m.interval_sec, m.id)
-                        try {
-                            insert_heartbeat(m.id, finished, new_status.clone(), res.latency_ms, res.status_code, res.message.clone())?
-                            update_monitor_state(m.id, new_status.clone(), res.latency_ms, finished, new_failures, next)?
-                        } catch {
-                            err => {
-                                std.sys.Stdio.eprintln("buptime: failed to store probe for monitor ${m.id}: ${std.text.show(err)}")
-                                continue
-                            },
-                        }
-                        if event.len() > 0 {
-                            let alert_msg: str = if event == "down" {
-                                if res.message.len() > 0 { res.message.clone() } else { "monitor is down" }
-                            } else {
-                                "recovered".clone()
-                            }
-                            std.sys.Stdio.eprintln("buptime: monitor ${m.id} (${m.name}) -> ${new_status}")
-                            dispatch_monitor_event(m.id, m.name.clone(), event, new_status.clone(), alert_msg, res.latency_ms)
-                        }
-                        if new_status != prev_status {
-                            propagate_group_ancestors(m.id, finished)
-                        }
-                    }
-                    let now_after: i64 = now_sec()
-                    if now_after - last_prune >= 300 {
-                        prune_once(retention_default)
-                        last_prune = now_after
-                    }
-                    std.time.sleep(std.time.millis(1000))
-                }
+    let jobs: std.sync.Channel<MonitorRow> = std.sync.Channel.new<MonitorRow>(MAX_CONCURRENT_PROBES)
+    let done: std.sync.Channel<ProbeCompletion> = std.sync.Channel.new<ProbeCompletion>(0u64)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let wi: u64 = 0u64
+        while wi < MAX_CONCURRENT_PROBES {
+            let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+                probe_worker(jobs, done)
             }
-            true
-        } catch {
-            err => {
-                last_err = std.text.show(err)
-                if started_once {
-                    std.sys.Stdio.eprintln("buptime: scheduler stopped, retrying: ${last_err}")
-                }
-                false
-            },
+            workers.push_linear(move worker)
+            wi += 1u64
         }
-        if started_ok { break }
-        std.time.sleep(std.time.millis(100))
+        let attempts: i64 = 0i64
+        let started_once: bool = false
+        let last_err: str = "".clone()
+        while attempts < 100i64 {
+            attempts += 1i64
+            let started_ok: bool = try {
+                provide { sql.sqlite.Open(db_path, .{}) } {
+                    started_once = true
+                    std.sys.Stdio.eprintln("buptime: scheduler started (db=${db_path})")
+                    prune_once(retention_default)
+                    scheduler_loop(jobs, done, retention_default)
+                }
+                true
+            } catch {
+                err => {
+                    last_err = std.text.show(err)
+                    if started_once {
+                        std.sys.Stdio.eprintln("buptime: scheduler stopped, retrying: ${last_err}")
+                    }
+                    false
+                },
+            }
+            if started_ok { break }
+            scheduler_sleep(100i64)
+        }
+        if attempts >= 100i64 && last_err.len() > 0 && !started_once {
+            std.sys.Stdio.eprintln("buptime: scheduler failed to start: ${last_err}")
+        }
+        std.sync.Channel.close(jobs)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+        })
     }
-    if attempts >= 100i64 && last_err.len() > 0 && !started_once {
-        std.sys.Stdio.eprintln("buptime: scheduler failed to start: ${last_err}")
-    }
+    std.sync.Channel.close_drain<MonitorRow>(move jobs, |move _m: MonitorRow| {})
+    std.sync.Channel.close_drain<ProbeCompletion>(move done, |move _c: ProbeCompletion| {})
 }
