@@ -483,11 +483,11 @@ async function apiCall(page, method, path, body) {
     await page.waitForTimeout(300);
     const sw = await page.evaluate(async () => {
       const keys = await caches.keys();
-      const cache = await caches.open('buptime-shell-v4');
+      const cache = await caches.open('buptime-shell-v6');
       const paths = (await cache.keys()).map((r) => new URL(r.url).pathname);
       return { keys, paths, controller: !!navigator.serviceWorker.controller };
     });
-    assert(sw.keys.includes('buptime-shell-v4'), 'expected service worker cache v4');
+    assert(sw.keys.includes('buptime-shell-v6'), 'expected service worker cache v6');
     for (const path of ['/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icons/icon-maskable-512.png']) {
       assert(sw.paths.includes(path), 'shell cache missing ' + path);
     }

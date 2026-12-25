@@ -12,7 +12,7 @@ One native binary serves a JSON API, a dark blood-themed installable PWA dashboa
 - **History & uptime**: every probe persists status, latency, HTTP status code, message, and timestamp. Uptime % and latency stats are available for 24h / 7d / 14d ranges. Raw heartbeats are pruned automatically after 14 days by default (configurable).
 - **Scheduler**: jittered per-monitor scheduling (up to 20% of the interval, capped at 30s), a bounded background probe worker pool (up to 8 concurrent network probes) while one scheduler thread owns SQLite writes, state machine with retries (`up` → `pending` → `down`, recovery `down` → `up`), and transition alerts.
 - **Notifications**: Discord webhooks (with optional embed), ntfy (server URL, topic, access token or basic auth, priority/tags/click/title), and generic JSON/text webhooks (method, headers, body template or default payload). Test-send button, delivery retry, and persisted delivery attempt log. Secrets are masked in API responses and preserved on update.
-- **Status pages**: public `/status/<slug>` pages with overall status, per-monitor status, uptime percentages, recent heartbeat bars, and auto-refresh. Configurable from the dashboard (slug, title, description, logo, accent color, visibility, monitor subset and ordering).
+- **Status pages**: public `/status/<slug>` pages with a live overall status hero, weighted 24h uptime and average response summaries, per-monitor status cards with 24h/7d/14d uptime, average latency, recent-check heartbeat bars with time ranges and hover details, group member context, and a recent-incidents/downtime section derived from the shown checks. Pages auto-refresh every 30s, apply the configured accent color to the page glow/branding, and set a per-page meta description. Configurable from the dashboard (slug, title, description, logo, accent color, visibility, monitor subset and ordering).
 - **Auth**: single admin password from `BUPTIME_ADMIN_PASSWORD`, or first-run setup stored as a salted SHA-256 hash in SQLite. HttpOnly SameSite=Lax cookie sessions. Public status pages and health endpoints need no auth.
 - **PWA**: installable manifest, versioned service worker app-shell cache with network-first updates and offline shell fallback (never caches API responses), icons, apple-touch-icon, standalone display, URL-driven views/modals for native back/forward/reload behavior, and a reduced-motion-aware liquid background.
 - **Uptime Kuma import**: CLI imports monitors and up to the last N days of heartbeats (default 14) from a Kuma SQLite database without needing Kuma to be running.
@@ -39,7 +39,7 @@ Captured from a local demo instance with synthetic monitors, heartbeats, and pla
 
 ### Public status page
 
-![Public status page with overall status and heartbeat bars](docs/screenshots/public-status.png)
+![Public status page with overall status, summary tiles, service cards, heartbeat bars and recent incidents](docs/screenshots/public-status.png)
 
 ### Mobile dashboard
 
@@ -88,7 +88,7 @@ Environment variables:
 
 Prebuilt `linux/amd64` images are published to GitHub Container Registry:
 
-- `ghcr.io/benmch/buptime:0.2.0` (also tagged `0.2` and `latest`)
+- `ghcr.io/benmch/buptime:0.2.1` (also tagged `0.2` and `latest`)
 
 The image is a minimal `scratch` container (roughly 10 MB uncompressed) containing the app binary, glibc runtime libraries, NSS DNS/files modules, CA certificates, the `ui/` PWA assets, and a tiny entrypoint that preserves `CAP_NET_RAW` for non-root ICMP ping. It runs as non-root UID `65532`, stores SQLite data in `/data`, and exposes port `8080`.
 
@@ -100,7 +100,7 @@ docker run -d --name buptime --restart unless-stopped \
   -v buptime-data:/data \
   -e BUPTIME_ADMIN_PASSWORD='choose-a-long-password' \
   --cap-add=NET_RAW \
-  ghcr.io/benmch/buptime:0.2.0
+  ghcr.io/benmch/buptime:0.2.1
 ```
 
 Open <http://127.0.0.1:8080/>.
@@ -129,7 +129,7 @@ The compose file uses the named volume `buptime-data` for `/data`, publishes por
 ## CI and releases
 
 - `.github/workflows/ci.yml` runs on pushes and pull requests: `blood pkg fetch`, `blood check`, `blood test`, `blood lint`, an optimized release build, a Docker image build, and a container smoke test covering `/api/health`, PWA assets/deep-link shells, login, and HTTP/HTTPS/TCP/ping/DNS monitors (plus a no-`NET_RAW` ping degradation check).
-- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.2.0`), minor (`0.2`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
+- `.github/workflows/release.yml` runs on `v*` tags: builds and checksums `buptime-linux-x86_64`, builds and pushes `ghcr.io/benmch/buptime` with semver (`0.2.1`), minor (`0.2`) and `latest` tags, smoke-tests the pushed digest, and creates a GitHub Release with the binary and checksum.
 
 Releases: <https://github.com/BenMcH/buptime/releases> · Container package: <https://github.com/BenMcH/buptime/pkgs/container/buptime>
 
@@ -229,7 +229,7 @@ The UI is plain HTML/CSS/JS with no CDN, no external fonts, and no build step:
 - Visceral oxblood/crimson design: wet layered panels, a flowing plasma backdrop with vein lattice and slow drips, glossy blood-drop brand mark and status droplets, and a gooey blood puddle that slides between navigation tabs. All motion respects `prefers-reduced-motion`.
 - Mobile-native interaction: path-based URL state (`/monitors`, `/monitors/:id?range=7d`, `/monitors/new`, `/monitors/:id/edit`, `/notifications/new`, `/status-pages/:id/edit`, `/settings`, plus legacy `#/...` redirects), so back/forward/reload and deep links restore the same view and overlays. Modals are route-backed mobile bottom sheets with scroll locking, safe-area padding, focus trapping/restoration, Escape/backdrop dismissal, and scroll-position restoration.
 - Touch details: cards and card content disable accidental text selection/callouts and open monitor details on tap while inputs, textareas, selects and tables remain selectable; interactive targets have >=40px hit areas and 16px inputs prevent mobile focus zoom. Modal bottom sheets and focused fields follow the visual viewport so lower inputs stay visible above the on-screen keyboard. HTTP(S) monitors offer mobile-friendly add/edit/remove request-header rows (stacked layout on narrow screens), with Host override and secret-header guidance in the form. Group monitors offer a scrollable full-row checkbox picker, member list on detail with navigation/status, and the existing notification options.
-- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v5`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing.
+- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v6`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing.
 - Views: login/first-run setup, dashboard with summary + monitor cards, group monitor picker, monitor create/edit modal, monitor detail with group members, SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
 - All user-supplied text is HTML-escaped before rendering; inputs are validated server-side.
 - Icons are generated locally in `ui/icons/` (192/512/apple-touch + maskable 512) plus `favicon.svg`.

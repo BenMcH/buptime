@@ -622,6 +622,7 @@
       state.auth = await api('/api/auth/status');
     } catch (err) {
       document.title = 'buptime — uptime monitor';
+      setMetaDescription('Lightweight self-hosted uptime monitoring');
       app.innerHTML = '<div class="auth-wrap"><div class="auth-card glass"><h1 class="auth-title">buptime</h1><div class="form-error">Unable to reach server: ' + esc(err.message) + '</div></div></div>';
       return;
     }
@@ -638,6 +639,7 @@
     const title = needsSetup ? 'Create admin password' : 'Welcome back';
     const sub = needsSetup ? 'Set a password to protect your buptime dashboard.' : 'Sign in to manage your monitors.';
     document.title = (needsSetup ? 'Set up' : 'Sign in') + ' — buptime';
+    setMetaDescription('Lightweight self-hosted uptime monitoring');
     app.innerHTML =
       '<div class="auth-wrap"><div class="auth-card glass">' +
         '<div class="auth-brand">' + brandMarkup() + '</div>' +
@@ -684,6 +686,7 @@
     const parts = route.parts;
     const section = parts[0] || 'monitors';
     document.title = 'buptime — uptime monitor';
+    setMetaDescription('Lightweight self-hosted uptime monitoring');
     if (section === 'monitors') {
       if (parts.length === 1) {
         shell('monitors');
@@ -1705,7 +1708,80 @@
     startPolling(null);
   }
 
-  // ---------- public status page ----------
+  function fmtDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return (s % 60 ? m + 'm ' + (s % 60) + 's' : m + 'm');
+    const h = Math.floor(m / 60);
+    return (m % 60 ? h + 'h ' + (m % 60) + 'm' : h + 'h');
+  }
+  function fmtShortStamp(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const opts = d.toDateString() === now.toDateString()
+      ? { hour: 'numeric', minute: '2-digit' }
+      : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+    if (d.getFullYear() !== now.getFullYear()) opts.year = 'numeric';
+    return d.toLocaleString([], opts);
+  }
+  function setMetaDescription(text) {
+    let meta = document.querySelector('meta[name="description"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'description');
+      document.head.appendChild(meta);
+    }
+    meta.setAttribute('content', text);
+  }
+  function pctTone(pct, samples) {
+    if (!samples) return '';
+    const n = Number(pct);
+    if (!Number.isFinite(n)) return '';
+    if (n >= 99) return 'good';
+    if (n >= 95) return 'warn';
+    return 'bad';
+  }
+  function overallGlyph(overall) {
+    if (overall === 'up') return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6.5 9.4 17.1 4 11.7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    if (overall === 'down') return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v9" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/><circle cx="12" cy="19" r="1.6" fill="currentColor"/></svg>';
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor" opacity=".7"/><circle cx="18" cy="12" r="1.7" fill="currentColor" opacity=".4"/></svg>';
+  }
+  function collectRecentIncidents(monitors, now) {
+    const out = [];
+    for (const m of monitors) {
+      const bars = Array.isArray(m.bars) ? m.bars.filter((b) => b && Number.isFinite(Number(b.ts))) : [];
+      let run = null;
+      for (const b of bars) {
+        const ts = Number(b.ts);
+        if (b.status === 'down') {
+          if (!run) run = { monitor: m, start: ts, checks: 1 };
+          else run.checks += 1;
+        } else if (run) {
+          out.push(Object.assign({}, run, { end: ts, ongoing: false }));
+          run = null;
+        }
+      }
+      if (run) {
+        const ongoing = m.status === 'down';
+        const lastTs = bars.length ? Number(bars[bars.length - 1].ts) : run.start;
+        const end = ongoing ? now : Math.max(run.start, Number(m.last_checked_at) || lastTs || run.start);
+        out.push(Object.assign({}, run, { end: end, ongoing: ongoing }));
+      }
+    }
+    out.sort((a, b) => b.start - a.start);
+    return out;
+  }
+  function publicErrorHtml(title, message) {
+    return '<div class="status-shell">' +
+      '<header class="status-header"><div class="status-top"><div class="status-brand">' + brandMarkup() + '</div></div></header>' +
+      '<div class="empty glass status-error"><h3>' + esc(title) + '</h3><p>' + esc(message) + '</p></div>' +
+      '</div>';
+  }
+
   async function renderPublicStatus(slug) {
     if (state.publicTimer) { clearInterval(state.publicTimer); state.publicTimer = null; }
     startPolling(null);
@@ -1721,7 +1797,9 @@
           const res = await fetch('/api/public/status/' + encodeURIComponent(slug), { headers: { 'Accept': 'application/json' } });
           if (publicSeq !== state.routeSeq) return;
           if (res.status === 404) {
-            morphHtml(app, '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Status page not found</h3><p>This status page does not exist or is hidden.</p></div></div>');
+            document.title = 'Status page not found — buptime';
+            setMetaDescription('Status page not found');
+            morphHtml(app, publicErrorHtml('Status page not found', 'This status page does not exist or is hidden.'));
             return;
           }
           if (!res.ok) throw new Error('request failed (' + res.status + ')');
@@ -1729,50 +1807,193 @@
           if (publicSeq !== state.routeSeq) return;
         } catch (err) {
           if (publicSeq !== state.routeSeq) return;
-          morphHtml(app, '<div class="status-shell"><div class="empty" style="margin-top:12vh"><h3>Unable to load status</h3><p>' + esc(err.message) + '</p></div></div>');
+          document.title = 'Unable to load status — buptime';
+          setMetaDescription('Unable to load status');
+          morphHtml(app, publicErrorHtml('Unable to load status', err.message));
           return;
         }
         const page = data.page || {};
-        const monitors = data.monitors || [];
-        const overall = data.overall_status || 'pending';
+        const monitors = Array.isArray(data.monitors) ? data.monitors : [];
+        const overall = data.overall_status === 'up' || data.overall_status === 'down' ? data.overall_status : 'pending';
+        const nowSec = Math.floor(Date.now() / 1000);
+        const generatedAt = Number(data.generated_at) || nowSec;
         document.title = (page.title || 'Status') + ' — buptime';
+        setMetaDescription(page.description || ((page.title || 'Service') + ' status page'));
         const accent = /^#[0-9a-fA-F]{6}$/.test(page.accent_color || '') ? page.accent_color : '#c8102e';
-        const overallText = overall === 'up' ? 'All systems operational' : overall === 'down' ? 'Some systems are down' : 'Checking systems…';
-        let html = '<div class="status-shell" style="--page-accent:' + attr(accent) + '">';
-        html += '<header class="status-header">';
-        if (page.logo_url) html += '<img class="status-logo" src="' + attr(page.logo_url) + '" alt="">';
-        else html += '<div class="auth-brand" style="margin-bottom:8px">' + brandMarkup() + '</div>';
-        html += '<h1 class="status-title">' + esc(page.title) + '</h1>';
-        if (page.description) html += '<p class="status-desc">' + esc(page.description) + '</p>';
-        html += '</header>';
-        html += '<div class="overall ' + (overall === 'up' ? 'up' : overall === 'down' ? 'down' : 'pending') + '"><span>' + esc(overallText) + '</span></div>';
-        if (monitors.length === 0) {
-          html += '<div class="empty"><h3>No services listed</h3><p>This status page has no monitors assigned yet.</p></div>';
-        }
+        const total = monitors.length;
+        const serviceWord = (n) => n === 1 ? 'service' : 'services';
+        const counts = { up: 0, down: 0, pending: 0 };
         for (const m of monitors) {
-          const st = m.status || 'pending';
-          const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
-          const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
-          const s14 = (m.stats && m.stats['14d']) || { uptime_pct: 100, samples: 0 };
-          const bars = (m.bars || []).map((b) => {
-            const cls = b.status === 'up' ? 'up' : b.status === 'down' ? 'down' : 'pending';
-            const title = new Date(b.ts * 1000).toLocaleString() + ' · ' + b.status + ' · ' + fmtMs(b.latency_ms);
-            return '<span class="bar ' + cls + '" data-key="bar-' + attr(b.ts) + '" title="' + attr(title) + '"></span>';
-          }).join('');
-          html += '<article class="pub-monitor glass" data-key="pub-monitor-' + attr(m.id || m.name || '') + '">' +
-            '<div class="pub-mon-head"><div><div class="pub-mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></div>' +
-              '<div class="muted small mono" style="margin-top:2px">' + esc(monitorTarget(m)) + '</div></div>' +
-              '<div class="row">' + (m.latency_ms ? '<span class="muted small">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') + statusPill(st) + '</div></div>' +
-            '<div class="pub-stats">' +
-              '<span>24h <b>' + fmtPct(s24.uptime_pct, s24.samples) + '</b></span>' +
-              '<span>7d <b>' + fmtPct(s7.uptime_pct, s7.samples) + '</b></span>' +
-              '<span>14d <b>' + fmtPct(s14.uptime_pct, s14.samples) + '</b></span>' +
-              '<span>last checked <b>' + esc(fmtRelative(m.last_checked_at)) + '</b></span>' +
-            '</div>' +
-            (bars ? '<div class="bars" aria-label="Recent heartbeat history">' + bars + '</div>' : '') +
-          '</article>';
+          const st = m.status === 'up' || m.status === 'down' ? m.status : 'pending';
+          counts[st] += 1;
         }
-        html += '<div class="status-footer">Powered by <a href="/">buptime</a> · updated ' + esc(new Date().toLocaleTimeString()) + '</div></div>';
+        let overallText = 'Checking systems…';
+        let overallSub = 'Waiting for the next check';
+        if (overall === 'up') {
+          overallText = 'All systems operational';
+          overallSub = counts.up + ' of ' + total + ' ' + serviceWord(total) + ' responding normally';
+        } else if (overall === 'down') {
+          overallText = 'Some systems are down';
+          overallSub = counts.down + ' of ' + total + ' ' + serviceWord(total) + ' currently down' + (counts.pending ? ' · ' + counts.pending + ' pending' : '');
+        } else if (total > 0) {
+          overallSub = counts.pending + ' of ' + total + ' ' + serviceWord(total) + ' pending' + (counts.up ? ' · ' + counts.up + ' operational' : '');
+        }
+
+        let html = '<div class="status-shell" style="--page-accent:' + attr(accent) + '">';
+        html += '<header class="status-header">' +
+          '<div class="status-top">' +
+            '<div class="status-brand">' + (page.logo_url ? '<img class="status-logo" src="' + attr(page.logo_url) + '" alt="">' : brandMarkup()) + '</div>' +
+            '<span class="status-live" title="Refreshes automatically every 30 seconds"><span class="status-live-dot" aria-hidden="true"></span>Live</span>' +
+          '</div>' +
+          '<h1 class="status-title">' + esc(page.title || 'Status') + '</h1>' +
+          (page.description ? '<p class="status-desc">' + esc(page.description) + '</p>' : '') +
+        '</header>';
+
+        if (total === 0) {
+          html += '<div class="empty glass status-error"><h3>No services listed</h3><p>This status page has no monitors assigned yet.</p></div>';
+        } else {
+          html += '<section class="overall ' + overall + '" role="status" aria-live="polite">' +
+            '<span class="overall-icon">' + overallGlyph(overall) + '</span>' +
+            '<div class="overall-copy">' +
+              '<div class="overall-title">' + esc(overallText) + '</div>' +
+              '<div class="overall-sub">' + esc(overallSub) + '</div>' +
+            '</div>' +
+          '</section>';
+
+          let sumUp = 0, sumTotal = 0, latSum = 0, latWeight = 0;
+          for (const m of monitors) {
+            const s24 = (m.stats && m.stats['24h']) || {};
+            const up = num(s24.up, 0), down = num(s24.down, 0);
+            const checks = up + down;
+            sumUp += up;
+            sumTotal += checks;
+            const avgMs = Number(s24.avg_ms);
+            if (checks > 0 && Number.isFinite(avgMs) && avgMs > 0) {
+              latSum += avgMs * checks;
+              latWeight += checks;
+            }
+          }
+          const overallUptime = sumTotal > 0 ? (sumUp / sumTotal) * 100 : NaN;
+          const overallAvgMs = latWeight > 0 ? latSum / latWeight : NaN;
+          html += '<div class="status-summary" aria-label="Status summary">' +
+            '<div class="summary-tile"><div class="k">Services up</div><div class="v">' + counts.up + ' / ' + total + '</div><div class="s">' + (counts.down ? counts.down + ' down' : counts.pending ? counts.pending + ' pending' : 'all operational') + '</div></div>' +
+            '<div class="summary-tile"><div class="k">24h uptime</div><div class="v ' + pctTone(overallUptime, sumTotal) + '">' + esc(fmtPct(overallUptime, sumTotal)) + '</div><div class="s">weighted across services</div></div>' +
+            '<div class="summary-tile"><div class="k">Avg response</div><div class="v">' + esc(latWeight > 0 ? fmtMs(overallAvgMs) : '—') + '</div><div class="s">24h average latency</div></div>' +
+          '</div>';
+
+          const byId = new Map();
+          for (const m of monitors) {
+            if (m && m.id != null) byId.set(Number(m.id), m);
+          }
+
+          for (const m of monitors) {
+            const st = m.status === 'up' || m.status === 'down' ? m.status : 'pending';
+            const s24 = (m.stats && m.stats['24h']) || {};
+            const s7 = (m.stats && m.stats['7d']) || {};
+            const s14 = (m.stats && m.stats['14d']) || {};
+            const barsList = Array.isArray(m.bars) ? m.bars.filter((b) => b && Number.isFinite(Number(b.ts))) : [];
+            let upBars = 0, downBars = 0, pendingBars = 0;
+            const barsHtml = barsList.map((b) => {
+              const bst = b.status === 'up' ? 'up' : b.status === 'down' ? 'down' : 'pending';
+              if (bst === 'up') upBars += 1;
+              else if (bst === 'down') downBars += 1;
+              else pendingBars += 1;
+              const ts = Number(b.ts);
+              const lat = Number(b.latency_ms);
+              const title = new Date(ts * 1000).toLocaleString() + ' · ' + (bst === 'up' ? 'Up' : bst === 'down' ? 'Down' : 'Pending') + (Number.isFinite(lat) && lat > 0 ? ' · ' + fmtMs(lat) : '');
+              return '<span class="bar ' + bst + '" data-key="bar-' + attr(ts) + '" title="' + attr(title) + '"></span>';
+            }).join('');
+            let barsSection = '';
+            if (barsList.length) {
+              const firstTs = Number(barsList[0].ts);
+              const lastTs = Number(barsList[barsList.length - 1].ts);
+              const range = fmtShortStamp(firstTs) + ' – ' + fmtShortStamp(lastTs);
+              const aria = 'Last ' + barsList.length + ' checks: ' + upBars + ' up, ' + downBars + ' down, ' + pendingBars + ' pending';
+              barsSection = '<div class="pub-history">' +
+                '<div class="bars-head"><span>Recent checks</span><span>' + esc(range) + '</span></div>' +
+                '<div class="bars" role="img" aria-label="' + attr(aria) + '">' + barsHtml + '</div>' +
+              '</div>';
+            }
+            let groupHtml = '';
+            if (m.kind === 'group') {
+              const ids = memberIds(m);
+              if (ids.length) {
+                const shown = ids.map((id) => byId.get(Number(id))).filter(Boolean);
+                const names = shown.map((x) => esc(x.name));
+                const missing = ids.length - shown.length;
+                if (missing > 0) names.push('+' + missing + ' more');
+                if (names.length) groupHtml = '<div class="pub-members"><span>Includes</span> <b>' + names.join('</b>, <b>') + '</b></div>';
+              }
+            }
+            const avg24 = num(s24.samples, 0) > 0 ? Number(s24.avg_ms) : NaN;
+            const cardClass = 'pub-monitor glass' + (st === 'down' ? ' down' : st === 'pending' ? ' pending' : '');
+            html += '<article class="' + cardClass + '" data-key="pub-monitor-' + attr(m.id || m.name || '') + '">' +
+              '<div class="pub-mon-head">' +
+                '<div class="pub-mon-id">' +
+                  '<span class="status-dot ' + st + '" aria-hidden="true"></span>' +
+                  '<div class="pub-mon-info">' +
+                    '<div class="pub-mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></div>' +
+                    '<div class="pub-mon-target">' + esc(monitorTarget(m)) + '</div>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="pub-mon-side">' +
+                  (Number(m.latency_ms) > 0 ? '<span class="pub-latency">' + esc(fmtMs(m.latency_ms)) + '</span>' : '') +
+                  statusPill(st) +
+                '</div>' +
+              '</div>' +
+              groupHtml +
+              '<div class="pub-metrics">' +
+                '<div class="pub-uptime-main">' +
+                  '<div class="pub-uptime-label">24h uptime</div>' +
+                  '<div class="pub-uptime-value ' + pctTone(s24.uptime_pct, s24.samples) + '">' + esc(fmtPct(s24.uptime_pct, s24.samples)) + '</div>' +
+                '</div>' +
+                '<div class="pub-metric-grid">' +
+                  '<div><span>7 days</span><b>' + esc(fmtPct(s7.uptime_pct, s7.samples)) + '</b></div>' +
+                  '<div><span>14 days</span><b>' + esc(fmtPct(s14.uptime_pct, s14.samples)) + '</b></div>' +
+                  '<div><span>Avg response</span><b>' + esc(Number.isFinite(avg24) && avg24 > 0 ? fmtMs(avg24) : '—') + '</b></div>' +
+                  '<div><span>Last checked</span><b>' + esc(fmtRelative(m.last_checked_at)) + '</b></div>' +
+                '</div>' +
+              '</div>' +
+              barsSection +
+            '</article>';
+          }
+
+          const incidents = collectRecentIncidents(monitors, nowSec);
+          html += '<section class="incidents-section" aria-label="Recent incidents">' +
+            '<div class="incidents-head"><h2>Recent incidents</h2><span class="muted">From the checks shown above</span></div>';
+          if (incidents.length === 0) {
+            html += '<div class="incidents-empty glass"><span class="tick" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 6.5 9.4 17.1 4 11.7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>No downtime recorded in the recent checks.</span></div>';
+          } else {
+            const shownIncidents = incidents.slice(0, 6);
+            html += '<div class="incident-list">';
+            for (const inc of shownIncidents) {
+              const m = inc.monitor;
+              const end = inc.ongoing ? nowSec : inc.end;
+              const dur = Math.max(0, end - inc.start);
+              const when = inc.ongoing
+                ? 'Ongoing for ' + fmtDuration(dur) + ' · started ' + fmtShortStamp(inc.start)
+                : 'Started ' + fmtShortStamp(inc.start) + ' · resolved ' + fmtShortStamp(inc.end) + ' · lasted ' + fmtDuration(dur);
+              html += '<div class="incident-row ' + (inc.ongoing ? 'ongoing' : 'resolved') + '" data-key="incident-' + attr(m.id || m.name || '') + '-' + attr(inc.start) + '">' +
+                '<span class="incident-dot" aria-hidden="true"></span>' +
+                '<div class="incident-main">' +
+                  '<div class="incident-title">' + esc(m.name) + (inc.ongoing ? ' is currently down' : ' experienced downtime') + '</div>' +
+                  '<div class="incident-sub">' + esc(when) + '</div>' +
+                '</div>' +
+                '<span class="incident-status">' + (inc.ongoing ? '<span class="pill down">Ongoing</span>' : '<span class="pill badge">Resolved</span>') + '</span>' +
+              '</div>';
+            }
+            html += '</div>';
+            if (incidents.length > shownIncidents.length) {
+              html += '<div class="incidents-more muted">Showing the 6 most recent of ' + incidents.length + ' downtime events in the checks shown above.</div>';
+            }
+          }
+          html += '</section>';
+        }
+
+        html += '<footer class="status-footer">' +
+          '<span>Powered by <a href="/">buptime</a></span>' +
+          '<span>Updated ' + esc(fmtShortStamp(generatedAt)) + ' · auto-refreshes every 30s</span>' +
+        '</footer></div>';
         morphHtml(app, html);
       } finally {
         drawing = false;
