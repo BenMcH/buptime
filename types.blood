@@ -69,6 +69,35 @@ pub struct Stats {
     pub avg_ms: f64
     pub min_ms: f64
     pub max_ms: f64
+    /// Number of retained raw completed checks used for exact percentiles.
+    pub latency_samples: u64
+    pub p50_ms: Option<f64>
+    pub p90_ms: Option<f64>
+    pub p95_ms: Option<f64>
+    pub p99_ms: Option<f64>
+}
+
+/// One slow completed check included in monitor analytics.
+pub struct SlowCheck {
+    pub ts: i64
+    pub latency_ms: f64
+    pub status: str
+    pub status_code: i64
+}
+
+/// Richer analytics for one monitor and time range.
+pub struct MonitorAnalytics {
+    pub completed_checks: u64
+    pub failed_checks: u64
+    pub pending_checks: u64
+    pub failure_rate_pct: Option<f64>
+    pub pending_rate_pct: Option<f64>
+    pub latency_samples: u64
+    pub outages: u64
+    pub ongoing_outages: u64
+    pub downtime_sec: i64
+    pub longest_outage_sec: i64
+    pub slowest_checks: Vec<SlowCheck>
 }
 
 /// A notification channel (Discord webhook, ntfy, or generic webhook).

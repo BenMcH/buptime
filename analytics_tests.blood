@@ -1,0 +1,315 @@
+namespace buptime
+
+priv fn analytics_test_input(name: str) -> MonitorInput {
+    MonitorInput {
+        name: name.clone(),
+        kind: "http".clone(),
+        target: "http://example.test/".clone(),
+        port: 0i64,
+        interval_sec: 60i64,
+        timeout_ms: 2000i64,
+        retries: 0i64,
+        enabled: true,
+        method: "GET".clone(),
+        expected_status: 0i64,
+        keyword: "".clone(),
+        dns_type: "A".clone(),
+        dns_server: "".clone(),
+        headers: "[]".clone(),
+        notes: "".clone(),
+        member_ids: Vec.new<i64>(),
+    }
+}
+
+priv fn analytics_near(a: f64, b: f64) -> bool {
+    let diff: f64 = a - b
+    let abs: f64 = if diff < 0.0 { -diff } else { diff }
+    abs <= 1e-6
+}
+
+priv fn analytics_opt_near(a: Option<f64>, b: f64) -> bool {
+    if a is .Some(v) { analytics_near(v, b) } else { false }
+}
+
+priv fn analytics_opt_none(a: Option<f64>) -> bool {
+    a is .None
+}
+
+priv fn analytics_for_test(monitor_id: i64, hours: i64, now: i64) -> MonitorAnalytics needs { sql.Db } fails { sql.Error } {
+    let since_ts: i64 = now - hours * 3600i64
+    let st: Stats = compute_stats(monitor_id, since_ts)?
+    analytics_from_stats(monitor_id, st, since_ts, now)?
+}
+
+test "percentile_sorted uses linear interpolation for even and odd samples" {
+    let empty: Vec<f64> = Vec.new<f64>()
+    assert analytics_opt_none(percentile_sorted(empty.view_of(), 50.0))
+    let single: Vec<f64> = Vec.new<f64>()
+    single.push(42.0)
+    assert analytics_opt_near(percentile_sorted(single.view_of(), 0.0), 42.0)
+    assert analytics_opt_near(percentile_sorted(single.view_of(), 50.0), 42.0)
+    assert analytics_opt_near(percentile_sorted(single.view_of(), 99.0), 42.0)
+    assert analytics_opt_near(percentile_sorted(single.view_of(), 100.0), 42.0)
+    let even: Vec<f64> = Vec.new<f64>()
+    even.push(10.0)
+    even.push(20.0)
+    even.push(30.0)
+    even.push(40.0)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 0.0), 10.0)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 25.0), 17.5)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 50.0), 25.0)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 75.0), 32.5)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 90.0), 37.0)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 95.0), 38.5)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 99.0), 39.7)
+    assert analytics_opt_near(percentile_sorted(even.view_of(), 100.0), 40.0)
+    let odd: Vec<f64> = Vec.new<f64>()
+    odd.push(5.0)
+    odd.push(10.0)
+    odd.push(100.0)
+    assert analytics_opt_near(percentile_sorted(odd.view_of(), 50.0), 10.0)
+    assert analytics_opt_near(percentile_sorted(odd.view_of(), 90.0), 82.0)
+    assert analytics_opt_near(percentile_sorted(odd.view_of(), 95.0), 91.0)
+    assert analytics_opt_near(percentile_sorted(odd.view_of(), 99.0), 98.2)
+    assert analytics_opt_near(percentile_sorted(odd.view_of(), -20.0), 5.0)
+    assert analytics_opt_near(percentile_sorted(odd.view_of(), 250.0), 100.0)
+    let same: Vec<f64> = Vec.new<f64>()
+    same.push(7.0)
+    same.push(7.0)
+    same.push(7.0)
+    assert analytics_opt_near(percentile_sorted(same.view_of(), 95.0), 7.0)
+    assert analytics_opt_near(percentile_sorted(same.view_of(), 100.0), 7.0)
+}
+
+test "latency percentiles exclude pending and handle missing data" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(analytics_test_input("Percentiles".clone()), 1i64, 1i64)?
+        let now: i64 = 1_000_000i64
+        insert_heartbeat(m.id, now - 100i64, "up", 10.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 200i64, "down", 20.0, 500i64, "err")?
+        insert_heartbeat(m.id, now - 300i64, "up", 30.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 400i64, "up", 50.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 500i64, "pending", 999.0, 0i64, "retry")?
+        let st: Stats = compute_stats(m.id, now - 86_400i64)?
+        assert st.up_count == 3u64 && st.down_count == 1u64 && st.pending_count == 1u64
+        assert st.sample_count == 5u64 && st.latency_samples == 4u64
+        assert analytics_near(st.uptime_pct, 75.0)
+        assert analytics_near(st.avg_ms, 27.5)
+        assert analytics_near(st.min_ms, 10.0)
+        assert analytics_near(st.max_ms, 50.0)
+        assert analytics_opt_near(st.p50_ms, 25.0)
+        assert analytics_opt_near(st.p90_ms, 44.0)
+        assert analytics_opt_near(st.p95_ms, 47.0)
+        assert analytics_opt_near(st.p99_ms, 49.4)
+
+        let empty = insert_monitor(analytics_test_input("NoChecks".clone()), 1i64, 1i64)?
+        let empty_bundle: StatsBundle = stats_bundle_for_monitor(empty.id, now)?
+        assert empty_bundle.s24.sample_count == 0u64
+        assert empty_bundle.s24.latency_samples == 0u64
+        assert analytics_opt_none(empty_bundle.s24.p50_ms)
+        assert analytics_opt_none(empty_bundle.s24.p90_ms)
+        assert analytics_opt_none(empty_bundle.s24.p95_ms)
+        assert analytics_opt_none(empty_bundle.s24.p99_ms)
+        let empty_analytics: MonitorAnalytics = analytics_for_test(empty.id, 24i64, now)?
+        assert empty_analytics.completed_checks == 0u64
+        assert analytics_opt_none(empty_analytics.failure_rate_pct)
+        assert analytics_opt_none(empty_analytics.pending_rate_pct)
+        assert empty_analytics.outages == 0u64
+        assert empty_analytics.slowest_checks.len() == 0u64
+
+        let pending_only = insert_monitor(analytics_test_input("PendingOnly".clone()), 1i64, 1i64)?
+        insert_heartbeat(pending_only.id, now - 50i64, "pending", 12.0, 0i64, "retry")?
+        let pst: Stats = compute_stats(pending_only.id, now - 86_400i64)?
+        assert pst.pending_count == 1u64 && pst.latency_samples == 0u64
+        assert pst.sample_count == 1u64
+        assert analytics_opt_none(pst.p50_ms)
+        assert analytics_opt_none(pst.p99_ms)
+        let pa: MonitorAnalytics = analytics_for_test(pending_only.id, 24i64, now)?
+        assert analytics_opt_none(pa.failure_rate_pct)
+        assert analytics_opt_near(pa.pending_rate_pct, 100.0)
+        assert pa.latency_samples == 0u64
+    }
+}
+
+test "stats bundle percentiles respect 24h 7d and 14d boundaries" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(analytics_test_input("Ranges".clone()), 1i64, 1i64)?
+        let now: i64 = 2_000_000i64
+        insert_heartbeat(m.id, now - 100i64, "up", 10.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 2i64 * 86_400i64, "up", 20.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 10i64 * 86_400i64, "down", 30.0, 500i64, "err")?
+        insert_heartbeat(m.id, now - 15i64 * 86_400i64, "up", 40.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 50i64, "pending", 99.0, 0i64, "retry")?
+        let b: StatsBundle = stats_bundle_for_monitor(m.id, now)?
+        assert b.s24.latency_samples == 1u64
+        assert analytics_opt_near(b.s24.p50_ms, 10.0)
+        assert analytics_opt_near(b.s24.p95_ms, 10.0)
+        assert b.s7.latency_samples == 2u64
+        assert analytics_opt_near(b.s7.p50_ms, 15.0)
+        assert analytics_opt_near(b.s7.p95_ms, 19.5)
+        assert b.s14.latency_samples == 3u64
+        assert analytics_opt_near(b.s14.p50_ms, 20.0)
+        assert analytics_opt_near(b.s14.p95_ms, 29.0)
+        assert analytics_opt_near(b.s14.p99_ms, 29.8)
+        let since24: i64 = now - 86_400i64
+        let st24: Stats = compute_stats(m.id, since24)?
+        assert analytics_opt_near(st24.p50_ms, 10.0)
+        let since7: i64 = now - 7i64 * 86_400i64
+        let st7: Stats = compute_stats(m.id, since7)?
+        assert analytics_opt_near(st7.p50_ms, 15.0)
+        let since14: i64 = now - 14i64 * 86_400i64
+        let st14: Stats = compute_stats(m.id, since14)?
+        assert analytics_opt_near(st14.p50_ms, 20.0)
+    }
+}
+
+test "analytics summarize rates outages downtime and slowest checks" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(analytics_test_input("Analytics".clone()), 1i64, 1i64)?
+        let now: i64 = 1_000_000i64
+        let since: i64 = now - 86_400i64
+        insert_heartbeat(m.id, now - 1000i64, "up", 100.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 2000i64, "up", 200.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 3000i64, "up", 300.0, 200i64, "")?
+        insert_heartbeat(m.id, now - 4000i64, "down", 50.0, 0i64, "timeout")?
+        insert_heartbeat(m.id, now - 5000i64, "down", 400.0, 500i64, "err")?
+        insert_heartbeat(m.id, now - 6000i64, "pending", 9999.0, 0i64, "retry")?
+        let _ = sql.exec(
+            "INSERT INTO incidents(monitor_id, started_at, ended_at) VALUES(?,?,?)",
+            [sql.int(m.id), sql.int(since + 100i64), sql.int(since + 500i64)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO incidents(monitor_id, started_at, ended_at) VALUES(?,?,?)",
+            [sql.int(m.id), sql.int(since - 1000i64), sql.int(since + 100i64)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO incidents(monitor_id, started_at, ended_at) VALUES(?,?,?)",
+            [sql.int(m.id), sql.int(since + 600i64), sql.int(0i64)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO incidents(monitor_id, started_at, ended_at) VALUES(?,?,?)",
+            [sql.int(m.id), sql.int(since - 5000i64), sql.int(since - 2000i64)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO incidents(monitor_id, started_at, ended_at) VALUES(?,?,?)",
+            [sql.int(m.id), sql.int(now + 100i64), sql.int(now + 1000i64)],
+        )?
+        let a: MonitorAnalytics = analytics_for_test(m.id, 24i64, now)?
+        assert a.completed_checks == 5u64
+        assert a.failed_checks == 2u64
+        assert a.pending_checks == 1u64
+        assert analytics_opt_near(a.failure_rate_pct, 40.0)
+        assert analytics_opt_near(a.pending_rate_pct, 100.0 / 6.0)
+        assert a.latency_samples == 5u64
+        assert a.outages == 3u64
+        assert a.ongoing_outages == 1u64
+        assert a.downtime_sec == 400i64 + 100i64 + 85_800i64
+        assert a.longest_outage_sec == 85_800i64
+        assert a.slowest_checks.len() == 5u64
+        let .Some(s0) = a.slowest_checks.get_view(0) else { assert false; return }
+        assert analytics_near(s0.latency_ms, 400.0) && s0.status == "down" && s0.status_code == 500i64
+        let .Some(s1) = a.slowest_checks.get_view(1) else { assert false; return }
+        assert analytics_near(s1.latency_ms, 300.0) && s1.status == "up"
+        let .Some(s4) = a.slowest_checks.get_view(4) else { assert false; return }
+        assert analytics_near(s4.latency_ms, 50.0) && s4.status == "down"
+
+        let _ = sql.exec(
+            "INSERT INTO incidents(monitor_id, started_at, ended_at) VALUES(?,?,?)",
+            [sql.int(m.id), sql.int(now - 2i64 * 86_400i64), sql.int(now - 2i64 * 86_400i64 + 50i64)],
+        )?
+        let a7: MonitorAnalytics = analytics_for_test(m.id, 168i64, now)?
+        assert a7.outages == 5u64
+        // The incident spanning the 24h cutoff contributes its untruncated 1100s in 7d.
+        assert a7.downtime_sec == 90_350i64
+        assert a7.longest_outage_sec == 85_800i64
+    }
+}
+
+test "batched stats bundles match per-monitor percentiles for many monitors" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let now: i64 = 3_000_000i64
+        let ids: Vec<i64> = Vec.new<i64>()
+        for i in 0..25u64 {
+            let m = insert_monitor(analytics_test_input("Batch ${i}"), 1i64, 1i64)?
+            ids.push(m.id)
+            insert_heartbeat(m.id, now - 100i64 - i.to_i64(), "up", (i.to_f64() + 1.0) * 10.0, 200i64, "")?
+            insert_heartbeat(m.id, now - 3i64 * 86_400i64 - i.to_i64(), "down", (i.to_f64() + 1.0) * 5.0, 500i64, "err")?
+            if i % 2u64 == 0u64 {
+                insert_heartbeat(m.id, now - 500i64, "pending", 999.0, 0i64, "retry")?
+            }
+        }
+        let all: Vec<StatsBundle> = stats_bundle_for_monitors(ids.clone(), now)?
+        assert all.len() == 25u64
+        for i in 0..ids.len() {
+            let .Some(got) = all.get_view(i) else { assert false; return }
+            let want: StatsBundle = stats_bundle_for_monitor(ids.get_cloned(i) ?? 0i64, now)?
+            assert got.s24.up_count == want.s24.up_count && got.s24.down_count == want.s24.down_count
+            assert got.s24.pending_count == want.s24.pending_count
+            assert got.s24.latency_samples == want.s24.latency_samples
+            assert analytics_opt_near(got.s24.p50_ms, want.s24.p50_ms ?? -1.0)
+            assert analytics_opt_near(got.s7.p90_ms, want.s7.p90_ms ?? -1.0)
+            assert got.s14.latency_samples == want.s14.latency_samples
+            assert analytics_opt_near(got.s14.p95_ms, want.s14.p95_ms ?? -1.0)
+            assert analytics_opt_near(got.s14.p99_ms, want.s14.p99_ms ?? -1.0)
+        }
+    }
+}
+
+test "analytics stay accurate and fast on thousands of heartbeats" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        init_schema()?
+        let now: i64 = 1_700_000_000i64
+        let m = insert_monitor(analytics_test_input("LargeHistory".clone()), 1i64, 1i64)?
+        let expected_lats: Vec<f64> = Vec.new<f64>()
+        let total: u64 = 6_000u64
+        let expected_up: u64 = 0u64
+        let expected_down: u64 = 0u64
+        let expected_pending: u64 = 0u64
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                for i in 0..total {
+                    let ts: i64 = now - 100i64 - i.to_i64() * 180i64
+                    let pending: bool = i % 97u64 == 0u64
+                    let down: bool = !pending && i % 23u64 == 0u64
+                    let status: str = if pending { "pending" } else if down { "down" } else { "up" }
+                    let latency: f64 = if pending { 9999.0 } else { (i * 37u64 % 1000u64).to_f64() + 0.5 }
+                    if pending { expected_pending += 1u64 }
+                    else if down { expected_down += 1u64 } else { expected_up += 1u64 }
+                    if !pending { expected_lats.push(latency) }
+                    insert_heartbeat_in_tx(m.id, ts, status, latency, if down { 500i64 } else { 200i64 }, "")?
+                }
+            }
+        })?
+        expected_lats.sort_by(|a: f64, b: f64| -> Ordering {
+            if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+        })
+        let since: i64 = now - 14i64 * 86_400i64
+        let start_ns: u64 = std.sys.Clock.now()
+        let st: Stats = compute_stats(m.id, since)?
+        let a: MonitorAnalytics = analytics_from_stats(m.id, st, since, now)?
+        let bundle: StatsBundle = stats_bundle_for_monitor(m.id, now)?
+        let elapsed_ns: u64 = std.sys.Clock.now() - start_ns
+        assert st.up_count == expected_up && st.down_count == expected_down && st.pending_count == expected_pending
+        assert st.sample_count == total
+        assert st.latency_samples == expected_lats.len()
+        assert analytics_opt_near(st.p50_ms, percentile_sorted(expected_lats.view_of(), 50.0) ?? -1.0)
+        assert analytics_opt_near(st.p90_ms, percentile_sorted(expected_lats.view_of(), 90.0) ?? -1.0)
+        assert analytics_opt_near(st.p95_ms, percentile_sorted(expected_lats.view_of(), 95.0) ?? -1.0)
+        assert analytics_opt_near(st.p99_ms, percentile_sorted(expected_lats.view_of(), 99.0) ?? -1.0)
+        assert a.completed_checks == expected_up + expected_down
+        assert a.failed_checks == expected_down
+        assert a.pending_checks == expected_pending
+        assert a.latency_samples == expected_lats.len()
+        assert a.slowest_checks.len() == 5u64
+        let .Some(top) = a.slowest_checks.get_view(0) else { assert false; return }
+        assert analytics_near(top.latency_ms, 999.5)
+        assert bundle.s14.latency_samples == expected_lats.len()
+        assert analytics_opt_near(bundle.s14.p99_ms, percentile_sorted(expected_lats.view_of(), 99.0) ?? -1.0)
+        let elapsed_ms: u64 = elapsed_ns / 1_000_000u64
+        assert elapsed_ms < 5_000u64
+    }
+}

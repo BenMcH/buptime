@@ -58,6 +58,13 @@
     if (n === 100 || n === 0) return n.toFixed(0) + '%';
     return n.toFixed(2) + '%';
   }
+  function fmtNullablePct(v) {
+    if (v == null) return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    if (n === 100 || n === 0) return n.toFixed(0) + '%';
+    return n.toFixed(2) + '%';
+  }
   function fmtTime(ts) {
     if (!ts) return '—';
     try { return new Date(ts * 1000).toLocaleString(); } catch (_) { return String(ts); }
@@ -2185,6 +2192,8 @@
     const allMonitors = monData.monitors || [];
     state.monitors = allMonitors;
     const stats = detail.stats || {};
+    const analytics = detail.analytics || {};
+    const an = analytics[range] || null;
     const links = detail.notifications || [];
     const channels = chanData.channels || [];
     const heartbeats = hbData.heartbeats || [];
@@ -2213,6 +2222,45 @@
           '<h2 class="section-title" style="margin:0">Group members</h2>' +
           '<span class="muted small">' + ids.length + ' monitor' + (ids.length === 1 ? '' : 's') + '</span>' +
         '</div>' + rows +
+      '</section>';
+    }
+    let analyticsHtml = '';
+    if (an) {
+      const sel = stats[range] || {};
+      const slowest = Array.isArray(an.slowest_checks) ? an.slowest_checks : [];
+      const tile = (k, v, cls) => '<div class="analytics-tile' + (cls ? ' ' + cls : '') + '"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>';
+      const outages = Number(an.outages || 0) + (Number(an.ongoing_outages || 0) ? ' (' + Number(an.ongoing_outages) + ' ongoing)' : '');
+      analyticsHtml = '<section class="card glass" aria-labelledby="md-analytics-title">' +
+        '<div class="row" style="justify-content:space-between;margin-bottom:4px">' +
+          '<h2 class="section-title" id="md-analytics-title" style="margin:0">Monitoring analytics</h2>' +
+          '<span class="muted small">Last ' + esc(range) + '</span>' +
+        '</div>' +
+        '<div class="analytics-grid">' +
+          tile('Completed checks', String(an.completed_checks || 0)) +
+          tile('Failed checks', String(an.failed_checks || 0), Number(an.failed_checks || 0) > 0 ? 'bad' : '') +
+          tile('Pending checks', String(an.pending_checks || 0)) +
+          tile('Failure rate', fmtNullablePct(an.failure_rate_pct)) +
+          tile('Pending rate', fmtNullablePct(an.pending_rate_pct)) +
+          tile('Latency samples', String(an.latency_samples || 0)) +
+          tile('Outages', outages) +
+          tile('Downtime', fmtDuration(an.downtime_sec)) +
+          tile('Longest outage', fmtDuration(an.longest_outage_sec)) +
+        '</div>' +
+        '<div class="analytics-grid analytics-pcts" aria-label="Latency distribution">' +
+          tile('p50', fmtMs(sel.p50_ms)) +
+          tile('p90', fmtMs(sel.p90_ms)) +
+          tile('p95', fmtMs(sel.p95_ms)) +
+          tile('p99', fmtMs(sel.p99_ms)) +
+        '</div>' +
+        '<h3 class="section-title" style="margin:14px 0 8px;font-size:.9rem">Slowest completed checks</h3>' +
+        (slowest.length === 0
+          ? '<p class="muted small">No completed checks in this range.</p>'
+          : '<div class="table-wrap"><table><thead><tr><th scope="col">Time</th><th scope="col">Status</th><th scope="col">Latency</th><th scope="col">Code</th></tr></thead><tbody>' +
+            slowest.map((h) =>
+              '<tr><td class="muted small">' + esc(fmtTime(h.ts)) + '</td><td>' + statusPill(h.status) + '</td><td>' + esc(fmtMs(h.latency_ms)) + '</td><td class="mono">' + (h.status_code ? esc(h.status_code) : '—') + '</td></tr>'
+            ).join('') +
+            '</tbody></table></div>') +
+        '<p class="muted small">Pending checks are excluded from uptime, failure rate and latency. Percentiles use retained raw completed checks, so pruning can show fewer samples than total checks. Missing values display as —.</p>' +
       '</section>';
     }
     let html =
@@ -2247,12 +2295,16 @@
           (i.acknowledged_at ? '<span class="muted small">Acknowledged ' + esc(fmtShortStamp(i.acknowledged_at)) + '</span>' :
             i.end ? '' : '<button class="btn sm" data-ack="' + i.id + '">Acknowledge</button>') + '</div>').join('') + '</section>' : '') +
       '<div class="stat-grid">';
-    for (const range of ['24h', '7d', '14d']) {
-      const s = stats[range] || { uptime_pct: 100, samples: 0, avg_ms: 0, min_ms: 0, max_ms: 0, up: 0, down: 0, pending: 0 };
-      html += '<div class="stat-box"><h4>Last ' + range + '</h4>' +
+    for (const statRange of ['24h', '7d', '14d']) {
+      const s = stats[statRange] || { uptime_pct: 100, samples: 0, avg_ms: 0, min_ms: 0, max_ms: 0, up: 0, down: 0, pending: 0, latency_samples: 0, p50_ms: null, p90_ms: null, p95_ms: null, p99_ms: null };
+      const hasPercentiles = Number(s.latency_samples) > 0;
+      html += '<div class="stat-box"><h4>Last ' + statRange + '</h4>' +
         '<div class="big">' + fmtPct(s.uptime_pct, s.up + s.down) + ' <span class="muted small" style="font-weight:500">uptime</span></div>' +
-        '<div class="sub">' + s.up + ' up · ' + s.down + ' down' + (s.pending ? ' · ' + s.pending + ' pending' : '') + '</div>' +
-        '<div class="sub">avg ' + fmtMs(s.avg_ms) + ' · min ' + fmtMs(s.min_ms) + ' · max ' + fmtMs(s.max_ms) + '</div></div>';
+        '<div class="sub">' + esc(s.up) + ' up · ' + esc(s.down) + ' down' + (s.pending ? ' · ' + esc(s.pending) + ' pending' : '') + '</div>' +
+        '<div class="sub">avg ' + fmtMs(s.avg_ms) + ' · min ' + fmtMs(s.min_ms) + ' · max ' + fmtMs(s.max_ms) + '</div>' +
+        '<div class="sub">' + (hasPercentiles
+          ? 'p50 ' + fmtMs(s.p50_ms) + ' · p90 ' + fmtMs(s.p90_ms) + ' · p95 ' + fmtMs(s.p95_ms) + ' · p99 ' + fmtMs(s.p99_ms)
+          : 'Percentiles unavailable (no retained completed checks)') + '</div></div>';
     }
     html += '</div>' +
       '<section class="card glass">' +
@@ -2265,6 +2317,7 @@
         '<div class="chart-wrap">' + chartSvg(chart.points, range, Math.floor(Date.now()/1000)) + '</div>' +
         '<div class="chart-legend"><span><span class="legend-dot" style="background:#ff5573"></span>mean and min–max (ms)</span><span><span class="legend-dot" style="background:#ff4d6d"></span>interval with failures</span><span>' + chart.points.length + ' populated intervals</span></div>' +
       '</section>' +
+      analyticsHtml +
       '<section class="card glass">' +
         '<h2 class="section-title">Availability</h2>' +
         availabilityStrip(detail.days, Math.floor(Date.now()/1000)) +

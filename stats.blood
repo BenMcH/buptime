@@ -43,6 +43,41 @@ struct RawStatRow {
     priv latency_ms: f64,
 }
 
+@derive(sql.Row)
+struct LatencyRow {
+    priv latency_ms: f64,
+}
+
+@derive(sql.Row)
+struct LatencyTsRow {
+    priv monitor_id: i64,
+    priv ts: i64,
+    priv latency_ms: f64,
+}
+
+priv struct LatencyBuckets {
+    priv v24: Vec<f64>,
+    priv v7: Vec<f64>,
+    priv v14: Vec<f64>,
+}
+
+priv fn empty_latency_buckets() -> LatencyBuckets {
+    LatencyBuckets { v24: Vec.new<f64>(), v7: Vec.new<f64>(), v14: Vec.new<f64>() }
+}
+
+priv fn sorted_latencies_for_monitor(monitor_id: i64, since_ts: i64) -> Vec<f64> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<LatencyRow> = sql.query_as<LatencyRow>(
+        "SELECT latency_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND status != 'pending' ORDER BY latency_ms ASC",
+        [sql.int(monitor_id), sql.int(since_ts)],
+    )?
+    let out: Vec<f64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let .Some(r) = rows.get_view(i) else { continue }
+        out.push(r.latency_ms)
+    }
+    out
+}
+
 priv struct StatAcc {
     priv up_count: i64,
     priv down_count: i64,
@@ -107,6 +142,45 @@ pub fn zero_stats() -> Stats {
         avg_ms: 0.0,
         min_ms: 0.0,
         max_ms: 0.0,
+        latency_samples: 0u64,
+        p50_ms: .None,
+        p90_ms: .None,
+        p95_ms: .None,
+        p99_ms: .None,
+    }
+}
+
+/// Linear-interpolated percentile (R-7) over ascending latencies.
+/// Returns None for an empty sample set. Percentiles are clamped to 0..100.
+pub fn percentile_sorted(sorted: [f64], pct: f64) -> Option<f64> {
+    let n: u64 = sorted.len()
+    if n == 0u64 { return .None }
+    let p: f64 = if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+    if n == 1u64 { return .Some(sorted[0]) }
+    let rank: f64 = (p / 100.0) * (n - 1u64).to_f64()
+    let lo: u64 = rank.to_u64()
+    let hi: u64 = if lo + 1u64 < n { lo + 1u64 } else { lo }
+    let frac: f64 = rank - lo.to_f64()
+    let a: f64 = sorted[lo]
+    let b: f64 = sorted[hi]
+    .Some(a + (b - a) * frac)
+}
+
+priv fn with_percentiles(st: Stats, sorted: [f64]) -> Stats {
+    Stats {
+        up_count: st.up_count,
+        down_count: st.down_count,
+        pending_count: st.pending_count,
+        sample_count: st.sample_count,
+        uptime_pct: st.uptime_pct,
+        avg_ms: st.avg_ms,
+        min_ms: st.min_ms,
+        max_ms: st.max_ms,
+        latency_samples: sorted.len(),
+        p50_ms: percentile_sorted(sorted, 50.0),
+        p90_ms: percentile_sorted(sorted, 90.0),
+        p95_ms: percentile_sorted(sorted, 95.0),
+        p99_ms: percentile_sorted(sorted, 99.0),
     }
 }
 
@@ -206,6 +280,11 @@ priv fn finish_acc(a: view StatAcc) -> Stats {
         avg_ms: avg,
         min_ms: mn,
         max_ms: mx,
+        latency_samples: 0u64,
+        p50_ms: .None,
+        p90_ms: .None,
+        p95_ms: .None,
+        p99_ms: .None,
     }
 }
 
@@ -360,12 +439,14 @@ pub fn stats_bundle_for_monitors(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> ne
     let accs24: Vec<StatAcc> = Vec.with_capacity(ids.len())
     let accs7: Vec<StatAcc> = Vec.with_capacity(ids.len())
     let accs14: Vec<StatAcc> = Vec.with_capacity(ids.len())
+    let buckets: Vec<LatencyBuckets> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
         let id: i64 = ids.get_cloned(i) ?? 0i64
         id_map.insert(id, i)
         accs24.push(empty_acc())
         accs7.push(empty_acc())
         accs14.push(empty_acc())
+        buckets.push(empty_latency_buckets())
     }
     let c24: i64 = now - 86_400i64
     let c7: i64 = now - 7i64 * 86_400i64
@@ -431,15 +512,29 @@ pub fn stats_bundle_for_monitors(ids: Vec<i64>, now: i64) -> Vec<StatsBundle> ne
             }
         }
     }
+    let latency_rows: Vec<LatencyTsRow> = sql.query_as<LatencyTsRow>(
+        "SELECT monitor_id, ts, latency_ms FROM heartbeats WHERE ts >= ? AND ts <= ? AND status != 'pending' ORDER BY monitor_id ASC, latency_ms ASC",
+        [sql.int(c14), sql.int(now)],
+    )?
+    for i in 0..latency_rows.len() {
+        let .Some(row) = latency_rows.get_view(i) else { continue }
+        let idx_opt: Option<u64> = id_map.lookup(row.monitor_id)
+        if idx_opt is .Some(idx) {
+            buckets[idx].v14.push(row.latency_ms)
+            if row.ts >= c7 { buckets[idx].v7.push(row.latency_ms) }
+            if row.ts >= c24 { buckets[idx].v24.push(row.latency_ms) }
+        }
+    }
     for i in 0..ids.len() {
         let .Some(a24) = accs24.get_view(i) else { continue }
         let .Some(a7) = accs7.get_view(i) else { continue }
         let .Some(a14) = accs14.get_view(i) else { continue }
+        let .Some(bucket) = buckets.get_view(i) else { continue }
         out.push(StatsBundle {
             up_hours: 0u64, down_hours: 0u64,
-            s24: finish_acc(a24),
-            s7: finish_acc(a7),
-            s14: finish_acc(a14),
+            s24: with_percentiles(finish_acc(a24), bucket.v24.view_of()),
+            s7: with_percentiles(finish_acc(a7), bucket.v7.view_of()),
+            s14: with_percentiles(finish_acc(a14), bucket.v14.view_of()),
         })
     }
     out
@@ -501,7 +596,25 @@ pub fn stats_bundle_for_monitor(id: i64, now: i64) -> StatsBundle needs { sql.Db
             acc_add_sample(mut acc14, row.status, row.latency_ms)
         }
     }
-    StatsBundle { up_hours: 0u64, down_hours: 0u64, s24: finish_acc(acc24), s7: finish_acc(acc7), s14: finish_acc(acc14) }
+    let l24: Vec<f64> = Vec.new<f64>()
+    let l7: Vec<f64> = Vec.new<f64>()
+    let l14: Vec<f64> = Vec.new<f64>()
+    let latency_rows: Vec<LatencyTsRow> = sql.query_as<LatencyTsRow>(
+        "SELECT monitor_id, ts, latency_ms FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts <= ? AND status != 'pending' ORDER BY latency_ms ASC",
+        [sql.int(id), sql.int(c14), sql.int(now)],
+    )?
+    for i in 0..latency_rows.len() {
+        let .Some(row) = latency_rows.get_view(i) else { continue }
+        l14.push(row.latency_ms)
+        if row.ts >= c7 { l7.push(row.latency_ms) }
+        if row.ts >= c24 { l24.push(row.latency_ms) }
+    }
+    StatsBundle {
+        up_hours: 0u64, down_hours: 0u64,
+        s24: with_percentiles(finish_acc(acc24), l24.view_of()),
+        s7: with_percentiles(finish_acc(acc7), l7.view_of()),
+        s14: with_percentiles(finish_acc(acc14), l14.view_of()),
+    }
 }
 
 pub fn compute_stats(monitor_id: i64, since_ts: i64) -> Stats needs { sql.Db } fails { sql.Error } {
@@ -526,5 +639,6 @@ pub fn compute_stats(monitor_id: i64, since_ts: i64) -> Stats needs { sql.Db } f
             acc_add_sample(mut acc, row.status, row.latency_ms)
         }
     }
-    finish_acc(acc)
+    let lats: Vec<f64> = sorted_latencies_for_monitor(monitor_id, since_ts)?
+    with_percentiles(finish_acc(acc), lats.view_of())
 }

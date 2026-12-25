@@ -526,6 +526,14 @@ priv fn parse_page_input(root: std.json.DocNode, old: view StatusPageRow, is_cre
 
 // ---- JSON field writers ----
 
+priv fn write_opt_f64(mut w: std.json.Writer, name: str, value: Option<f64>) {
+    if value is .Some(v) {
+        w.field_f64(name, v)
+    } else {
+        w.field_null(name)
+    }
+}
+
 priv fn write_stats(mut w: std.json.Writer, st: view Stats) {
     w.begin_object()
     w.field_u64("up", st.up_count)
@@ -536,6 +544,38 @@ priv fn write_stats(mut w: std.json.Writer, st: view Stats) {
     w.field_f64("avg_ms", st.avg_ms)
     w.field_f64("min_ms", st.min_ms)
     w.field_f64("max_ms", st.max_ms)
+    w.field_u64("latency_samples", st.latency_samples)
+    write_opt_f64(mut w, "p50_ms", st.p50_ms)
+    write_opt_f64(mut w, "p90_ms", st.p90_ms)
+    write_opt_f64(mut w, "p95_ms", st.p95_ms)
+    write_opt_f64(mut w, "p99_ms", st.p99_ms)
+    w.end_object()
+}
+
+priv fn write_analytics(mut w: std.json.Writer, a: view MonitorAnalytics) {
+    w.begin_object()
+    w.field_u64("completed_checks", a.completed_checks)
+    w.field_u64("failed_checks", a.failed_checks)
+    w.field_u64("pending_checks", a.pending_checks)
+    write_opt_f64(mut w, "failure_rate_pct", a.failure_rate_pct)
+    write_opt_f64(mut w, "pending_rate_pct", a.pending_rate_pct)
+    w.field_u64("latency_samples", a.latency_samples)
+    w.field_u64("outages", a.outages)
+    w.field_u64("ongoing_outages", a.ongoing_outages)
+    w.field_i64("downtime_sec", a.downtime_sec)
+    w.field_i64("longest_outage_sec", a.longest_outage_sec)
+    w.key("slowest_checks")
+    w.begin_array()
+    for i in 0..a.slowest_checks.len() {
+        let .Some(s) = a.slowest_checks.get_view(i) else { continue }
+        w.begin_object()
+        w.field_i64("ts", s.ts)
+        w.field_f64("latency_ms", s.latency_ms)
+        w.field_str("status", s.status)
+        w.field_i64("status_code", s.status_code)
+        w.end_object()
+    }
+    w.end_array()
     w.end_object()
 }
 
@@ -877,6 +917,18 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     w.end_object()
     w.key("stats")
     write_stats_bundle_nested(mut w, bundle)
+    let a24: MonitorAnalytics = try { analytics_from_stats(id, bundle.s24, now - 86_400i64, now)? } catch { _ => { respond_error(mut tx, 500u16, "analytics unavailable", date, close, mode); return } }
+    let a7: MonitorAnalytics = try { analytics_from_stats(id, bundle.s7, now - 7i64 * 86_400i64, now)? } catch { _ => { respond_error(mut tx, 500u16, "analytics unavailable", date, close, mode); return } }
+    let a14: MonitorAnalytics = try { analytics_from_stats(id, bundle.s14, now - 14i64 * 86_400i64, now)? } catch { _ => { respond_error(mut tx, 500u16, "analytics unavailable", date, close, mode); return } }
+    w.key("analytics")
+    w.begin_object()
+    w.key("24h")
+    write_analytics(mut w, a24)
+    w.key("7d")
+    write_analytics(mut w, a7)
+    w.key("14d")
+    write_analytics(mut w, a14)
+    w.end_object()
     try { write_days(mut w, id, now, 365)? } catch { _ => { respond_error(mut tx, 500u16, "daily history unavailable", date, close, mode); return } }
     try { write_incidents(mut w, 0i64, id)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
     let maintenance: Option<MaintenanceWindow> = try { maintenance_window(id)? } catch { _ => .None }
@@ -1014,11 +1066,15 @@ priv fn handle_monitor_stats(id: i64, q: str, date: [u8], close: bool, mut tx: s
     let range: str = query_get(q, "range") ?? "24h".clone()
     let hours: i64 = stats_range_hours(range)
     let now: i64 = now_sec()
-    let st: Stats = try { compute_stats(id, now - hours * 3600)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let since: i64 = now - hours * 3600
+    let st: Stats = try { compute_stats(id, since)? } catch { err => { respond_error(mut tx, 500u16, "storage error: ${std.text.show(err)}", date, close, mode); return } }
+    let analytics: MonitorAnalytics = try { analytics_from_stats(id, st, since, now)? } catch { err => { respond_error(mut tx, 500u16, "analytics unavailable: ${std.text.show(err)}", date, close, mode); return } }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.key("stats")
     write_stats(mut w, st)
+    w.key("analytics")
+    write_analytics(mut w, analytics)
     w.field_str("range", range)
     w.end_object()
     respond_json(mut tx, 200u16, w.finish(), "", date, close, mode)

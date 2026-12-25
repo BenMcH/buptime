@@ -9,12 +9,13 @@ One native binary serves a JSON API, a dark blood-themed installable PWA dashboa
 ## Features
 
 - **Monitors**: CRUD for HTTP/HTTPS, TCP, ICMP `ping`, `dns`, and `group` monitors with interval, timeout, retries, enable/disable, notes, HTTP method/expected status/keyword, optional arbitrary request headers (including a single `Host` override), DNS record type/resolver/expected answer, and ping targets. Group monitors aggregate selected existing monitors (and nested groups) without re-probing: down if any member is down, up only when all are healthy, with transition alerts using existing notification links.
-- **History & uptime**: every probe persists status, latency, HTTP status code, message, and timestamp. Uptime % and latency stats are available for 24h / 7d / 14d ranges. Raw heartbeats are pruned automatically after 14 days by default (configurable).
+- **History, latency percentiles & analytics**: every probe persists status, latency, HTTP status code, message, and timestamp. Uptime %, latency stats, p50/p90/p95/p99 percentiles, failure/pending rates, outage and downtime summaries, and the slowest recent checks are available for 24h / 7d / 14d ranges (and the stats endpoint also accepts 30d). Missing values are explicit (`null` / `—`) instead of fabricated zeros, and pending checks are excluded from uptime and latency. Raw heartbeats are pruned automatically after 14 days by default (configurable).
 - **Scheduler**: jittered per-monitor scheduling (up to 20% of the interval, capped at 30s), a bounded background probe worker pool (16 concurrent network probes by default) while one scheduler thread owns SQLite writes, state machine with retries (`up` → `pending` → `down`, recovery `down` → `up`), and transition alerts.
 - **Notifications**: Discord webhooks (with optional embed), ntfy (server URL, topic, access token or basic auth, priority/tags/click/title), and generic JSON/text webhooks (method, headers, body template or default payload). Test-send button, delivery retry, and persisted delivery attempt log. Secrets are masked in API responses and preserved on update.
 - **Status pages**: public `/status/<slug>` pages with a live overall status hero, weighted 24h uptime and average response summaries, per-monitor status cards with 24h/7d/14d uptime, average latency, 90 UTC days of availability with keyboard and touch details, group member context, and persisted incidents. Pages auto-refresh every 30s, apply the configured accent color to the page glow/branding, and set a per-page meta description. Configurable from the dashboard (slug, title, description, logo, accent color, visibility, monitor subset and ordering).
 - **Auth**: single admin password from `BUPTIME_ADMIN_PASSWORD`, or first-run setup stored as a salted SHA-256 hash in SQLite. HttpOnly SameSite=Lax cookie sessions. Public status pages and health endpoints need no auth.
 - **PWA**: installable manifest, versioned service worker app-shell cache with network-first updates and offline shell fallback (never caches API responses), icons, apple-touch-icon, standalone display, URL-driven views/modals for native back/forward/reload behavior, and a reduced-motion-aware liquid background.
+- **Latency percentiles & analytics**: exact p50/p90/p95/p99 from retained completed heartbeats with null/unknown missing-data behavior, plus failure/pending rates, outage/downtime summaries and slowest checks in the API and monitor detail UI.
 - **Uptime Kuma import**: CLI imports monitors and up to the last N days of heartbeats (default 14) from a Kuma SQLite database without needing Kuma to be running.
 
 ## Upgrading to 0.4.0
@@ -185,12 +186,12 @@ All responses are JSON except static UI routes. Admin endpoints require the `bup
 | GET | `/monitors`, `/incidents`, `/notifications`, `/status-pages`, `/settings` and their subpaths | public shell (admin API still requires auth) | PWA app shell for URL-routed admin views/modals |
 | GET | `/api/monitors` | admin | monitors with 24h/7d/14d stats |
 | POST | `/api/monitors` | admin | create monitor |
-| GET | `/api/monitors/:id` | admin | monitor detail, stats, linked notification channels |
+| GET | `/api/monitors/:id` | admin | monitor detail, stats, percentiles, analytics, linked notification channels |
 | PUT/PATCH | `/api/monitors/:id` | admin | update monitor (partial updates supported) |
 | DELETE | `/api/monitors/:id` | admin | delete monitor and heartbeats |
 | POST | `/api/monitors/:id/check` | admin | schedule an immediate check |
 | GET | `/api/monitors/:id/heartbeats?range=24h|7d|14d&limit=N` | admin | recent heartbeats (ascending) |
-| GET | `/api/monitors/:id/stats?range=...` | admin | uptime/latency stats |
+| GET | `/api/monitors/:id/stats?range=...` | admin | uptime/latency stats, percentiles and richer analytics |
 | GET | `/api/monitors/:id/notifications` | admin | linked channels and triggers |
 | PUT | `/api/monitors/:id/notifications` | admin | replace linked channels `{channels:[{channel_id,on_down,on_up}]}` |
 | GET | `/api/notifications` | admin | channels with redacted configs |
@@ -208,6 +209,26 @@ All responses are JSON except static UI routes. Admin endpoints require the `bup
 ### Monitor fields
 
 `name`, `kind` (`http` | `https` | `tcp` | `ping` | `dns` | `group`), `target` (URL for HTTP(S), hostname/IP for TCP and ping, hostname for DNS; optional/ignored and stored empty for group), `port` (TCP), `dns_type` (`A` | `AAAA` | `CNAME` | `MX` | `TXT` | `NS` | `PTR`, default `A`), `dns_server` (optional DNS resolver `IP`/`hostname`/`IP:port`; blank uses `/etc/resolv.conf`), `headers` (ordered array of `{name, value}` strings for HTTP(S), default `[]`; non-HTTP monitors reject non-empty headers and store `[]`), `interval_sec` (5..86400), `timeout_ms` (200..60000), `retries` (0..10), `enabled`, `method` (`GET` | `HEAD` | `POST`), `expected_status` (0 = any 2xx/3xx, or 100..599), `keyword` (response body substring for HTTP(S), case-insensitive expected answer substring for DNS), `notes`, `member_ids` (ordered array of existing monitor IDs for `group` monitors; always present as `[]` on non-group monitor responses). Request header names must be valid RFC 9110 tokens (max 128 chars), values max 4096 chars without CR/LF/NUL/control bytes, and at most one `Host` header is allowed; its value must be a valid host or `host:port` / `[IPv6][:port]` authority. Existing databases are migrated automatically on startup with `ALTER TABLE` additions for `dns_type`, `dns_server`, and `headers` (default `'[]'`), and `monitor_group_members` is created with `CREATE TABLE IF NOT EXISTS` for group membership.
+
+### Latency percentiles and monitoring analytics
+
+The admin monitor detail endpoint (`GET /api/monitors/:id`) and statistics endpoint (`GET /api/monitors/:id/stats?range=24h|7d|14d|30d`) extend the existing stats objects without removing or renaming any fields. Each stats object adds `latency_samples`, `p50_ms`, `p90_ms`, `p95_ms`, and `p99_ms`; the `30d` range continues to be accepted on `/stats`, while the UI uses 24h, 7d and 14d.
+
+Calculations and missing-data behavior:
+
+- **Completed checks** are `up + down`. `pending` checks are stored and counted in `samples` and `pending`, shown separately, and excluded from uptime, failure rate, latency statistics and latency percentiles. `uptime_pct` is `up / (up + down) * 100` (existing behavior: 100 when there are no completed checks).
+- **Percentiles** use sorted retained completed raw heartbeats in the range, including failed probes (status `down`) and excluding `pending` probes. They use linear interpolation between adjacent ranks (R-7): for `n` ascending latencies and percentile `p`, `rank = p / 100 * (n - 1)`, and the result is `v[floor(rank)] + (v[ceil(rank)] - v[floor(rank)]) * (rank - floor(rank))`. A single sample returns that sample for every percentile. `latency_samples` is the number of retained raw completed checks used; when it is zero, all four percentile fields are `null` (rendered as `—`).
+- **Retention caveat**: counts, average/min/max and daily availability come from rollups, which survive raw pruning, whereas exact percentiles require raw heartbeats. With the default 14-day retention, the 24h/7d/14d percentiles are exact; if retention is shorter than the requested range (or `30d` is requested), `latency_samples` reports how many retained raw completed checks were available and percentiles reflect only those samples. Percentiles are `null` if no raw completed samples remain in the range.
+- **Rates**: `failure_rate_pct = down / (up + down) * 100` (`null` when there are no completed checks); `pending_rate_pct = pending / samples * 100` (`null` when there are no checks).
+- **Outages and downtime** come from persisted incidents intersecting the range `[now - range, now]`. Each overlapping incident is counted once (`outages`), clipped to the range for `downtime_sec` and `longest_outage_sec`, and counted in `ongoing_outages` if it is still open at the range end. Incidents older than raw retention still contribute when their table rows exist. Imported or historical heartbeats without incident rows do not create outage counts.
+- **Slowest checks** are the top five completed raw checks in the range ordered by `latency_ms` descending (ties by timestamp descending), each with `ts`, `latency_ms`, `status`, and `status_code`; pending checks are excluded.
+
+Response shapes are additive:
+
+- `GET /api/monitors/:id` returns `stats: { "24h": {...}, "7d": {...}, "14d": {...} }` where each stats object includes the percentile fields above, plus `analytics: { "24h": {...}, "7d": {...}, "14d": {...} }` with `completed_checks`, `failed_checks`, `pending_checks`, `failure_rate_pct`, `pending_rate_pct`, `latency_samples`, `outages`, `ongoing_outages`, `downtime_sec`, `longest_outage_sec`, and `slowest_checks`.
+- `GET /api/monitors/:id/stats?range=...` returns `{ stats: {...}, analytics: {...}, range }` with the same fields.
+- Public status responses include the extended stats objects (percentiles and latency sample counts are not sensitive) but do not include the admin-only `analytics` summaries or slowest-check details.
+- Percentile queries are executed in SQLite with bounded result shapes (`ORDER BY latency_ms` over the indexed monitor/time slice, `LIMIT 5` for slowest checks, and one batched query for multi-monitor bundles). Tests cover a 6,000-heartbeat synthetic history and assert analytics, percentiles and bundle queries complete comfortably within a few seconds. No database schema migration is required; existing databases work unchanged.
 
 ### Group monitor contract (UI)
 
@@ -252,8 +273,8 @@ The UI is plain HTML/CSS/JS with no CDN, no external fonts, and no build step:
 - Visceral oxblood/crimson design: wet layered panels, a flowing plasma backdrop with vein lattice and slow drips, glossy blood-drop brand mark and status droplets, and a gooey blood puddle that slides between navigation tabs. All motion respects `prefers-reduced-motion`.
 - Mobile-native interaction: path-based URL state (`/monitors`, `/monitors/:id?range=7d`, `/monitors/new`, `/monitors/:id/edit`, `/notifications/new`, `/status-pages/:id/edit`, `/settings`, plus legacy `#/...` redirects), so back/forward/reload and deep links restore the same view and overlays. Modals are route-backed mobile bottom sheets with scroll locking, safe-area padding, focus trapping/restoration, Escape/backdrop dismissal, and scroll-position restoration.
 - Touch details: cards and card content disable accidental text selection/callouts and open monitor details on tap while inputs, textareas, selects and tables remain selectable; interactive targets have >=40px hit areas and 16px inputs prevent mobile focus zoom. Modal bottom sheets and focused fields follow the visual viewport so lower inputs stay visible above the on-screen keyboard. HTTP(S) monitors offer mobile-friendly add/edit/remove request-header rows (stacked layout on narrow screens), with Host override and secret-header guidance in the form. Group monitors offer a scrollable full-row checkbox picker, member list on detail with navigation/status, and the existing notification options.
-- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v9`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing. Deleting monitors, notification channels or status pages updates the UI optimistically (and keeps them filtered from polling while the request is in flight), rolling back with an error if the server rejects the delete.
-- Views: login/first-run setup, dashboard with summary + monitor cards, group monitor picker, monitor create/edit modal, monitor detail with group members, SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
+- Installable PWA: `manifest.webmanifest`, versioned service-worker shell cache (`buptime-shell-v10`) with network-first fresh shell/assets, `cache: reload` install pre-caching, old-cache cleanup, update checks on visibility/online, and offline shell fallback; `/api/*` responses are never cached. Auto-refresh morphs the DOM in place instead of replacing views, preserving focus, edited inputs, scroll position and running animations without flashing. Deleting monitors, notification channels or status pages updates the UI optimistically (and keeps them filtered from polling while the request is in flight), rolling back with an error if the server rejects the delete.
+- Views: login/first-run setup, dashboard with summary + monitor cards, group monitor picker, monitor create/edit modal, monitor detail with group members, latency percentiles, analytics tiles (failure/pending rates, outages, downtime, slowest checks), SVG latency chart and heartbeat table, notifications channels + delivery log, status page editor, settings, and the public status viewer.
 - All user-supplied text is HTML-escaped before rendering; inputs are validated server-side.
 - Icons are generated locally in `ui/icons/` (192/512/apple-touch + maskable 512) plus `favicon.svg`.
 
@@ -306,7 +327,8 @@ main.blood            CLI, root wiring, HTTP server task, scheduler task
 types.blood           structs and small pure helpers
 headers.blood         request header validation, Host authority checks, JSON persistence helpers
 store.blood           SQLite schema and queries (WAL, heartbeats, channels, pages)
-stats.blood           hourly heartbeat rollups, atomic migration/rebuild, batched stats queries
+stats.blood           hourly heartbeat rollups, atomic migration/rebuild, batched stats and percentile queries
+analytics.blood       richer monitor analytics derived from rollups, raw heartbeats and incidents
 auth.blood            password hashing, sessions, cookies
 probe.blood           HTTP(S), TCP, ICMP ping (raw socket + /bin/ping fallback) and DNS wire probes
 raw_http.blood        raw HTTP/1.1 custom-Host probe path preserving URL dial/TLS semantics
@@ -316,6 +338,8 @@ scheduler.blood       jittered scheduler with bounded background probe worker po
 api.blood             API router, auth enforcement, static file serving
 import_kuma.blood     Uptime Kuma schema-tolerant importer
 tests.blood           Blood unit tests (mapping, import, migration/stats/pruning, masking, jitter, ping/DNS/ICMP parsing, local probes, request header validation/persistence, wire Host override, group aggregation/cycles/persistence/propagation/ordering/alerts)
+stats_tests.blood     Blood integration tests for rollups, pruning, history buckets and stats edge cases
+analytics_tests.blood Blood tests for percentile accuracy, missing data, analytics ranges, multi-monitor batches and large-history performance
 header_tls_tests.blood trusted HTTPS Host-override test using a process-local TLS root fixture and >16 KiB headers
 ui/                   PWA HTML/CSS/JS, manifest, service worker, icons
 deploy/               sample systemd unit and container entrypoint.c
@@ -355,7 +379,8 @@ Verification during development used local mock HTTP services, loopback ping, th
 6. Test `import-kuma` against a synthetic Kuma SQLite database containing HTTP, TCP, ping, DNS and unsupported Docker monitors; verify ping/DNS mapping, heartbeat import and skipped count.
 7. Capture demo screenshots from a synthetic demo database with representative monitors, heartbeats and placeholder channels.
 8. Create a `group` monitor over existing monitors; verify `member_ids` persistence, down/pending/up aggregation, prompt propagation of short member outages to enabled ancestors (child-first), skipped disabled groups on edits/deletes, `down -> pending -> down` alert suppression until recovery, immediate membership-edit re-aggregation, `400` on invalid IDs and cycles, cascade cleanup on member deletion, and down/up alert deduplication through linked channels.
-9. Create an HTTP monitor with a `Host` override and extra headers against a local echo fixture; verify the wire request has exactly one `Host` line with the override value, the URL host/path still receives the connection, custom headers arrive, admin responses preserve `headers` on update, public status responses omit them, validation rejects CRLF injection/unsafe framing headers/duplicate `Host`, non-HTTP kinds reject headers, cross-origin redirects are not followed (so secrets are never replayed), and an old-schema database migrates with `headers = []`. Also verify trusted HTTPS Host override with a process-local test trust fixture (including a >16 KiB header request), and run `ui-mobile-test.cjs` to cover mobile add/edit/remove header rows.
+9. Create an HTTP monitor with a `Host` override and extra headers against a local echo fixture; verify the wire request has exactly one `Host` line with the override value, the URL host/path still receives the connection, custom headers arrive, admin responses preserve `headers` on update, public status responses omit them, validation rejects CRLF injection/unsafe framing headers/duplicate `Host`, non-HTTP kinds reject headers, cross-origin redirects are not followed (so secrets are never replayed), and an old-schema database migrates with `headers = []`. Also verify trusted HTTPS Host override with a process-local test trust fixture (including a >16 KiB request header), and run `ui-mobile-test.cjs` to cover mobile add/edit/remove header rows.
+10. Populate a monitor with mixed up/down/pending heartbeats and incidents; verify `/api/monitors/:id/stats?range=24h` and `/api/monitors/:id` return percentiles (`null` when no retained completed checks), failure/pending rates, outage/downtime summaries and slowest checks; verify public status includes safe extended stats only, and monitor detail renders the analytics tiles and slowest-check table.
 
 ## Known limitations & next steps
 
@@ -363,15 +388,14 @@ Verification during development used local mock HTTP services, loopback ping, th
 - Probe concurrency defaults to 16 in-flight monitors; extra due monitors are dispatched on later scheduler ticks as slots free up. A very slow probe only occupies one worker slot and no longer blocks other monitors, state persistence, group propagation, or manual check requests; probes are not individually cancelled when a monitor is disabled/edited mid-flight (stale completions are discarded once the monitor is deleted, disabled, edited or switched to a group).
 - TLS uses Blood's pre-alpha/unaudited `pkg/http`/`pkg/tls` stack and system trust roots; HTTP is supported reliably. No custom CA/insecure-skip-verify option per monitor yet. HTTP(S) probes with a `Host` override use the built-in raw HTTP/1.1 path (no redirect following, same as the normal client) with partial-write/backpressure handling for large (>16 KiB) headers; other custom headers use Blood's HTTP client. Trusted TLS Host override is covered by a process-local test trust fixture without changing system trust. Request headers are stored in plaintext in SQLite and are visible on authenticated admin monitor API responses, so protect the admin login and database.
 - Single admin user and in-DB sessions; no multi-user RBAC or password change endpoint (set a new password via `BUPTIME_ADMIN_PASSWORD` or remove the DB hash).
-- Hourly heartbeat rollups accelerate dashboard and public-status stats, with separate daily availability archives. Raw heartbeats are kept for the retention window (default 14 days) and older rows are deleted. Uptime Kuma import does not import notifications/status pages and may duplicate heartbeats on repeated runs.
+- Hourly heartbeat rollups accelerate dashboard and public-status stats, with separate daily availability archives. Raw heartbeats are kept for the retention window (default 14 days) and older rows are deleted. Exact latency percentiles therefore cover only retained raw completed checks (`latency_samples` reports the sample count and null percentiles mean no retained completed samples); count/average/min/max stats and daily availability still cover pruned data through rollups. Outage/downtime analytics rely on persisted incidents, so imported or synthetic heartbeats without incident rows do not contribute outages. Uptime Kuma import does not import notifications/status pages and may duplicate heartbeats on repeated runs.
 - Exhausted deliveries are marked failed. Settings shows their count, and Notifications offers manual retry while the monitor and channel remain available.
 - No CSV/JSON export endpoint (the SQLite DB is directly portable).
 
 ## Roadmap
 
-The v0.4.0 release completes the original performance, dashboard and incident-management phases. Advanced monitoring remains planned for a later release.
+The v0.4.0 release completes the original performance, dashboard and incident-management phases, and latency percentiles plus richer monitoring analytics are now included. Advanced monitoring remains planned for a later release.
 
-- Latency percentiles and richer monitoring analytics.
 - Push monitors and certificate-expiration monitoring.
 - Backup and restore workflows. Back up the SQLite database before upgrades in the meantime.
 - Distributed agents for checks from multiple locations.

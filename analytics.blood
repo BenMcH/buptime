@@ -1,0 +1,84 @@
+namespace buptime
+
+// Richer per-monitor analytics derived from rollups, retained raw heartbeats
+// and persisted incidents. See README.md for exact missing-data behavior.
+
+@derive(sql.Row)
+priv struct IncidenceSpanRow {
+    priv started_at: i64,
+    priv ended_at: i64,
+}
+
+@derive(sql.Row)
+priv struct SlowCheckRow {
+    priv ts: i64,
+    priv latency_ms: f64,
+    priv status: str,
+    priv status_code: i64,
+}
+
+pub fn analytics_from_stats(
+    monitor_id: i64,
+    st: view Stats,
+    since_ts: i64,
+    now: i64,
+) -> MonitorAnalytics needs { sql.Db } fails { sql.Error } {
+    let completed: u64 = st.up_count + st.down_count
+    let failure_rate: Option<f64> = if completed > 0u64 {
+        .Some(st.down_count.to_f64() * 100.0 / completed.to_f64())
+    } else {
+        .None
+    }
+    let pending_rate: Option<f64> = if st.sample_count > 0u64 {
+        .Some(st.pending_count.to_f64() * 100.0 / st.sample_count.to_f64())
+    } else {
+        .None
+    }
+    let spans: Vec<IncidenceSpanRow> = sql.query_as<IncidenceSpanRow>(
+        "SELECT started_at, ended_at FROM incidents WHERE monitor_id = ? AND started_at < ? AND (ended_at = 0 OR ended_at > ?) ORDER BY started_at ASC",
+        [sql.int(monitor_id), sql.int(now), sql.int(since_ts)],
+    )?
+    let outages: u64 = 0u64
+    let ongoing: u64 = 0u64
+    let downtime: i64 = 0i64
+    let longest: i64 = 0i64
+    for i in 0..spans.len() {
+        let .Some(row) = spans.get_view(i) else { continue }
+        let start_clip: i64 = if row.started_at < since_ts { since_ts } else { row.started_at }
+        let is_open: bool = row.ended_at == 0i64 || row.ended_at > now
+        let end_clip: i64 = if is_open || row.ended_at > now { now } else { row.ended_at }
+        if end_clip <= start_clip { continue }
+        outages += 1u64
+        if is_open { ongoing += 1u64 }
+        let dur: i64 = end_clip - start_clip
+        downtime += dur
+        if dur > longest { longest = dur }
+    }
+    let slow_rows: Vec<SlowCheckRow> = sql.query_as<SlowCheckRow>(
+        "SELECT ts, latency_ms, status, status_code FROM heartbeats WHERE monitor_id = ? AND ts >= ? AND ts <= ? AND status != 'pending' ORDER BY latency_ms DESC, ts DESC LIMIT 5",
+        [sql.int(monitor_id), sql.int(since_ts), sql.int(now)],
+    )?
+    let slowest: Vec<SlowCheck> = Vec.with_capacity(slow_rows.len())
+    for i in 0..slow_rows.len() {
+        let .Some(row) = slow_rows.get_view(i) else { continue }
+        slowest.push(SlowCheck {
+            ts: row.ts,
+            latency_ms: row.latency_ms,
+            status: row.status.clone(),
+            status_code: row.status_code,
+        })
+    }
+    MonitorAnalytics {
+        completed_checks: completed,
+        failed_checks: st.down_count,
+        pending_checks: st.pending_count,
+        failure_rate_pct: failure_rate,
+        pending_rate_pct: pending_rate,
+        latency_samples: st.latency_samples,
+        outages,
+        ongoing_outages: ongoing,
+        downtime_sec: downtime,
+        longest_outage_sec: longest,
+        slowest_checks: slowest,
+    }
+}

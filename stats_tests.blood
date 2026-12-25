@@ -37,6 +37,7 @@ priv fn raw_stats_for_test(monitor_id: i64, since_ts: i64) -> Stats needs { sql.
     let lat_count: u64 = 0u64
     let mn: f64 = 0.0
     let mx: f64 = 0.0
+    let lats: Vec<f64> = Vec.new<f64>()
     for i in 0..rows.len() {
         let .Some(h) = rows.get_view(i) else { continue }
         if h.status == "up" { up += 1u64 }
@@ -47,8 +48,12 @@ priv fn raw_stats_for_test(monitor_id: i64, since_ts: i64) -> Stats needs { sql.
             if lat_count == 0u64 || h.latency_ms > mx { mx = h.latency_ms }
             lat_sum += h.latency_ms
             lat_count += 1u64
+            lats.push(h.latency_ms)
         }
     }
+    lats.sort_by(|a: f64, b: f64| -> Ordering {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
     let total: u64 = up + down
     let pct: f64 = if total == 0u64 { 100.0 } else { (up.to_f64() * 100.0) / total.to_f64() }
     Stats {
@@ -60,6 +65,19 @@ priv fn raw_stats_for_test(monitor_id: i64, since_ts: i64) -> Stats needs { sql.
         avg_ms: if lat_count > 0u64 { lat_sum / lat_count.to_f64() } else { 0.0 },
         min_ms: if lat_count > 0u64 { mn } else { 0.0 },
         max_ms: if lat_count > 0u64 { mx } else { 0.0 },
+        latency_samples: lats.len(),
+        p50_ms: percentile_sorted(lats.view_of(), 50.0),
+        p90_ms: percentile_sorted(lats.view_of(), 90.0),
+        p95_ms: percentile_sorted(lats.view_of(), 95.0),
+        p99_ms: percentile_sorted(lats.view_of(), 99.0),
+    }
+}
+
+priv fn stats_opt_near(a: Option<f64>, b: Option<f64>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { stats_near(x, y) } else { false }
+    } else {
+        b is .None
     }
 }
 
@@ -72,6 +90,11 @@ priv fn stats_close(a: Stats, b: Stats) -> bool {
         && stats_near(a.avg_ms, b.avg_ms)
         && stats_near(a.min_ms, b.min_ms)
         && stats_near(a.max_ms, b.max_ms)
+        && a.latency_samples == b.latency_samples
+        && stats_opt_near(a.p50_ms, b.p50_ms)
+        && stats_opt_near(a.p90_ms, b.p90_ms)
+        && stats_opt_near(a.p95_ms, b.p95_ms)
+        && stats_opt_near(a.p99_ms, b.p99_ms)
 }
 
 test "stats rollups match raw stats across ranges and buckets" {
