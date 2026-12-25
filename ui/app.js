@@ -693,6 +693,7 @@
     const seq = ++state.routeSeq;
     startPolling(null);
     clearModalDom({ restoreFocus: false });
+    if (dashMenuState) closeDashMenu(false);
     const route = parseRoute();
     const parts = route.parts;
     const section = parts[0] || 'monitors';
@@ -762,81 +763,462 @@
   }
 
   // ---------- dashboard ----------
+  const DASH_PREFS_KEY = 'buptime.dashboard.prefs.v1';
+  const DASH_FILTERS = ['all', 'down', 'up', 'pending', 'stale', 'paused'];
+  const DASH_SORTS = ['incident', 'name', 'latency', 'uptime24', 'next'];
+  let dashPrefs = null;
+  let dashSync = { error: '', lastOk: 0, loaded: false };
+  let dashMenuState = null;
+
+  function loadDashPrefs() {
+    if (dashPrefs) return dashPrefs;
+    let saved = {};
+    try {
+      const raw = localStorage.getItem(DASH_PREFS_KEY);
+      if (raw) saved = JSON.parse(raw) || {};
+    } catch (_) { saved = {}; }
+    const view = saved.view === 'cards' || saved.view === 'wallboard' ? saved.view : 'list';
+    const filter = DASH_FILTERS.indexOf(saved.filter) >= 0 ? saved.filter : 'all';
+    const sort = DASH_SORTS.indexOf(saved.sort) >= 0 ? saved.sort : 'incident';
+    const search = typeof saved.search === 'string' ? saved.search.slice(0, 120) : '';
+    dashPrefs = { view: view, filter: filter, sort: sort, search: search };
+    return dashPrefs;
+  }
+  function saveDashPrefs() {
+    if (!dashPrefs) return;
+    try { localStorage.setItem(DASH_PREFS_KEY, JSON.stringify(dashPrefs)); } catch (_) {}
+  }
+  function dashMonitorEnabled(m) {
+    return !(m && (m.enabled === false || m.enabled === 0 || m.enabled === '0'));
+  }
+  function dashIsStale(m, now) {
+    if (!dashMonitorEnabled(m)) return false;
+    const interval = Math.max(1, Number(m.interval_sec) || 60);
+    const last = Number(m.last_checked_at) || 0;
+    const next = Number(m.next_check_at) || 0;
+    const grace = Math.max(30, Math.min(120, Math.round(interval * 0.5)));
+    if (next > 0) return next + grace < now;
+    if (last > 0) return now - last > interval * 2 + grace;
+    return false;
+  }
+  function dashMonitorState(m, now) {
+    const enabled = dashMonitorEnabled(m);
+    const stale = dashIsStale(m, now);
+    const raw = m && (m.last_status === 'up' || m.last_status === 'down') ? m.last_status : 'pending';
+    let key = 'pending';
+    if (!enabled) key = 'paused';
+    else if (raw === 'down') key = 'down';
+    else if (stale) key = 'stale';
+    else if (raw === 'up') key = 'up';
+    return { enabled: enabled, stale: stale, raw: raw, key: key };
+  }
+  function dashDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm';
+    if (s < 86400) return Math.floor(s / 3600) + 'h';
+    return Math.floor(s / 86400) + 'd';
+  }
+  function dashMeta(m, st, now) {
+    const bits = [];
+    if (!st.enabled) bits.push('Paused');
+    else if (st.stale) bits.push('Stale');
+    bits.push('checked ' + fmtRelative(m.last_checked_at));
+    const interval = Number(m.interval_sec) > 0 ? Number(m.interval_sec) : 0;
+    if (st.enabled) {
+      const next = Number(m.next_check_at) || 0;
+      if (st.stale && next > 0 && next <= now) bits.push('overdue ' + dashDuration(now - next));
+      else if (next > now) bits.push('next ' + dashDuration(next - now));
+    }
+    if (interval > 0) bits.push('every ' + dashDuration(interval));
+    return bits.join(' · ');
+  }
+  function dashLatencyVal(m) {
+    const n = Number(m && m.last_latency_ms);
+    return Number.isFinite(n) && n > 0 ? n : Infinity;
+  }
+  function dashUptimeVal(m) {
+    const s = m && m.stats && m.stats['24h'];
+    if (!s || !(Number(s.samples) > 0)) return Infinity;
+    const n = Number(s.uptime_pct);
+    return Number.isFinite(n) ? n : Infinity;
+  }
+  function dashNextVal(m) {
+    const n = Number(m && m.next_check_at);
+    return Number.isFinite(n) && n > 0 ? n : Infinity;
+  }
+  function sortDashMonitors(list, sort, now) {
+    const rank = { down: 0, stale: 1, pending: 2, up: 3, paused: 4 };
+    const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }) || (Number(a.id) - Number(b.id));
+    const arr = list.slice();
+    if (sort === 'incident') {
+      arr.sort((a, b) => {
+        const ra = rank[dashMonitorState(a, now).key];
+        const rb = rank[dashMonitorState(b, now).key];
+        if (ra !== rb) return ra - rb;
+        return byName(a, b);
+      });
+    } else if (sort === 'name') {
+      arr.sort(byName);
+    } else if (sort === 'latency') {
+      arr.sort((a, b) => {
+        const va = dashLatencyVal(a), vb = dashLatencyVal(b);
+        if (va === vb) return byName(a, b);
+        if (va === Infinity) return 1;
+        if (vb === Infinity) return -1;
+        return vb - va;
+      });
+    } else if (sort === 'uptime24') {
+      arr.sort((a, b) => {
+        const va = dashUptimeVal(a), vb = dashUptimeVal(b);
+        if (va === vb) return byName(a, b);
+        if (va === Infinity) return 1;
+        if (vb === Infinity) return -1;
+        return va - vb;
+      });
+    } else if (sort === 'next') {
+      arr.sort((a, b) => {
+        const va = dashNextVal(a), vb = dashNextVal(b);
+        if (va === vb) return byName(a, b);
+        if (va === Infinity) return 1;
+        if (vb === Infinity) return -1;
+        return va - vb;
+      });
+    }
+    return arr;
+  }
+  function dashStatusPill(st) {
+    if (!st.enabled) return '<span class="pill paused">PAUSED</span>';
+    const label = st.raw === 'up' ? 'UP' : st.raw === 'down' ? 'DOWN' : 'PENDING';
+    let html = '<span class="pill ' + st.raw + '">' + label + '</span>';
+    if (st.stale) html += '<span class="pill stale-flag">STALE</span>';
+    return html;
+  }
+  function dashMetricHtml(label, value) {
+    return '<div class="metric"><div class="k">' + label + '</div><div class="v">' + value + '</div></div>';
+  }
+  function dashCardHtml(m, st, now) {
+    const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
+    const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
+    const id = attr(m.id);
+    const name = attr(m.name);
+    const canCheck = m.kind !== 'group';
+    const checkDisabled = !st.enabled;
+    return '<article class="monitor-card glass dash-card st-' + st.key + (st.stale ? ' is-stale' : '') + (st.enabled ? '' : ' is-paused') + '" data-key="monitor-' + id + '" data-monitor-card data-id="' + id + '" data-status="' + st.key + '" role="link" tabindex="0" aria-label="View details for ' + name + '">' +
+      '<div class="mon-top">' +
+        '<div class="mon-main">' +
+          '<h3 class="mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h3>' +
+          '<div class="mon-sub"><span class="mon-target">' + esc(monitorTarget(m)) + '</span><span class="mon-meta">' + esc(dashMeta(m, st, now)) + '</span></div>' +
+        '</div>' +
+        '<div class="mon-status">' + dashStatusPill(st) + '</div>' +
+      '</div>' +
+      '<div class="mon-metrics">' +
+        dashMetricHtml('Latency', fmtMs(m.last_latency_ms)) +
+        dashMetricHtml('Uptime 24h', fmtPct(s24.uptime_pct, s24.samples)) +
+        dashMetricHtml('Uptime 7d', fmtPct(s7.uptime_pct, s7.samples)) +
+      '</div>' +
+      '<div class="mon-actions">' +
+        '<button type="button" class="btn sm ghost icon-btn" data-action="view" data-id="' + id + '" aria-label="View details for ' + name + '" title="View details"><span class="ico" aria-hidden="true">↗</span></button>' +
+        (canCheck ? '<button type="button" class="btn sm ghost icon-btn" data-action="check" data-id="' + id + '" aria-label="Check now for ' + name + '" title="Check now"' + (checkDisabled ? ' disabled' : '') + '><span class="ico" aria-hidden="true">↻</span></button>' : '') +
+        '<button type="button" class="btn sm ghost icon-btn" data-action="edit" data-id="' + id + '" aria-label="Edit ' + name + '" title="Edit"><span class="ico" aria-hidden="true">✎</span></button>' +
+        '<button type="button" class="btn sm ghost icon-btn mon-more-btn" data-action="menu" data-id="' + id + '" aria-label="More actions for ' + name + '" aria-haspopup="menu" aria-expanded="false" title="More actions"><span class="ico" aria-hidden="true">⋯</span></button>' +
+      '</div>' +
+    '</article>';
+  }
+  function closeDashMenu(restoreFocus) {
+    if (!dashMenuState) return;
+    const st = dashMenuState;
+    dashMenuState = null;
+    try { st.cleanup(); } catch (_) {}
+    if (st.trigger) st.trigger.setAttribute('aria-expanded', 'false');
+    if (st.card) st.card.classList.remove('has-menu');
+    if (st.menu && st.menu.parentNode) st.menu.parentNode.removeChild(st.menu);
+    if (st.directEdit && st.placeholder && st.placeholder.parentNode) {
+      st.placeholder.parentNode.replaceChild(st.directEdit, st.placeholder);
+    }
+    if (restoreFocus && st.trigger && document.contains(st.trigger)) {
+      try { st.trigger.focus({ preventScroll: true }); } catch (_) { try { st.trigger.focus(); } catch (__) {} }
+    }
+  }
+  function openDashMenu(card, trigger) {
+    closeDashMenu(false);
+    const id = trigger.dataset.id || card.dataset.id;
+    const m = (state.monitors || []).find((x) => String(x.id) === String(id));
+    if (!m) return;
+    const actions = card.querySelector('.mon-actions');
+    if (!actions) return;
+    const directEdit = actions.querySelector('[data-action="edit"]');
+    let placeholder = null;
+    if (directEdit) {
+      placeholder = document.createComment('dash-edit');
+      directEdit.parentNode.insertBefore(placeholder, directEdit.nextSibling);
+      directEdit.remove();
+    }
+    const menu = document.createElement('div');
+    menu.className = 'mon-overflow-menu';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'Actions for ' + (m.name || 'monitor'));
+    menu.innerHTML =
+      '<button type="button" class="menu-item" role="menuitem" data-action="edit" data-id="' + attr(m.id) + '">Edit</button>' +
+      '<button type="button" class="menu-item" role="menuitem" data-action="duplicate" data-id="' + attr(m.id) + '">Duplicate</button>' +
+      '<button type="button" class="menu-item danger" role="menuitem" data-action="delete" data-id="' + attr(m.id) + '">Delete</button>';
+    card.appendChild(menu);
+    card.classList.add('has-menu');
+    trigger.setAttribute('aria-expanded', 'true');
+    const cleanups = [];
+    const onPointer = (ev) => {
+      if (menu.contains(ev.target) || trigger.contains(ev.target)) return;
+      closeDashMenu(false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); closeDashMenu(true); return; }
+      if (ev.key === 'Tab') { closeDashMenu(false); return; }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        const items = Array.prototype.slice.call(menu.querySelectorAll('[role="menuitem"]'));
+        if (!items.length) return;
+        ev.preventDefault();
+        let idx = items.indexOf(document.activeElement);
+        if (idx === -1) idx = ev.key === 'ArrowDown' ? -1 : 0;
+        idx = (idx + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        try { items[idx].focus({ preventScroll: true }); } catch (_) { items[idx].focus(); }
+      }
+    };
+    const onDocClick = (ev) => {
+      if (menu.contains(ev.target) || trigger.contains(ev.target)) return;
+      closeDashMenu(false);
+    };
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('keydown', onKey, true);
+    cleanups.push(() => document.removeEventListener('pointerdown', onPointer, true));
+    cleanups.push(() => document.removeEventListener('keydown', onKey, true));
+    cleanups.push(() => document.removeEventListener('click', onDocClick, true));
+    setTimeout(() => {
+      if (dashMenuState && dashMenuState.menu === menu) document.addEventListener('click', onDocClick, true);
+    }, 0);
+    dashMenuState = {
+      menu: menu,
+      trigger: trigger,
+      card: card,
+      directEdit: directEdit,
+      placeholder: placeholder,
+      cleanup: () => cleanups.forEach((fn) => fn())
+    };
+    const editBtn = menu.querySelector('[data-action="edit"]');
+    const dupBtn = menu.querySelector('[data-action="duplicate"]');
+    const delBtn = menu.querySelector('[data-action="delete"]');
+    if (editBtn) editBtn.addEventListener('click', () => { closeDashMenu(false); openDashboardEdit(Number(id)); });
+    if (dupBtn) dupBtn.addEventListener('click', () => { closeDashMenu(false); openDashboardEdit(Number(id), true); });
+    if (delBtn) delBtn.addEventListener('click', () => { closeDashMenu(false); deleteMonitor(Number(id)); });
+    const first = menu.querySelector('[role="menuitem"]');
+    if (first) { try { first.focus({ preventScroll: true }); } catch (_) { first.focus(); } }
+  }
+  async function openDashboardEdit(id, duplicate = false) {
+    const seq = state.routeSeq;
+    try {
+      const { monitor } = await api('/api/monitors/' + id);
+      if (seq !== state.routeSeq || state.modal) return;
+      if (!duplicate) return showMonitorForm(monitor, '/monitors');
+      const copy = { ...monitor, id: undefined, name: monitor.name.slice(0, 193) + ' (copy)' };
+      openModalRoute('/monitors/new', '/monitors', () => openMonitorForm(copy, { fallback: '/monitors' }));
+    } catch (err) {
+      if (err.status === 401) return boot();
+      toast('Could not load monitor: ' + err.message, true);
+    }
+  }
+  function renderDashboardError(root, message) {
+    const html = '<div class="dash" id="dash-root" data-key="dash-root">' +
+      '<div class="page-head dash-head" data-key="dash-head"><div><h1>Monitors</h1><p class="subtitle">Select a status to filter your monitors.</p></div>' +
+        '<div class="row dash-head-actions"><button class="btn ghost" id="refresh-btn" type="button">Refresh</button><button class="btn primary" id="add-monitor-btn" type="button">+ Add monitor</button></div></div>' +
+      '<div class="empty dash-empty" data-key="dash-items" role="alert"><h3>Could not sync monitors</h3><p>' + esc(message) + '</p><button class="btn primary" id="retry-btn" type="button">Retry</button></div>' +
+    '</div>';
+    morphHtml(root, html);
+    bind(document.getElementById('retry-btn'), 'click', () => loadDashboard());
+    bind(document.getElementById('refresh-btn'), 'click', () => loadDashboard());
+    bind(document.getElementById('add-monitor-btn'), 'click', () => showMonitorForm(null, '/monitors'));
+  }
+
   async function loadDashboard(routeSeq, options) {
     const seq = routeSeq == null ? state.routeSeq : routeSeq;
     const opts = options || {};
     const root = viewRoot();
     if (!root) return;
     let data;
-    try { data = await api('/api/monitors'); } catch (err) {
+    try { data = await api('/api/dashboard'); } catch (err) {
       if (seq !== state.routeSeq) return;
-      if (err.status === 401) { await boot(); return; }
-      if (opts.auto) return;
-      morphHtml(root, '<div class="empty"><h3>Could not load monitors</h3><p>' + esc(err.message) + '</p><button class="btn" id="retry-btn">Retry</button></div>');
-      bind(document.getElementById('retry-btn'), 'click', () => loadDashboard());
+      if (err && err.status === 401) { await boot(); return; }
+      if (opts.auto && hasPendingEdits(root)) return;
+      const message = err && err.message ? err.message : 'request failed';
+      dashSync.error = message;
+      if (dashSync.loaded) renderDashboardView(root);
+      else renderDashboardError(root, message);
       return;
     }
     if (seq !== state.routeSeq) return;
     if (opts.auto && hasPendingEdits(root)) return;
     document.title = 'Monitors — buptime';
-    state.monitors = withoutPending(data.monitors || [], state.pendingDeletes.monitors);
+    state.monitors = withoutPending(data && Array.isArray(data.monitors) ? data.monitors : [], state.pendingDeletes.monitors);
+    dashSync.error = '';
+    dashSync.lastOk = Math.floor(Date.now() / 1000);
+    dashSync.loaded = true;
     renderDashboardView(root);
     startPolling(() => loadDashboard(null, { auto: true }), 10000, 'dashboard');
   }
 
   function renderDashboardView(root) {
+    if (dashMenuState) closeDashMenu(false);
+    const prefs = loadDashPrefs();
     const monitors = state.monitors || [];
-    const up = monitors.filter((m) => m.last_status === 'up').length;
-    const down = monitors.filter((m) => m.last_status === 'down').length;
-    const pending = monitors.length - up - down;
-    const active = monitors.filter((m) => m.enabled).length;
-    let html =
-      '<div class="page-head"><div><h1>Monitors</h1><p class="subtitle">Live health of your services, jittered so probes never stampede.</p></div>' +
-      '<div class="row"><button class="btn ghost" id="refresh-btn" type="button">Refresh</button><button class="btn primary" id="add-monitor-btn" type="button">+ Add monitor</button></div></div>' +
-      '<div class="summary-strip">' +
-        '<div class="stat-tile glass"><div class="k">Total</div><div class="v">' + monitors.length + '</div></div>' +
-        '<div class="stat-tile glass"><div class="k">Up</div><div class="v" style="color:var(--ok)">' + up + '</div></div>' +
-        '<div class="stat-tile glass"><div class="k">Down</div><div class="v" style="color:var(--down)">' + down + '</div></div>' +
-        '<div class="stat-tile glass"><div class="k">Pending / disabled</div><div class="v">' + pending + ' <span class="muted small">(' + (monitors.length - active) + ' off)</span></div></div>' +
-      '</div>';
+    const now = Math.floor(Date.now() / 1000);
+    const counts = { all: monitors.length, down: 0, up: 0, pending: 0, stale: 0, paused: 0 };
+    const states = {};
+    for (const m of monitors) {
+      const st = dashMonitorState(m, now);
+      states[String(m.id)] = st;
+      if (Object.prototype.hasOwnProperty.call(counts, st.key)) counts[st.key] += 1;
+    }
+    const query = prefs.search.trim().toLowerCase();
+    let visible = monitors.filter((m) => {
+      const st = states[String(m.id)];
+      if (prefs.filter !== 'all' && st.key !== prefs.filter) return false;
+      if (query) {
+        const hay = [m.name, m.target, kindLabel(m.kind), monitorTarget(m), st.key, st.raw].join(' ').toLowerCase();
+        if (hay.indexOf(query) === -1) return false;
+      }
+      return true;
+    });
+    visible = sortDashMonitors(visible, prefs.sort, now);
+
+    const statDefs = [
+      ['all', 'Total', counts.all],
+      ['down', 'Down', counts.down],
+      ['up', 'Up', counts.up],
+      ['pending', 'Pending', counts.pending],
+      ['stale', 'Stale', counts.stale],
+      ['paused', 'Paused', counts.paused]
+    ];
+    let statsHtml = '<div class="summary-strip dash-stats" data-key="dash-stats" role="group" aria-label="Filter by status">';
+    for (const def of statDefs) {
+      const active = prefs.filter === def[0];
+      statsHtml += '<button type="button" class="stat-tile glass dash-stat dash-stat-' + def[0] + (active ? ' active' : '') + '" data-filter="' + def[0] + '" aria-pressed="' + (active ? 'true' : 'false') + '" title="Show ' + def[1].toLowerCase() + ' monitors">' +
+        '<span class="k">' + def[1] + '</span><span class="v">' + def[2] + '</span></button>';
+    }
+    statsHtml += '</div>';
+
+    const syncNote = dashSync.error
+      ? '<span class="sync-state bad" data-sync-state="failed">Sync failed</span>'
+      : (dashSync.lastOk ? '<span class="sync-state" data-sync-state="ok">Synced ' + esc(fmtRelative(dashSync.lastOk)) + '</span>' : '<span class="sync-state" data-sync-state="pending">Syncing…</span>');
+    const syncBanner = dashSync.error
+      ? '<div class="sync-banner" data-key="dash-sync" role="alert" data-sync-error><strong>Sync failed</strong><span class="grow">Showing last known data' + (dashSync.lastOk ? ' from ' + esc(fmtRelative(dashSync.lastOk)) : '') + ' · ' + esc(dashSync.error) + '</span><button type="button" class="btn sm ghost" id="sync-retry-btn">Retry sync</button></div>'
+      : '';
+    const totalLabel = monitors.length === 1 ? '1 monitor' : monitors.length + ' monitors';
+    const countText = monitors.length === 0 ? '0 monitors' : (visible.length === monitors.length ? totalLabel : 'Showing ' + visible.length + ' of ' + monitors.length);
+
+    let html = '<div class="dash" id="dash-root" data-key="dash-root" data-dash-view="' + attr(prefs.view) + '" data-dash-filter="' + attr(prefs.filter) + '">' +
+      '<div class="page-head dash-head" data-key="dash-head"><div><h1>Monitors</h1><p class="subtitle">Select a status to filter your monitors.</p></div>' +
+        '<div class="row dash-head-actions">' + syncNote + '<button class="btn ghost" id="refresh-btn" type="button">Refresh</button><button class="btn primary" id="add-monitor-btn" type="button">+ Add monitor</button></div></div>' +
+      syncBanner +
+      statsHtml;
+
     if (monitors.length === 0) {
-      html += '<div class="empty"><h3>No monitors yet</h3><p>Add your first HTTP(S), TCP, ICMP ping or DNS monitor to start collecting heartbeats.</p><button class="btn primary" id="empty-add-btn" type="button">+ Add monitor</button></div>';
+      html += '<div class="empty dash-empty" data-key="dash-items"><h3>No monitors yet</h3><p>Add your first HTTP(S), TCP, ICMP ping or DNS monitor to start collecting heartbeats.</p><button class="btn primary" id="empty-add-btn" type="button">+ Add monitor</button></div></div>';
+      morphHtml(root, html);
+      bind(document.getElementById('refresh-btn'), 'click', () => loadDashboard());
+      bind(document.getElementById('add-monitor-btn'), 'click', () => showMonitorForm(null, '/monitors'));
+      bind(document.getElementById('empty-add-btn'), 'click', () => showMonitorForm(null, '/monitors'));
+      bind(document.getElementById('sync-retry-btn'), 'click', () => loadDashboard());
+      return;
+    }
+
+    html += '<div class="dash-toolbar" data-key="dash-toolbar">' +
+      '<div class="dash-search-wrap">' +
+        '<input id="dash-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search name, target, type…" aria-label="Search monitors" value="' + attr(prefs.search) + '">' +
+        '<button type="button" class="dash-search-clear" id="dash-search-clear" aria-label="Clear search" title="Clear search"' + (prefs.search ? '' : ' hidden') + '>×</button>' +
+      '</div>' +
+      '<select id="dash-sort" aria-label="Sort monitors">' +
+        [['incident', 'Incident first'], ['name', 'Name A–Z'], ['latency', 'Slowest latency'], ['uptime24', 'Lowest 24h uptime'], ['next', 'Next check']].map((o) => '<option value="' + o[0] + '"' + (prefs.sort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
+      '</select>' +
+      '<div class="seg dash-view-seg" role="group" aria-label="View mode">' +
+        [['list', 'List'], ['cards', 'Cards'], ['wallboard', 'Wallboard']].map((v) => '<button type="button" data-view="' + v[0] + '" class="' + (prefs.view === v[0] ? 'active' : '') + '" aria-pressed="' + (prefs.view === v[0] ? 'true' : 'false') + '">' + v[1] + '</button>').join('') +
+      '</div>' +
+      '<span class="dash-count muted small" aria-live="polite">' + countText + '</span>' +
+    '</div>';
+
+    if (visible.length === 0) {
+      html += '<div class="empty dash-no-match" data-key="dash-items"><h3>No monitors match</h3><p>Try a different status filter or search term.</p><button class="btn" id="dash-clear-filters" type="button">Clear filters</button></div>';
     } else {
-      html += '<div class="monitor-grid">';
-      for (const m of monitors) {
-        const st = m.last_status || 'pending';
-        const s24 = (m.stats && m.stats['24h']) || { uptime_pct: 100, samples: 0 };
-        const s7 = (m.stats && m.stats['7d']) || { uptime_pct: 100, samples: 0 };
-        html +=
-          '<article class="monitor-card glass" data-key="monitor-' + attr(m.id) + '" data-monitor-card data-id="' + attr(m.id) + '" role="link" tabindex="0" aria-label="View details for ' + attr(m.name) + '">' +
-            '<div class="mon-head"><div><h3 class="mon-name">' + esc(m.name) + ' <span class="kind-badge">' + esc(kindLabel(m.kind)) + '</span></h3>' +
-              '<div class="mon-target">' + esc(monitorTarget(m)) + '</div></div>' +
-              statusPill(st) + '</div>' +
-            '<div class="mon-metrics">' +
-              '<div class="metric"><div class="k">Latency</div><div class="v">' + fmtMs(m.last_latency_ms) + '</div></div>' +
-              '<div class="metric"><div class="k">Uptime 24h</div><div class="v">' + fmtPct(s24.uptime_pct, s24.samples) + '</div></div>' +
-              '<div class="metric"><div class="k">Uptime 7d</div><div class="v">' + fmtPct(s7.uptime_pct, s7.samples) + '</div></div>' +
-            '</div>' +
-            '<div class="row" style="justify-content:space-between">' +
-              '<span class="muted small">Checked ' + esc(fmtRelative(m.last_checked_at)) + (m.enabled ? '' : ' · disabled') + '</span>' +
-              '<div class="mon-actions">' +
-                '<button class="btn sm ghost" data-action="edit" data-id="' + m.id + '">Edit</button>' +
-                '<button class="btn sm ghost" data-action="delete" data-id="' + m.id + '">Delete</button>' +
-              '</div>' +
-            '</div>' +
-          '</article>';
+      html += '<div class="monitor-grid dash-' + prefs.view + '" data-key="dash-items">';
+      for (const m of visible) {
+        html += dashCardHtml(m, states[String(m.id)], now);
       }
       html += '</div>';
     }
+    html += '</div>';
     morphHtml(root, html);
+
     bind(document.getElementById('refresh-btn'), 'click', () => loadDashboard());
     bind(document.getElementById('add-monitor-btn'), 'click', () => showMonitorForm(null, '/monitors'));
     bind(document.getElementById('empty-add-btn'), 'click', () => showMonitorForm(null, '/monitors'));
-    root.querySelectorAll('[data-action="edit"]').forEach((b) => bind(b, 'click', () => {
-      const m = state.monitors.find((x) => String(x.id) === b.dataset.id);
-      if (m) showMonitorForm(m, '/monitors');
+    bind(document.getElementById('sync-retry-btn'), 'click', () => loadDashboard());
+    root.querySelectorAll('.dash-stat[data-filter]').forEach((b) => bind(b, 'click', () => {
+      const next = b.dataset.filter;
+      if (next === 'all') dashPrefs.filter = 'all';
+      else dashPrefs.filter = dashPrefs.filter === next ? 'all' : next;
+      saveDashPrefs();
+      renderDashboardView(root);
     }));
-    root.querySelectorAll('[data-action="delete"]').forEach((b) => bind(b, 'click', () => deleteMonitor(Number(b.dataset.id))));
+    const searchEl = document.getElementById('dash-search');
+    if (searchEl) {
+      bind(searchEl, 'input', () => {
+        dashPrefs.search = searchEl.value.slice(0, 120);
+        saveDashPrefs();
+        renderDashboardView(root);
+      });
+    }
+    bind(document.getElementById('dash-search-clear'), 'click', () => {
+      dashPrefs.search = '';
+      saveDashPrefs();
+      renderDashboardView(root);
+      const nextSearch = document.getElementById('dash-search');
+      if (nextSearch) { try { nextSearch.focus(); } catch (_) {} }
+    });
+    bind(document.getElementById('dash-sort'), 'change', (e) => {
+      dashPrefs.sort = e.target.value;
+      saveDashPrefs();
+      renderDashboardView(root);
+    });
+    root.querySelectorAll('.dash-view-seg [data-view]').forEach((b) => bind(b, 'click', () => {
+      dashPrefs.view = b.dataset.view;
+      saveDashPrefs();
+      renderDashboardView(root);
+    }));
+    bind(document.getElementById('dash-clear-filters'), 'click', () => {
+      dashPrefs.filter = 'all';
+      dashPrefs.search = '';
+      saveDashPrefs();
+      renderDashboardView(root);
+    });
+    root.querySelectorAll('[data-action="view"]').forEach((b) => bind(b, 'click', (e) => {
+      e.preventDefault();
+      navigate('/monitors/' + b.dataset.id);
+    }));
+    root.querySelectorAll('[data-action="check"]').forEach((b) => bind(b, 'click', async (e) => {
+      e.preventDefault();
+      if (b.disabled) return;
+      b.disabled = true;
+      try { await probeNow(Number(b.dataset.id)); } finally { if (document.contains(b)) b.disabled = false; }
+    }));
+    root.querySelectorAll('.mon-actions [data-action="edit"]').forEach((b) => bind(b, 'click', (e) => {
+      e.preventDefault();
+      openDashboardEdit(Number(b.dataset.id));
+    }));
+    root.querySelectorAll('.mon-more-btn').forEach((b) => bind(b, 'click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = b.closest ? b.closest('[data-monitor-card]') : null;
+      if (!card) return;
+      if (dashMenuState && dashMenuState.trigger === b) { closeDashMenu(true); return; }
+      openDashMenu(card, b);
+    }));
     root.querySelectorAll('[data-monitor-card]').forEach((card) => {
       const openDetails = () => navigate('/monitors/' + card.dataset.id);
       bind(card, 'click', (e) => {
@@ -920,7 +1302,7 @@
   }
   function openMonitorForm(monitor, modalOpts) {
     const m = monitor || { name: '', kind: 'http', target: '', port: 0, interval_sec: 60, timeout_ms: 10000, retries: 0, enabled: true, method: 'GET', expected_status: 0, keyword: '', dns_type: 'A', dns_server: '', headers: [], notes: '', member_ids: [] };
-    const isEdit = !!monitor;
+    const isEdit = !!(monitor && monitor.id);
     const opts = modalOpts || {};
     const kinds = [
       ['http', 'HTTP'], ['https', 'HTTPS'], ['tcp', 'TCP port'], ['ping', 'ICMP ping'], ['dns', 'DNS query'], ['group', 'Group']
@@ -1753,9 +2135,18 @@
     }
     if (seq !== state.routeSeq) return;
     document.title = 'Settings — buptime';
+    const health = s.scheduler || {};
+    const age = Math.floor(Date.now() / 1000) - health.last_tick_at;
+    const ready = age >= 0 && age <= 20;
     morphHtml(root,
       '<div class="page-head"><div><h1>Settings</h1><p class="subtitle">Retention, authentication and maintenance.</p></div></div>' +
       '<section class="card glass">' +
+        '<h2 class="section-title">Scheduler ' + statusPill(ready ? 'up' : 'stale') + '</h2>' +
+        '<p>Last update ' + esc(fmtTime(health.last_tick_at)) + '</p>' +
+        (health.last_tick_at ? '<p class="muted">Probes in flight ' + esc(health.probes_in_flight) + ' / ' + esc(health.probe_capacity) +
+          ' · Notifications waiting ' + esc(health.outbox_pending) + ' · Delivering ' + esc(health.outbox_in_flight) +
+          ' · Failed permanently ' + esc(health.outbox_dead) + '</p>' : '') +
+      '</section><section class="card glass">' +
         '<h2 class="section-title">Heartbeat retention</h2>' +
         '<p class="muted small">Raw heartbeats older than this are pruned automatically by the scheduler and during maintenance. Default is 14 days.</p>' +
         '<form id="settings-form" class="row" style="align-items:flex-end">' +

@@ -48,7 +48,7 @@ async function apiCall(page, method, path, body) {
 
 (async () => {
   const stamp = Date.now().toString(36);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || undefined });
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 },
     isMobile: true,
@@ -87,12 +87,13 @@ async function apiCall(page, method, path, body) {
     await page.click('#add-monitor-btn');
     await page.waitForSelector('#monitor-form');
     assert(page.url().endsWith('/monitors/new'), 'add monitor should push /monitors/new');
+    await page.waitForFunction(() => document.querySelector('.modal').getAnimations().every(a => a.playState !== 'running'));
     const sheet = await page.evaluate(() => {
       const overlay = document.querySelector('.modal-overlay');
       const modal = document.querySelector('.modal');
       const dialog = modal;
       return {
-        align: getComputedStyle(overlay).alignItems,
+        bottomGap: Math.abs(overlay.getBoundingClientRect().bottom - modal.getBoundingClientRect().bottom),
         radius: getComputedStyle(modal).borderTopLeftRadius,
         bodyPosition: getComputedStyle(document.body).position,
         rootOverflow: getComputedStyle(document.documentElement).overflow,
@@ -100,7 +101,7 @@ async function apiCall(page, method, path, body) {
         modalOpen: document.documentElement.classList.contains('modal-open'),
       };
     });
-    assert(sheet.align === 'flex-end', 'mobile modal should be a bottom sheet');
+    assert(sheet.bottomGap < 2, 'mobile modal should be a bottom sheet');
     assert(sheet.bodyPosition === 'fixed' && sheet.rootOverflow === 'hidden' && sheet.modalOpen, 'modal should lock body scroll');
     assert(sheet.dialogRole === 'dialog', 'modal should expose dialog role');
 
@@ -197,12 +198,12 @@ async function apiCall(page, method, path, body) {
         const el = document.querySelector(sel);
         if (!el) return null;
         const cs = getComputedStyle(el);
-        return { userSelect: cs.userSelect, touchAction: cs.touchAction, minHeight: parseFloat(cs.minHeight) || 0 };
+        return { userSelect: cs.userSelect, touchAction: cs.touchAction, minHeight: el.getBoundingClientRect().height };
       };
       return {
         pill: pick('.pill'),
         badge: pick('.kind-badge'),
-        btn: pick('.btn'),
+        btn: pick('#md-edit'),
         monName: pick('.mon-name, h1'),
       };
     });
@@ -483,11 +484,11 @@ async function apiCall(page, method, path, body) {
     await page.waitForTimeout(300);
     const sw = await page.evaluate(async () => {
       const keys = await caches.keys();
-      const cache = await caches.open('buptime-shell-v7');
+      const cache = await caches.open('buptime-shell-v8');
       const paths = (await cache.keys()).map((r) => new URL(r.url).pathname);
       return { keys, paths, controller: !!navigator.serviceWorker.controller };
     });
-    assert(sw.keys.includes('buptime-shell-v7'), 'expected service worker cache v7');
+    assert(sw.keys.includes('buptime-shell-v8'), 'expected service worker cache v8');
     for (const path of ['/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icons/icon-maskable-512.png']) {
       assert(sw.paths.includes(path), 'shell cache missing ' + path);
     }

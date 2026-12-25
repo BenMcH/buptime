@@ -1,5 +1,5 @@
 /* buptime service worker: offline app shell only. API responses are never cached. */
-const CACHE = 'buptime-shell-v7';
+const CACHE = 'buptime-shell-v8';
 const SHELL = [
   '/',
   '/index.html',
