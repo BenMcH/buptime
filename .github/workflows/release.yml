@@ -171,12 +171,12 @@ jobs:
 
           ### Changes
 
-          - Compact, searchable dashboard with status filters, wallboards and incremental refresh.
-          - Persistent incident timeline, acknowledgements, scheduled alert silences and daily availability history.
-          - Range-aware latency charts, independent notification workers and scheduler readiness checks.
-          - Public status responses omit targets, ports, DNS configuration and unpublished group member IDs.
+          - Phone layouts separate latency and uptime values from actions. Mobile navigation, bulk actions, low effects and hourly history strips improve fleet management.
+          - Incident records include first failures, private notes, resolutions, public updates and delivery history.
+          - Schedule public maintenance, configure dependencies, escalate unacknowledged incidents, suppress repeat alerts and retry failed deliveries.
+          - Probe scheduling keeps a stable cadence, prioritizes manual checks and supports 1–64 workers.
 
-          Back up SQLite before upgrading. Startup migrates existing databases and backfills daily counts from retained hourly rollups.
+          Back up SQLite before upgrading. Startup migrates existing databases automatically. Upgrade the binary and UI together.
 
           ### Container image
 
