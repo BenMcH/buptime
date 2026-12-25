@@ -4,6 +4,7 @@ namespace buptime
 // groups and probes. A pending retry is not evidence of recovery.
 pub fn init_incidents() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
+CREATE TABLE IF NOT EXISTS alert_silences (monitor_id INTEGER PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE, start_at INTEGER NOT NULL, end_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS incidents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,

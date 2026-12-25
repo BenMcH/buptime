@@ -591,6 +591,7 @@ pub fn enqueue_monitor_alert_in_tx(
     latency_ms: f64,
     event_ts: i64,
 ) -> i64 needs { sql.Db } fails { sql.Error } {
+    if alerts_silenced(monitor_id, event_ts)? { return 0i64 }
     let channels: Vec<LinkedChannelRow> = list_linked_channels(monitor_id, event.clone())?
     let queued: i64 = 0i64
     for i in 0..channels.len() {

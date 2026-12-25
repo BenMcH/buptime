@@ -1,0 +1,23 @@
+namespace buptime
+
+@derive(sql.Row)
+struct Silence {
+    start_at: i64,
+    end_at: i64,
+}
+
+fn monitor_silence(id: i64) -> Option<Silence> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Silence>("SELECT start_at, end_at FROM alert_silences WHERE monitor_id=?", [sql.int(id)])?
+}
+
+fn alerts_silenced(id: i64, ts: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if monitor_silence(id)? is .Some(s) { ts >= s.start_at && ts < s.end_at } else { false }
+}
+
+fn save_silence(id: i64, start_at: i64, end_at: i64) needs { sql.Db } fails { sql.Error } {
+    if end_at == 0 {
+        let _ = sql.exec("DELETE FROM alert_silences WHERE monitor_id=?", [sql.int(id)])?
+    } else {
+        let _ = sql.exec("INSERT OR REPLACE INTO alert_silences(monitor_id,start_at,end_at) VALUES(?,?,?)", [sql.int(id),sql.int(start_at),sql.int(end_at)])?
+    }
+}

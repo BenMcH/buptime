@@ -1061,3 +1061,15 @@ test "incident survives retries, restart and pruning until confirmed recovery" {
         assert incidents.len() == 2u64
     }
 }
+test "scheduled silence suppresses new alerts only within the requested window" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let m = insert_monitor(test_monitor_input("Silent", "tcp", "localhost", Vec.new<i64>()), 1, 1)?
+        save_silence(m.id, 200, 300)?
+        assert !alerts_silenced(m.id, 199)?
+        assert alerts_silenced(m.id, 200)?
+        assert !alerts_silenced(m.id, 300)?
+        save_silence(m.id, 0, 0)?
+        assert !alerts_silenced(m.id, 250)?
+    }
+}

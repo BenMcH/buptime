@@ -1683,10 +1683,12 @@
         '</div>' +
         '<div class="row">' +
           (!m.enabled || m.kind === 'group' ? '' : '<button class="btn ghost" id="md-check">Check now</button>') +
+          '<button class="btn" id="md-silence">' + (detail.silence_end ? 'Cancel silence' : 'Silence alerts') + '</button>' +
           '<button class="btn" id="md-edit">Edit</button>' +
           '<button class="btn danger" id="md-delete">Delete</button>' +
         '</div>' +
       '</div>' +
+      (detail.silence_end ? '<p class="muted">Alerts silenced from ' + esc(fmtTime(detail.silence_start)) + ' until ' + esc(fmtTime(detail.silence_end)) + '</p>' : '') +
       groupHtml +
       ((detail.incidents || []).length ? '<section class="card glass"><h2 class="section-title">Incidents</h2>' +
         detail.incidents.slice(0, 5).map(i => '<div class="incident-row ' + (i.end ? 'resolved' : 'ongoing') + '">' +
@@ -1744,6 +1746,29 @@
         if (seq === state.routeSeq) await loadMonitorDetail(id, { routeSeq: seq, auto: true });
       } catch (err) { toast(err.message, true); }
     }));
+    bind(document.getElementById('md-silence'), 'click', async () => {
+      async function saveWindow(body) {
+        try {
+          await api(url + '/silence', { method: 'POST', body });
+          if (seq !== state.routeSeq) return;
+          if (body.end && state.modal) dismissModal();
+          else await loadMonitorDetail(id, { routeSeq: seq });
+          toast(body.end ? 'Alert silence saved' : 'Alerts resumed');
+        } catch (err) { toast(err.message, true); }
+      }
+      if (detail.silence_end) return saveWindow({ end: 0 });
+      const panel = openModal('Silence alerts', '<form id="silence-form">' +
+        '<p>Checks and incident recording continue. Only new alerts for this monitor are muted. Existing deliveries and parent groups are unaffected.</p>' +
+        '<div class="field"><label for="silence-start">Start in local time (blank for now)</label><input id="silence-start" type="datetime-local"></div>' +
+        '<div class="field"><label for="silence-duration">Duration</label><select id="silence-duration"><option value="900">15 minutes</option><option selected value="3600">1 hour</option><option value="14400">4 hours</option><option value="86400">24 hours</option></select></div>' +
+        '<div class="modal-actions"><button class="btn primary" type="submit">Silence alerts</button></div></form>', { fallback: location.pathname + location.search });
+      bind(panel.querySelector('form'), 'submit', e => {
+        e.preventDefault();
+        const value = panel.querySelector('#silence-start').value;
+        const start = Math.floor((value ? new Date(value).getTime() : Date.now()) / 1000);
+        saveWindow({ start, end: start + Number(panel.querySelector('select').value) });
+      });
+    });
     const checkBtn = document.getElementById('md-check');
     bind(checkBtn, 'click', () => probeNow(id));
     bind(document.getElementById('md-edit'), 'click', () => editFromDetail(m, seq));

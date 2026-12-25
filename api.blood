@@ -883,6 +883,11 @@ priv fn handle_monitor_detail(id: i64, date: [u8], close: bool, mut tx: std.byte
     w.key("stats")
     write_stats_bundle_nested(mut w, bundle)
     try { write_incidents(mut w, 0i64, id)? } catch { _ => { respond_error(mut tx, 500u16, "incident history unavailable", date, close, mode); return } }
+    let silence: Option<Silence> = try { monitor_silence(id)? } catch { _ => .None }
+    if silence is .Some(window) && window.end_at > now {
+        w.field_i64("silence_start", window.start_at)
+        w.field_i64("silence_end", window.end_at)
+    }
     w.key("notifications")
     try { w.raw(links)? } catch { _ => { w.begin_array(); w.end_array() } }
     w.end_object()
@@ -1684,6 +1689,22 @@ priv layer Api(ui_dir: str, retention_default: i64, env_pw: Option<str>): http.C
                 } else if tail == "notifications" {
                     if method is .Get || method is .Head { handle_monitor_notifications_get(id, date, close, mut tx, mode); return }
                     if method is .Put || method is .Patch || method is .Post { handle_monitor_notifications_put(id, rx, req, date, close, mut tx, mode); return }
+                } else if tail == "silence" && method is .Post {
+                    let doc = try { json_doc(body_text(rx, req))? } catch { err => { respond_error(mut tx, err.status, err.message, date, close, mode); return } }
+                    let now = now_sec()
+                    let start_at = j_i64(doc.root(), "start") ?? now
+                    let end_at = j_i64(doc.root(), "end") ?? -1i64
+                    if end_at != 0 && (start_at < now - 60 || end_at <= start_at || end_at <= now || end_at > now + 365 * 86400) {
+                        respond_error(mut tx, 400u16, "Choose a future end within one year", date, close, mode)
+                        return
+                    }
+                    if (try { get_monitor(id)? } catch { _ => .None }) is .None {
+                        respond_error(mut tx, 404u16, "monitor not found", date, close, mode)
+                        return
+                    }
+                    try { save_silence(id, start_at, end_at)? } catch { _ => { respond_error(mut tx, 500u16, "storage error", date, close, mode); return } }
+                    respond_json(mut tx, 200u16, "{}", "", date, close, mode)
+                    return
                 } else if tail == "check" && method is .Post {
                     handle_monitor_check_now(id, date, close, mut tx, mode)
                     return
