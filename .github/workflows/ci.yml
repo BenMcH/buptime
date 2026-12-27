@@ -64,16 +64,16 @@ jobs:
         env:
           BLOOD_CPU: generic
         run: |
-          blood check
+          blood check --frozen
           python3 .github/scripts/test-local.py
-          blood lint
+          blood lint --frozen
 
       - name: Build release binary
         env:
           BLOOD_CPU: generic
         run: |
           mkdir -p dist
-          blood build --release --opt z --lto full -o dist/buptime-linux-x86_64
+          blood build --frozen --release --opt z --lto full -o dist/buptime-linux-x86_64
           ./dist/buptime-linux-x86_64 --version
           ls -lh dist/buptime-linux-x86_64
 

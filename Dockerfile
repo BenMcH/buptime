@@ -60,9 +60,9 @@ COPY --from=ui-builder /ui-src/ui ./ui
 
 # Unit tests run in the CI test job on the runner's system resolver; inside a
 # bare Docker build we still typecheck, lint, and build the optimized binary.
-RUN blood check \
- && blood lint \
- && blood build --release --opt z --lto full -o /out/buptime
+RUN blood check --frozen \
+ && blood lint --frozen \
+ && blood build --frozen --release --opt z --lto full -o /out/buptime
 
 # Assemble the scratch rootfs: glibc, libm, NSS DNS/files modules, CA bundle,
 # nsswitch.conf, binary, entrypoint, static UI, and writable /data.

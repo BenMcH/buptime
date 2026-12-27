@@ -2,6 +2,7 @@
 import os
 import socket
 import subprocess
+import sys
 import threading
 
 
@@ -28,4 +29,4 @@ if __name__ == "__main__":
         fixture.bind(("127.0.0.1", 0))
         threading.Thread(target=serve, args=(fixture,), daemon=True).start()
         os.environ["BUPTIME_TEST_DNS"] = "127.0.0.1:%d" % fixture.getsockname()[1]
-        raise SystemExit(subprocess.call(["blood", "test"]))
+        raise SystemExit(subprocess.call(["blood", "test", "--frozen", *sys.argv[1:]]))
