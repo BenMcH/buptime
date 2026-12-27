@@ -228,12 +228,12 @@ pub fn apply_probe_completion(comp: view ProbeCompletion) -> ProbeApplyResult ne
 
 /// Background worker: owns only network probing, never the shared SQLite connection.
 priv fn probe_worker(
+    public_only: bool,
     jobs: std.sync.Channel<ProbeJob>,
     done: std.sync.Channel<ProbeCompletion>,
     wake: std.sync.Channel<u8>,
  ) -> () needs {
     http.Client,
-    std.sys.Env,
     std.sys.Clock,
     std.sys.Net,
     std.sys.Dns,
@@ -253,7 +253,7 @@ priv fn probe_worker(
             .Some(j) => j,
             .None => break,
         }
-        let res: ProbeResult = probe_monitor(job.monitor)
+        let res: ProbeResult = probe_monitor(job.monitor, public_only)
         let finished: i64 = now_sec()
         let comp: ProbeCompletion = ProbeCompletion {
             monitor_id: job.monitor.id,
@@ -669,10 +669,9 @@ priv fn scheduler_loop(
     }
 }
 
-pub fn run_scheduler(db_path: str, retention_default: i64, capacity: u64) -> () needs {
+pub fn run_scheduler(db_path: str, retention_default: i64, capacity: u64, public_only: bool) -> () needs {
     std.sys.Stdio,
     std.sys.Fs,
-    std.sys.Env,
     std.sys.Clock,
     std.sys.Net,
     std.sys.Dns,
@@ -695,7 +694,7 @@ pub fn run_scheduler(db_path: str, retention_default: i64, capacity: u64) -> () 
         let wi: u64 = 0u64
         while wi < capacity {
             let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
-                probe_worker(probe_jobs, probe_done, wake)
+                probe_worker(public_only, probe_jobs, probe_done, wake)
             }
             workers.push_linear(move worker)
             wi += 1u64

@@ -175,7 +175,7 @@ jobs:
           - When enabled, DNS monitors need a public resolver. Internal webhooks and monitors will fail until you disable the setting or change their targets.
           - Pinned Blood 0.0.25 and enabled frozen builds after dependency fetch.
 
-          Create a standalone backup with `buptime backup` before upgrading (safe while running). 0.7.0 has no database schema changes; earlier upgrades apply automatically. Upgrade the binary and UI together. Backups contain raw secrets and must be protected.
+          Create a standalone backup with `buptime backup` before upgrading (safe while running). 0.7.1 has no database schema changes; earlier upgrades apply automatically. Upgrade the binary and UI together. Backups contain raw secrets and must be protected.
 
           ### Container image
 

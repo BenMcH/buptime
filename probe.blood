@@ -41,7 +41,7 @@ pub fn safe_client_error(err: http.ClientError) -> str {
 /// HTTP(S) probe entry point. The HTTP exchange keeps its existing semantics and
 /// reported latency; HTTPS targets additionally collect the leaf certificate expiry
 /// over a separate verified TLS handshake bounded by the monitor timeout.
-pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+priv fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     probe_http_with_policy(m, public_only_enabled())
 }
 
@@ -221,7 +221,7 @@ priv fn parse_ip_socket(host: str, port: u16) -> Option<std.sys.SocketAddr> {
     }
 }
 
-pub fn probe_tcp(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+priv fn probe_tcp(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     probe_tcp_with_policy(m, public_only_enabled())
 }
 
@@ -338,7 +338,7 @@ priv fn ping_program() -> str needs { std.sys.Fs } {
     "ping".clone()
 }
 
-pub fn probe_ping(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Dns, std.sys.Net, std.os.Libc } {
+priv fn probe_ping(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Dns, std.sys.Net, std.os.Libc } {
     probe_ping_with_policy(m, public_only_enabled())
 }
 
@@ -798,7 +798,7 @@ priv fn read_resolver_from_system() -> Option<str> needs { std.sys.Fs } {
     resolv_conf_nameserver(txt)
 }
 
-pub fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, std.os.Libc } {
+priv fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, std.os.Libc } {
     probe_dns_with_policy(m, public_only_enabled())
 }
 
@@ -892,15 +892,15 @@ pub fn probe_dns_with_policy(m: view MonitorRow, public_only: bool) -> ProbeResu
     ProbeResult { ok: true, latency_ms: latency, status_code: 0, message: "" }
 }
 
-pub fn probe_monitor(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn probe_monitor(m: view MonitorRow, public_only: bool) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if is_http_kind(m.kind) {
-        probe_http(m)
+        probe_http_with_policy(m, public_only)
     } else if m.kind == "tcp" {
-        probe_tcp(m)
+        probe_tcp_with_policy(m, public_only)
     } else if m.kind == "ping" {
-        probe_ping(m)
+        probe_ping_with_policy(m, public_only)
     } else if m.kind == "dns" {
-        probe_dns(m)
+        probe_dns_with_policy(m, public_only)
     } else {
         ProbeResult { ok: false, latency_ms: 0.0, status_code: 0, message: "unsupported monitor type" }
     }
