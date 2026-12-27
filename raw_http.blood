@@ -12,15 +12,6 @@ priv fn raw_fail(msg: str) -> RawHttpResponse {
     RawHttpResponse { ok: false, status_code: 0i64, body: Vec.new<u8>(), message: msg.clone() }
 }
 
-priv fn strip_brackets(host: str) -> str {
-    let bs: [u8] = host
-    if bs.len() > 2u64 && bs[0] == 91u8 && bs[bs.len() - 1u64] == 93u8 {
-        host[1..bs.len() - 1u64].clone()
-    } else {
-        host.clone()
-    }
-}
-
 priv fn wait_borrowed(bfd: std.os.BorrowedFd, events: i16, deadline_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
     let now: u64 = std.sys.Clock.now()
     if now >= deadline_ns { return false }
@@ -34,35 +25,6 @@ priv fn wait_borrowed(bfd: std.os.BorrowedFd, events: i16, deadline_ns: u64) -> 
         _ => return false,
     }
     n > 0i32
-}
-
-priv fn resolve_target_addrs(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Dns } {
-    let clean: str = strip_brackets(host)
-    let direct: Option<std.sys.SocketAddr> = try {
-        .Some(std.sys.SocketAddr.parse_ip(clean.clone(), port)?)
-    } catch {
-        _ => .None,
-    }
-    if direct is .Some(addr) {
-        let one: Vec<std.sys.SocketAddr> = Vec.new()
-        one.push(addr)
-        return .Some(one)
-    }
-    let resolved: Vec<str> = try {
-        std.sys.Dns.resolve(clean.clone())?
-    } catch {
-        _ => return .None,
-    }
-    let out: Vec<std.sys.SocketAddr> = Vec.new()
-    for a in resolved {
-        let parsed: Option<std.sys.SocketAddr> = try {
-            .Some(std.sys.SocketAddr.parse_ip(a.clone(), port)?)
-        } catch {
-            _ => .None,
-        }
-        if parsed is .Some(addr) { out.push(addr) }
-    }
-    if out.len() == 0u64 { .None } else { .Some(out) }
 }
 
 priv fn connect_target(addrs: Vec<std.sys.SocketAddr>, deadline_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
@@ -333,6 +295,18 @@ pub fn raw_http_probe(
     headers: Vec<RequestHeader>,
     method: str,
     timeout_ms: i64,
+) -> RawHttpResponse needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    raw_http_probe_with_policy(url, host_override, headers, method, timeout_ms, public_only_enabled())
+}
+
+/// Raw HTTP probe with an explicit resolved-address policy (public-only when `public_only`).
+pub fn raw_http_probe_with_policy(
+    url: str,
+    host_override: str,
+    headers: Vec<RequestHeader>,
+    method: str,
+    timeout_ms: i64,
+    public_only: bool,
 ) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     if !valid_host_header_value(host_override.clone()) {
         return raw_fail("invalid Host header")
@@ -367,8 +341,11 @@ pub fn raw_http_probe(
     let request_head: str = build_custom_request(method.clone(), target, host_override, headers)
     let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(request_head.len)
     tx.push_str(request_head)
-    let addrs_opt: Option<Vec<std.sys.SocketAddr>> = resolve_target_addrs(host.clone(), port)
-    let .Some(addrs) = addrs_opt else { return raw_fail("DNS lookup failed") }
+    let addrs: Vec<std.sys.SocketAddr> = match resolve_host_addrs(host.clone(), port, public_only) {
+        HostAddrs.Ok { addrs, literals: _ } => addrs,
+        HostAddrs.Blocked {} => return raw_fail(PUBLIC_ONLY_ERROR),
+        _ => return raw_fail("DNS lookup failed"),
+    }
     let fd_opt: Option<std.os.Fd> = connect_target(addrs, deadline_ns)
     let .Some(fd) = fd_opt else { return raw_fail("connection failed") }
     let nonblock_ok: bool = try {

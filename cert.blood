@@ -173,44 +173,6 @@ priv fn cert_wait(bfd: std.os.BorrowedFd, events: i16, deadline_ns: u64) -> bool
     n > 0i32
 }
 
-priv fn cert_strip_brackets(host: str) -> str {
-    let bs: [u8] = host
-    if bs.len() > 2u64 && bs[0] == 91u8 && bs[bs.len() - 1u64] == 93u8 {
-        host[1..bs.len() - 1u64].clone()
-    } else {
-        host.clone()
-    }
-}
-
-priv fn cert_resolve_addrs(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Dns } {
-    let clean: str = cert_strip_brackets(host)
-    let direct: Option<std.sys.SocketAddr> = try {
-        .Some(std.sys.SocketAddr.parse_ip(clean.clone(), port)?)
-    } catch {
-        _ => .None,
-    }
-    if direct is .Some(addr) {
-        let one: Vec<std.sys.SocketAddr> = Vec.new()
-        one.push(addr)
-        return .Some(one)
-    }
-    let resolved: Vec<str> = try {
-        std.sys.Dns.resolve(clean.clone())?
-    } catch {
-        _ => return .None,
-    }
-    let out: Vec<std.sys.SocketAddr> = Vec.new()
-    for a in resolved {
-        let parsed: Option<std.sys.SocketAddr> = try {
-            .Some(std.sys.SocketAddr.parse_ip(a.clone(), port)?)
-        } catch {
-            _ => .None,
-        }
-        if parsed is .Some(addr) { out.push(addr) }
-    }
-    if out.len() == 0u64 { .None } else { .Some(out) }
-}
-
 priv fn cert_connect(addrs: [std.sys.SocketAddr], deadline_ns: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
     for addr in addrs {
         let now: u64 = std.sys.Clock.now()
@@ -358,6 +320,24 @@ priv fn cert_handshake_once(
 /// endpoint still reports its real expiry timestamp. Returns 0 on unreachable,
 /// invalid or otherwise unretrievable endpoints.
 pub fn fetch_tls_cert_not_after(url: str, timeout_ms: i64, hint_not_after: i64) -> i64 needs {
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.os.Libc,
+} {
+    fetch_tls_cert_not_after_with_policy(url, timeout_ms, hint_not_after, public_only_enabled())
+}
+
+/// Verified certificate-expiry handshake with an explicit resolved-address policy.
+pub fn fetch_tls_cert_not_after_with_policy(
+    url: str,
+    timeout_ms: i64,
+    hint_not_after: i64,
+    public_only: bool,
+) -> i64 needs {
     std.sys.Clock,
     std.sys.Net,
     std.sys.Dns,
@@ -373,8 +353,10 @@ pub fn fetch_tls_cert_not_after(url: str, timeout_ms: i64, hint_not_after: i64) 
     let ms: i64 = if timeout_ms > 0i64 { timeout_ms } else { 10_000i64 }
     let now_u: u64 = std.sys.Clock.now()
     let deadline_ns: u64 = now_u + ms.to_u64() * 1_000_000u64
-    let addrs_opt: Option<Vec<std.sys.SocketAddr>> = cert_resolve_addrs(host.clone(), port)
-    let .Some(addrs) = addrs_opt else { return 0i64 }
+    let addrs: Vec<std.sys.SocketAddr> = match resolve_host_addrs(host.clone(), port, public_only) {
+        HostAddrs.Ok { addrs, literals: _ } => addrs,
+        _ => return 0i64,
+    }
     let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch { _ => return 0i64 }
     let server_name: tls.ServerName = try { tls.ServerName.parse(host.clone())? } catch { _ => return 0i64 }
     let cfg: tls.ClientConfig = tls.ClientConfig {

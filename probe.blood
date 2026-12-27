@@ -26,6 +26,7 @@ pub fn safe_client_error(err: http.ClientError) -> str {
             },
             http.RequestError.InvalidUrl { .. } => "invalid URL",
             http.RequestError.InvalidHeader { .. } => "invalid request header",
+            http.RequestError.PrivateAddress { .. } => PUBLIC_ONLY_ERROR.clone(),
             http.RequestError.Insecure => "cleartext HTTP is not allowed",
             http.RequestError.TooManyRedirects { .. } => "too many redirects",
             http.RequestError.Transport { .. } => "transport error",
@@ -40,16 +41,40 @@ pub fn safe_client_error(err: http.ClientError) -> str {
 /// HTTP(S) probe entry point. The HTTP exchange keeps its existing semantics and
 /// reported latency; HTTPS targets additionally collect the leaf certificate expiry
 /// over a separate verified TLS handshake bounded by the monitor timeout.
-pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
-    let res: ProbeResult = probe_http_core(m)
+pub fn probe_http(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    probe_http_with_policy(m, public_only_enabled())
+}
+
+priv fn probe_http_target_public(url: str) -> bool needs { std.sys.Dns } {
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }
+    let .Some(u) = parsed else { return false }
+    if u.host.len() == 0u64 || u.userinfo.len() > 0u64 { return false }
+    let port: u16 = if u.port is .Some(p) { p } else if u.scheme == "https" { 443u16 } else { 80u16 }
+    match resolve_host_addrs(u.host.clone(), port, true) {
+        HostAddrs.Ok { addrs: _, literals: _ } => true,
+        _ => false,
+    }
+}
+
+/// HTTP(S) probe with an explicit public-only resolved-address policy.
+pub fn probe_http_with_policy(m: view MonitorRow, public_only: bool) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+    if public_only && !probe_http_target_public(m.target.clone()) {
+        return ProbeResult {
+            ok: false,
+            latency_ms: 0.0,
+            status_code: 0,
+            message: PUBLIC_ONLY_ERROR.clone(),
+        }
+    }
+    let res: ProbeResult = probe_http_core(m, public_only)
     if target_is_https(m.target.clone()) {
         let timeout_i: i64 = if m.timeout_ms > 0i64 { m.timeout_ms } else { 10_000i64 }
-        res.cert_not_after = fetch_tls_cert_not_after(m.target.clone(), timeout_i, m.cert_not_after)
+        res.cert_not_after = fetch_tls_cert_not_after_with_policy(m.target.clone(), timeout_i, m.cert_not_after, public_only)
     }
     res
 }
 
-priv fn probe_http_core(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+priv fn probe_http_core(m: view MonitorRow, public_only: bool) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
     let start: i64 = std.time.wall_ns()
     let timeout_i: i64 = if m.timeout_ms > 0 { m.timeout_ms } else { 10_000 }
     let timeout_ms: u64 = timeout_i.to_u64()
@@ -70,7 +95,7 @@ priv fn probe_http_core(m: view MonitorRow) -> ProbeResult needs { http.Client, 
         }
     }
     if host_override is .Some(host) {
-        let raw: RawHttpResponse = raw_http_probe(m.target.clone(), host, headers, m.method.clone(), timeout_i)
+        let raw: RawHttpResponse = raw_http_probe_with_policy(m.target.clone(), host, headers, m.method.clone(), timeout_i, public_only)
         let raw_latency: f64 = elapsed_ms(start)
         if !raw.ok {
             return ProbeResult {
@@ -196,26 +221,27 @@ priv fn parse_ip_socket(host: str, port: u16) -> Option<std.sys.SocketAddr> {
     }
 }
 
-pub fn probe_tcp(m: view MonitorRow) -> ProbeResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+pub fn probe_tcp(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    probe_tcp_with_policy(m, public_only_enabled())
+}
+
+/// TCP probe with an explicit public-only resolved-address policy.
+pub fn probe_tcp_with_policy(m: view MonitorRow, public_only: bool) -> ProbeResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let start: i64 = std.time.wall_ns()
     let port_i: i64 = if m.port > 0 { m.port } else { 0 }
     if port_i < 1 || port_i > 65535 {
         return ProbeResult { ok: false, latency_ms: 0.0, status_code: 0, message: "invalid TCP port" }
     }
     let port: u16 = port_i.to_u16()
-    let addr_opt: Option<std.sys.SocketAddr> = if parse_ip_socket(m.target, port) is .Some(a) {
+    let addr_opt: Option<std.sys.SocketAddr> = if !public_only && parse_ip_socket(m.target, port) is .Some(a) {
         .Some(a)
     } else {
-        let resolved: Vec<str> = try {
-            std.sys.Dns.resolve(m.target)?
-        } catch {
-            _ => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "DNS lookup failed" },
+        match resolve_host_addrs(m.target.clone(), port, public_only) {
+            HostAddrs.Ok { addrs, literals: _ } => addrs.get_cloned(0),
+            HostAddrs.Blocked {} => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: PUBLIC_ONLY_ERROR.clone() },
+            HostAddrs.Empty {} => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "DNS lookup returned no addresses" },
+            HostAddrs.Failed {} => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "DNS lookup failed" },
         }
-        if resolved.len() == 0 {
-            return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "DNS lookup returned no addresses" }
-        }
-        let first: str = resolved.get_cloned(0) ?? ""
-        parse_ip_socket(first, port)
     }
     let .Some(addr) = addr_opt else {
         return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve target address" }
@@ -312,14 +338,44 @@ priv fn ping_program() -> str needs { std.sys.Fs } {
     "ping".clone()
 }
 
-pub fn probe_ping(m: view MonitorRow) -> ProbeResult needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Dns, std.sys.Net, std.os.Libc } {
+pub fn probe_ping(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Dns, std.sys.Net, std.os.Libc } {
+    probe_ping_with_policy(m, public_only_enabled())
+}
+
+/// Ping probe with an explicit public-only resolved-address policy. In public-only mode the
+/// validated address literal is used for both native ICMP and the ping(8) fallback so the
+/// fallback cannot re-resolve a non-public or rebinding target.
+pub fn probe_ping_with_policy(m: view MonitorRow, public_only: bool) -> ProbeResult needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Dns, std.sys.Net, std.os.Libc } {
     let start: i64 = std.time.wall_ns()
     let target: str = m.target.trim().clone()
     if target.len() == 0 || target.len() > 253 || target.starts_with("-") || target.contains(" ") || target.contains("/") {
         return ProbeResult { ok: false, latency_ms: 0.0, status_code: 0, message: "invalid ping target" }
     }
+    let effective_target: str = if public_only {
+        match resolve_host_addrs(target.clone(), 0u16, true) {
+            HostAddrs.Ok { addrs: _, literals } => {
+                if literals.len() == 0u64 {
+                    return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve target" }
+                }
+                let chosen_idx: u64 = 0u64
+                let seen_v4: bool = false
+                for i in 0..literals.len() {
+                    let lit: str = literals.get_cloned(i) ?? ""
+                    if !seen_v4 && !lit.contains(":") {
+                        chosen_idx = i
+                        seen_v4 = true
+                    }
+                }
+                literals.get_cloned(chosen_idx) ?? ""
+            },
+            HostAddrs.Blocked {} => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: PUBLIC_ONLY_ERROR.clone() },
+            _ => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve target" },
+        }
+    } else {
+        target.clone()
+    }
     let timeout_ms_early: i64 = if m.timeout_ms > 0 { m.timeout_ms } else { 10_000 }
-    if try_probe_ping_native(m, start, timeout_ms_early) is .Some(native_res) {
+    if try_probe_ping_native(m, start, timeout_ms_early, effective_target.clone()) is .Some(native_res) {
         return native_res
     }
     let timeout_ms: i64 = if m.timeout_ms > 0 { m.timeout_ms } else { 10_000 }
@@ -332,7 +388,7 @@ pub fn probe_ping(m: view MonitorRow) -> ProbeResult needs { std.sys.Clock, std.
     std.sys.arg(mut cmd, "${secs}")
     std.sys.arg(mut cmd, "-w")
     std.sys.arg(mut cmd, "${secs}")
-    std.sys.arg(mut cmd, target.clone())
+    std.sys.arg(mut cmd, effective_target.clone())
     let budget_ms: i64 = if timeout_ms > 59000 { 60000 } else { timeout_ms + 1000 }
     std.sys.timeout(mut cmd, budget_ms.to_u64() * 1_000_000u64)
     let out_opt: Option<std.sys.Output> = try {
@@ -408,8 +464,7 @@ pub fn icmp_parse_reply(packet: [u8], id: u16, seq: u16) -> bool {
     rid == id && rseq == seq
 }
 
-priv fn try_probe_ping_native(m: view MonitorRow, start: i64, timeout_ms: i64) -> Option<ProbeResult> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.os.Libc } {
-    let target: str = m.target.trim().clone()
+priv fn try_probe_ping_native(m: view MonitorRow, start: i64, timeout_ms: i64, target: str) -> Option<ProbeResult> needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.os.Libc } {
     let addr_opt: Option<std.sys.SocketAddr> = try {
         .Some(std.sys.SocketAddr.parse_ip(target.clone(), 0u16)?)
     } catch {
@@ -743,18 +798,12 @@ priv fn read_resolver_from_system() -> Option<str> needs { std.sys.Fs } {
     resolv_conf_nameserver(txt)
 }
 
-priv fn resolve_dns_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
-    let direct: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host.clone(), port)?) } catch { _ => .None }
-    if direct is .Some(a) { return .Some(a) }
-    let addrs: Vec<str> = try { std.sys.Dns.resolve(host.clone())? } catch { _ => return .None }
-    for addr in addrs {
-        let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(addr.clone(), port)?) } catch { _ => .None }
-        if parsed is .Some(a) { return .Some(a) }
-    }
-    .None
+pub fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, std.os.Libc } {
+    probe_dns_with_policy(m, public_only_enabled())
 }
 
-pub fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, std.os.Libc } {
+/// DNS probe with an explicit public-only resolver address policy.
+pub fn probe_dns_with_policy(m: view MonitorRow, public_only: bool) -> ProbeResult needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Fs, std.os.Libc } {
     let start: i64 = std.time.wall_ns()
     let qtype_opt: Option<u16> = dns_type_code(m.dns_type.clone())
     let .Some(qtype) = qtype_opt else {
@@ -783,9 +832,13 @@ pub fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Clock, std.s
         return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "invalid DNS server" }
     }
     let (host, port) = pair
-    let addr_opt: Option<std.sys.SocketAddr> = resolve_dns_addr(host, port)
-    let .Some(addr) = addr_opt else {
-        return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve DNS server" }
+    let addr: std.sys.SocketAddr = match resolve_host_addrs(host, port, public_only) {
+        HostAddrs.Ok { addrs, literals: _ } => match addrs.get_cloned(0) {
+            .Some(a) => a,
+            .None => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve DNS server" },
+        },
+        HostAddrs.Blocked {} => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: PUBLIC_ONLY_ERROR.clone() },
+        _ => return ProbeResult { ok: false, latency_ms: elapsed_ms(start), status_code: 0, message: "could not resolve DNS server" },
     }
     let fd: std.os.Fd = try {
         std.sys.dial_udp(addr)?
@@ -839,7 +892,7 @@ pub fn probe_dns(m: view MonitorRow) -> ProbeResult needs { std.sys.Clock, std.s
     ProbeResult { ok: true, latency_ms: latency, status_code: 0, message: "" }
 }
 
-pub fn probe_monitor(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn probe_monitor(m: view MonitorRow) -> ProbeResult needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.os.Libc } {
     if is_http_kind(m.kind) {
         probe_http(m)
     } else if m.kind == "tcp" {

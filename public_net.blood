@@ -1,0 +1,137 @@
+namespace buptime
+
+/// Environment variable selecting opt-in public-only outbound networking.
+pub const PUBLIC_ONLY_ENV: str = "BUPTIME_PUBLIC_ONLY"
+
+/// Safe probe/delivery error for targets that resolve to non-public addresses.
+pub const PUBLIC_ONLY_ERROR: str = "target address is not public"
+
+/// Result of resolving an outbound target under the public-only policy.
+pub enum HostAddrs {
+    Ok { addrs: Vec<std.sys.SocketAddr>, literals: Vec<str> },
+    Blocked {},
+    Empty {},
+    Failed {},
+}
+
+/// Parse the opt-in public-only switch. Unset/empty and explicit false values keep the
+/// permissive default; any other configured value enables public-only mode (fail closed).
+pub fn parse_public_only(raw: Option<str>) -> bool {
+    let .Some(value) = raw else { return false }
+    let t: str = std.text.lower(value.trim().clone())
+    if t.len() == 0u64 || t == "0" || t == "false" || t == "no" || t == "off" {
+        return false
+    }
+    true
+}
+
+/// Whether public-only outbound networking is enabled for this process.
+pub fn public_only_enabled() -> bool needs { std.sys.Env } {
+    parse_public_only(std.sys.Env.var(PUBLIC_ONLY_ENV))
+}
+
+/// HTTP client transport policy. Defaults preserve private/local HTTP targets; public-only
+/// opts into the HTTP client's resolved-address SSRF checks while keeping cleartext HTTP.
+pub fn client_fetch_config(public_only: bool) -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: !public_only,
+    }
+}
+
+pub fn strip_host_brackets(host: str) -> str {
+    let bs: [u8] = host
+    if bs.len() > 2u64 && bs[0] == 91u8 && bs[bs.len() - 1u64] == 93u8 {
+        host[1..bs.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+}
+
+/// Whether `addr` is a canonical IP literal that is globally routable (not RFC 6890 private,
+/// loopback, link-local, CGNAT, documentation, multicast or reserved). Malformed input and
+/// IPv6 zone ids are rejected.
+pub fn is_public_ip_literal(addr: str) -> bool {
+    if addr.len() == 0u64 || addr.contains("%") {
+        return false
+    }
+    match http.parse_ip(addr.clone()) {
+        .Some(_) => !http.is_private(addr),
+        .None => false,
+    }
+}
+
+/// Fail-closed check for all resolved address strings: non-empty, every entry canonical and
+/// public. Mixed public/private or malformed answers are rejected.
+pub fn addresses_all_public(addrs: [str]) -> bool {
+    if addrs.len() == 0u64 {
+        return false
+    }
+    for i in 0..addrs.len() {
+        if !is_public_ip_literal(addrs[i].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolve a host once and, in public-only mode, require every resolved address to be public
+/// before any socket is opened. DNS failures, empty answers and malformed addresses fail closed.
+pub fn resolve_host_addrs(host: str, port: u16, public_only: bool) -> HostAddrs needs { std.sys.Dns } {
+    let clean: str = strip_host_brackets(host.trim().clone())
+    if clean.len() == 0u64 {
+        return HostAddrs.Failed {}
+    }
+    let direct: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(clean.clone(), port)?)
+    } catch {
+        _ => .None,
+    }
+    if direct is .Some(addr) {
+        if public_only && !is_public_ip_literal(clean.clone()) {
+            return HostAddrs.Blocked {}
+        }
+        let one_addrs: Vec<std.sys.SocketAddr> = Vec.new()
+        one_addrs.push(addr)
+        let one_literals: Vec<str> = Vec.new()
+        one_literals.push(clean)
+        return HostAddrs.Ok {
+            addrs: one_addrs,
+            literals: one_literals,
+        }
+    }
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(clean.clone())?
+    } catch {
+        _ => return HostAddrs.Failed {},
+    }
+    if resolved.len() == 0u64 {
+        return HostAddrs.Empty {}
+    }
+    if public_only && !addresses_all_public(resolved.view_of()) {
+        return HostAddrs.Blocked {}
+    }
+    let out_addrs: Vec<std.sys.SocketAddr> = Vec.new()
+    let out_literals: Vec<str> = Vec.new()
+    for i in 0..resolved.len() {
+        let raw: str = resolved[i].clone()
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(raw.clone(), port)?)
+        } catch {
+            _ => .None,
+        }
+        if parsed is .Some(addr) {
+            out_addrs.push(addr)
+            out_literals.push(raw)
+        } else if public_only {
+            return HostAddrs.Blocked {}
+        }
+    }
+    if out_addrs.len() == 0u64 {
+        return HostAddrs.Empty {}
+    }
+    HostAddrs.Ok {
+        addrs: out_addrs,
+        literals: out_literals,
+    }
+}

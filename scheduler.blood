@@ -231,8 +231,9 @@ priv fn probe_worker(
     jobs: std.sync.Channel<ProbeJob>,
     done: std.sync.Channel<ProbeCompletion>,
     wake: std.sync.Channel<u8>,
-) -> () needs {
+ ) -> () needs {
     http.Client,
+    std.sys.Env,
     std.sys.Clock,
     std.sys.Net,
     std.sys.Dns,
@@ -671,6 +672,7 @@ priv fn scheduler_loop(
 pub fn run_scheduler(db_path: str, retention_default: i64, capacity: u64) -> () needs {
     std.sys.Stdio,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Clock,
     std.sys.Net,
     std.sys.Dns,

@@ -1,0 +1,433 @@
+namespace buptime
+
+priv fn pn_set_nonblocking(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn pn_no_pending_connection(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let conn_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(conn) = conn_opt else { return true }
+    std.sys.Net.close_quiet(move conn)
+    false
+}
+
+priv fn pn_has_header_end(bs: [u8]) -> bool {
+    if bs.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i + 3u64 < bs.len() {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pn_serve_once(listener: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let conn_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(conn) = conn_opt else { return }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    while !pn_has_header_end(rx.view_of()) {
+        chunk.clear()
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(conn, mut chunk, 4096u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(n) = n_opt else { break }
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+        if rx.len() > 65536u64 { break }
+    }
+    let resp: str = "${status_line}\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.len)
+    tx.push_str(resp)
+    let _ = try {
+        std.sys.Net.send(conn, tx.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn pn_event() -> NotifyEvent {
+    NotifyEvent {
+        event: "test".clone(),
+        monitor_name: "Local".clone(),
+        status: "up".clone(),
+        message: "check".clone(),
+        latency_ms: 1.0,
+        timestamp: 1000i64,
+        monitor_id: 1i64,
+    }
+}
+
+test "public-only flag parsing preserves permissive default and fails closed" {
+    assert !parse_public_only(.None)
+    assert !parse_public_only(.Some("".clone()))
+    assert !parse_public_only(.Some("0".clone()))
+    assert !parse_public_only(.Some("false".clone()))
+    assert !parse_public_only(.Some("NO".clone()))
+    assert !parse_public_only(.Some(" off ".clone()))
+    assert parse_public_only(.Some("1".clone()))
+    assert parse_public_only(.Some("true".clone()))
+    assert parse_public_only(.Some("YES".clone()))
+    assert parse_public_only(.Some("on".clone()))
+    assert parse_public_only(.Some("unexpected".clone()))
+    provide { std.sys.Env.Test } {
+        assert !public_only_enabled()
+        std.sys.Env.Test.set(PUBLIC_ONLY_ENV, "1")
+        assert public_only_enabled()
+        std.sys.Env.Test.set(PUBLIC_ONLY_ENV, "0")
+        assert !public_only_enabled()
+    }
+}
+
+test "public address checks classify literals and fail closed on mixed or malformed answers" {
+    assert is_public_ip_literal("1.1.1.1")
+    assert is_public_ip_literal("8.8.8.8")
+    assert is_public_ip_literal("2606:4700:4700::1111")
+    assert !is_public_ip_literal("0.0.0.0")
+    assert !is_public_ip_literal("10.0.0.1")
+    assert !is_public_ip_literal("100.64.0.1")
+    assert !is_public_ip_literal("127.0.0.1")
+    assert !is_public_ip_literal("169.254.169.254")
+    assert !is_public_ip_literal("172.16.0.1")
+    assert !is_public_ip_literal("192.168.1.1")
+    assert !is_public_ip_literal("224.0.0.1")
+    assert !is_public_ip_literal("::")
+    assert !is_public_ip_literal("::1")
+    assert !is_public_ip_literal("::ffff:127.0.0.1")
+    assert !is_public_ip_literal("64:ff9b::10.0.0.1")
+    assert !is_public_ip_literal("fc00::1")
+    assert !is_public_ip_literal("fe80::1")
+    assert !is_public_ip_literal("fe80::1%eth0")
+    assert !is_public_ip_literal("2001:db8::1")
+    assert !is_public_ip_literal("not-an-ip")
+    assert !is_public_ip_literal("127.1")
+}
+
+test "public address checks accept all-public lists only" {
+    let good: Vec<str> = ["1.1.1.1".clone(), "2606:4700:4700::1111".clone()]
+    assert addresses_all_public(good.view_of())
+    let mixed: Vec<str> = ["1.1.1.1".clone(), "127.0.0.1".clone()]
+    assert !addresses_all_public(mixed.view_of())
+    let malformed: Vec<str> = ["1.1.1.1".clone(), "bad".clone()]
+    assert !addresses_all_public(malformed.view_of())
+    let empty: Vec<str> = Vec.new()
+    assert !addresses_all_public(empty.view_of())
+}
+
+test "client fetch config preserves default and enables public-only checks" {
+    let permissive: http.ClientFetchConfig = client_fetch_config(false)
+    assert permissive.allow_http
+    assert permissive.allow_private_ips
+    let strict: http.ClientFetchConfig = client_fetch_config(true)
+    assert strict.allow_http
+    assert !strict.allow_private_ips
+}
+
+test "private-address client error maps to the safe public-only message" {
+    let err: http.ClientError = http.ClientError.Request {
+        method: http.Method.Get,
+        url: "http://127.0.0.1/private".clone(),
+        kind: http.RequestError.PrivateAddress {
+            host: "127.0.0.1".clone(),
+            addr: "127.0.0.1".clone(),
+        },
+    }
+    assert safe_client_error(err) == PUBLIC_ONLY_ERROR.clone()
+}
+
+test "public-only HTTP client, probes and notifications reject loopback before connecting" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(client_fetch_config(true)),
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert pn_set_nonblocking(listener)
+
+        let m: MonitorRow = blank_monitor()
+        m.kind = "http".clone()
+        m.target = "http://127.0.0.1:${port}/health"
+        m.timeout_ms = 1000i64
+        let res: ProbeResult = probe_http_with_policy(m, true)
+        assert !res.ok
+        assert res.message == PUBLIC_ONLY_ERROR
+
+        let req: http.ClientRequest = http.ClientRequest.new(http.Method.Get, "http://127.0.0.1:${port}/health")
+            .with_timeout(http.ClientTimeout { connect_ms: 500u64, headers_ms: 500u64, total_ms: 1000u64, idle_ms: 500u64 })
+        let direct_ok: bool = try {
+            let _ = http.Client.execute(req)?
+            true
+        } catch {
+            err => {
+                assert safe_client_error(err) == PUBLIC_ONLY_ERROR
+                false
+            },
+        }
+        assert !direct_ok
+
+        let ev: NotifyEvent = pn_event()
+        let webhook: SendResult = send_once(
+            "webhook",
+            "{\"url\":\"http://127.0.0.1:${port}/hook\",\"method\":\"POST\"}",
+            ev,
+        )
+        assert !webhook.ok && webhook.error == PUBLIC_ONLY_ERROR
+        let discord: SendResult = send_once(
+            "discord",
+            "{\"webhook_url\":\"http://127.0.0.1:${port}/hook\"}",
+            ev,
+        )
+        assert !discord.ok && discord.error == PUBLIC_ONLY_ERROR
+        let ntfy: SendResult = send_once(
+            "ntfy",
+            "{\"server_url\":\"http://127.0.0.1:${port}\",\"topic\":\"ops\"}",
+            ev,
+        )
+        assert !ntfy.ok && ntfy.error == PUBLIC_ONLY_ERROR
+        assert pn_no_pending_connection(listener)
+    }
+}
+
+test "public-only raw Host override and certificate handshake reject loopback" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(client_fetch_config(true)),
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert pn_set_nonblocking(listener)
+        let hdrs: Vec<RequestHeader> = [RequestHeader { name: "Host".clone(), value: "virtual.example.test".clone() }]
+
+        let raw_lit: RawHttpResponse = raw_http_probe_with_policy(
+            "http://127.0.0.1:${port}/echo",
+            "virtual.example.test".clone(),
+            hdrs.clone(),
+            "GET".clone(),
+            1000i64,
+            true,
+        )
+        assert !raw_lit.ok && raw_lit.message == PUBLIC_ONLY_ERROR
+        let raw_named: RawHttpResponse = raw_http_probe_with_policy(
+            "http://localhost:${port}/echo",
+            "virtual.example.test".clone(),
+            hdrs.clone(),
+            "GET".clone(),
+            1000i64,
+            true,
+        )
+        assert !raw_named.ok && raw_named.message == PUBLIC_ONLY_ERROR
+
+        let m: MonitorRow = blank_monitor()
+        m.kind = "https".clone()
+        m.target = "https://127.0.0.1:${port}/health"
+        m.timeout_ms = 1000i64
+        m.headers = serialize_request_headers(hdrs)
+        let res: ProbeResult = probe_http_with_policy(m, true)
+        assert !res.ok && res.message == PUBLIC_ONLY_ERROR && res.cert_not_after == 0i64
+
+        let cert_lit: i64 = fetch_tls_cert_not_after_with_policy("https://127.0.0.1:${port}/", 1000i64, 0i64, true)
+        assert cert_lit == 0i64
+        let cert_named: i64 = fetch_tls_cert_not_after_with_policy("https://localhost:${port}/", 1000i64, 0i64, true)
+        assert cert_named == 0i64
+        assert pn_no_pending_connection(listener)
+    }
+}
+
+test "public-only mode can be enabled through the environment" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Env.Test,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(client_fetch_config(true)),
+    } {
+        std.sys.Env.Test.set(PUBLIC_ONLY_ENV, "1")
+        let m: MonitorRow = blank_monitor()
+        m.kind = "http".clone()
+        m.target = "http://127.0.0.1:9/health"
+        m.timeout_ms = 500i64
+        let res: ProbeResult = probe_http(m)
+        assert !res.ok && res.message == PUBLIC_ONLY_ERROR
+    }
+}
+
+test "public-only TCP rejects loopback literals and resolved hostnames while default still connects" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert pn_set_nonblocking(listener)
+        let m: MonitorRow = blank_monitor()
+        m.kind = "tcp".clone()
+        m.target = "127.0.0.1".clone()
+        m.port = port.to_i64()
+        m.timeout_ms = 1000i64
+        let blocked: ProbeResult = probe_tcp_with_policy(m, true)
+        assert !blocked.ok && blocked.message == PUBLIC_ONLY_ERROR
+        let m_name: MonitorRow = blank_monitor()
+        m_name.kind = "tcp".clone()
+        m_name.target = "localhost".clone()
+        m_name.port = port.to_i64()
+        m_name.timeout_ms = 1000i64
+        let blocked_name: ProbeResult = probe_tcp_with_policy(m_name, true)
+        assert !blocked_name.ok && blocked_name.message == PUBLIC_ONLY_ERROR
+        assert pn_no_pending_connection(listener)
+
+        let listener2: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2: u16 = std.sys.Net.local_port(listener2)?
+        let m_default: MonitorRow = blank_monitor()
+        m_default.kind = "tcp".clone()
+        m_default.target = "127.0.0.1".clone()
+        m_default.port = port2.to_i64()
+        m_default.timeout_ms = 1000i64
+        let allowed: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener2)?) } catch { _ => .None }
+                match conn_opt {
+                    .Some(conn) => std.sys.Net.close_quiet(move conn),
+                    .None => (),
+                }
+            }
+            let r: ProbeResult = probe_tcp_with_policy(m_default, false)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert allowed.ok
+    }
+}
+
+test "public-only ping rejects loopback literals and resolved hostnames before sending" {
+    provide { std.sys.Host, std.os.Libc } {
+        let lit: MonitorRow = blank_monitor()
+        lit.kind = "ping".clone()
+        lit.target = "127.0.0.1".clone()
+        lit.timeout_ms = 1000i64
+        let r1: ProbeResult = probe_ping_with_policy(lit, true)
+        assert !r1.ok && r1.message == PUBLIC_ONLY_ERROR
+        let named: MonitorRow = blank_monitor()
+        named.kind = "ping".clone()
+        named.target = "localhost".clone()
+        named.timeout_ms = 1000i64
+        let r2: ProbeResult = probe_ping_with_policy(named, true)
+        assert !r2.ok && r2.message == PUBLIC_ONLY_ERROR
+    }
+}
+
+test "public-only DNS monitor rejects loopback resolver literals and hostnames" {
+    provide { std.sys.Host, std.os.Libc } {
+        let m: MonitorRow = blank_monitor()
+        m.kind = "dns".clone()
+        m.target = "example.com".clone()
+        m.dns_type = "A".clone()
+        m.dns_server = "127.0.0.1:5353".clone()
+        m.timeout_ms = 1000i64
+        let r1: ProbeResult = probe_dns_with_policy(m, true)
+        assert !r1.ok && r1.message == PUBLIC_ONLY_ERROR
+        let named: MonitorRow = blank_monitor()
+        named.kind = "dns".clone()
+        named.target = "example.com".clone()
+        named.dns_type = "A".clone()
+        named.dns_server = "localhost:5353".clone()
+        named.timeout_ms = 1000i64
+        let r2: ProbeResult = probe_dns_with_policy(named, true)
+        assert !r2.ok && r2.message == PUBLIC_ONLY_ERROR
+    }
+}
+
+test "default mode still probes local HTTP and sends local notifications" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(client_fetch_config(false)),
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let m: MonitorRow = blank_monitor()
+        m.kind = "http".clone()
+        m.target = "http://127.0.0.1:${port}/health"
+        m.timeout_ms = 2000i64
+        m.keyword = "ok".clone()
+        let res: ProbeResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                pn_serve_once(listener, "HTTP/1.1 200 OK", "ok")
+            }
+            let r: ProbeResult = probe_http_with_policy(m, false)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert res.ok
+
+        let listener2: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]), 0u16),
+            std.sys.ListenOptions { backlog: 4i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2: u16 = std.sys.Net.local_port(listener2)?
+        let ev: NotifyEvent = pn_event()
+        let sent: SendResult = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork {
+                pn_serve_once(listener2, "HTTP/1.1 200 OK", "ok")
+            }
+            let r: SendResult = send_once(
+                "webhook",
+                "{\"url\":\"http://127.0.0.1:${port2}/hook\",\"method\":\"POST\"}",
+                ev,
+            )
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            r
+        }
+        assert sent.ok
+    }
+}

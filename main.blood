@@ -246,9 +246,10 @@ pub fn main() -> u8 needs {
     let srv_ret: i64 = retention
     let sched_ret: i64 = retention
     let capacity = probe_capacity(std.sys.Env.var("BUPTIME_PROBE_WORKERS") ?? "16")
+    let public_only: bool = public_only_enabled()
     let srv_env: Option<str> = env_pw.clone()
 
-    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(client_fetch_config(public_only)) } {
         scope {
             let t1: std.tasks.Task<(), std.tasks.NoError> = fork {
                 run_http(srv_host, port, srv_db, srv_ui, srv_ret, srv_env)
