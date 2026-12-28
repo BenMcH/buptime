@@ -1,7 +1,7 @@
-This is the `buptime` Blood 0.0.25 package.
+This is the `buptime` Blood 0.0.26 package.
 
-- `BLOOD_CPU=generic` is exported globally on this host (systemd, shells, and agent harnesses); run `blood` normally without prefixing it. Set it explicitly only in isolated environments such as Docker/CI that do not inherit the host environment.
-- The official 0.0.25 release archive requires AVX2; this host uses the installed generic Blood 0.0.25 build.
+- The official 0.0.26 release archive requires AVX2 (Haswell/Zen or newer). This host has AVX2 and uses the installed official Blood 0.0.26 toolchain, so run `blood` normally without `BLOOD_CPU=generic`. On non-AVX2 hosts, use a generic Blood 0.0.26 build and export `BLOOD_CPU=generic` for every Blood command.
+- Isolated environments that build generic binaries (Docker/CI) set `BLOOD_CPU=generic` explicitly; keep that setting there.
 - Build: `blood build --release -o buptime`
 - Test: `blood test`
 - Check/lint: `blood check && blood lint`

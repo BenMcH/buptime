@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/BenMcH/buptime/actions/workflows/ci.yml/badge.svg)](https://github.com/BenMcH/buptime/actions/workflows/ci.yml)
 
-Lightweight, self-hosted uptime monitoring in [Blood](https://github.com/anomalyco/blood) 0.0.25 — a small homelab-friendly alternative to Uptime Kuma.
+Lightweight, self-hosted uptime monitoring in [Blood](https://github.com/anomalyco/blood) 0.0.26 — a small homelab-friendly alternative to Uptime Kuma.
 
 One native binary serves a JSON API, a dark blood-themed installable PWA dashboard, public status pages, notification dispatch, and SQLite (WAL) storage. The scheduler runs alongside the HTTP server in structured tasks and dispatches HTTP(S), TCP, ICMP ping and DNS probes to a bounded background worker pool with jittered offsets so monitors refresh concurrently without all firing at once. Push monitors accept authenticated heartbeats from scheduled jobs instead of probing the network. HTTPS probes also monitor the configured endpoint's leaf TLS certificate expiry with configurable warning thresholds and deduplicated alerts.
 
@@ -58,11 +58,9 @@ Captured from a local demo instance with synthetic monitors, heartbeats, and pla
 
 ## Quickstart
 
-Prerequisites: Blood 0.0.25, Clang 16+, and Node.js 22+ for building the web UI. Official Blood 0.0.25 compiler archives require an Intel Haswell or AMD Zen CPU or newer (AVX2); on older CPUs (for example Ivy Bridge Xeon), use a generic Blood 0.0.25 build and `BLOOD_CPU=generic` for every Blood command. This host already exports `BLOOD_CPU=generic` globally, so the commands below work as-is; export it manually only in environments that do not inherit the host environment (for example CI or Docker).
+Prerequisites: Blood 0.0.26, Clang 16+, and Node.js 22+ for building the web UI. Official Blood 0.0.26 compiler archives require an Intel Haswell or AMD Zen CPU or newer (AVX2); this host has AVX2 and uses the installed official Blood 0.0.26 toolchain, so the commands below work as-is. On older CPUs (for example Ivy Bridge Xeon), use a generic Blood 0.0.26 build and `BLOOD_CPU=generic` for every Blood command. Isolated environments that build generic binaries (CI or Docker) set `BLOOD_CPU=generic` explicitly.
 
 ```sh
-# Already exported globally on this host; keep only for other hosts/CI.
-export BLOOD_CPU=generic
 blood check
 blood test
 blood lint
@@ -194,7 +192,7 @@ The compose file uses the named volume `buptime-data` for `/data`, publishes por
 - **HTTPS**: the image includes the Ubuntu CA bundle at `/etc/ssl/certs/ca-certificates.crt` (with `/etc/ssl/cert.pem` and `/etc/ssl/ca-bundle.pem` symlinks), so HTTPS monitors validate public certificates.
 - **ICMP ping**: the scratch image has no `/bin/ping`. Native raw IPv4 ICMP needs `CAP_NET_RAW`; run with `--cap-add=NET_RAW` (or compose `cap_add: [NET_RAW]`). The non-root entrypoint carries `cap_net_raw+p` and promotes it to an ambient capability when the runtime's bounding set allows it. Docker includes `NET_RAW` by default, and compose adds it explicitly. If all capabilities are dropped (for example `--cap-drop=ALL` without re-adding `--cap-add=NET_RAW`), the container still starts but ping monitors fail with `ping unavailable` (on images with an iputils `/bin/ping` present this surfaces as `permission denied`).
 - **Platform**: currently published as `linux/amd64` only.
-- **Build locally**: `docker build -t buptime:local .` installs the pinned official Blood 0.0.25 toolchain (SHA-256 verified) in an Ubuntu 24.04 builder, builds with `BLOOD_CPU=generic` and `--release --opt z --lto full`, then copies only the runtime files into `scratch`. The official builder toolchain needs an AVX2-capable host (Haswell/Zen or newer); the output binary is generic. The build needs network access to GitHub for the toolchain and locked Blood dependencies.
+- **Build locally**: `docker build -t buptime:local .` installs the pinned official Blood 0.0.26 toolchain (SHA-256 verified) in an Ubuntu 24.04 builder, builds with `BLOOD_CPU=generic` and `--release --opt z --lto full`, then copies only the runtime files into `scratch`. The official builder toolchain needs an AVX2-capable host (Haswell/Zen or newer); the output binary is generic. The build needs network access to GitHub for the toolchain and locked Blood dependencies.
 
 ### Docker backup and restore
 
@@ -466,8 +464,6 @@ docker-compose.yml    example compose deployment
 Commands:
 
 ```sh
-# Already exported globally on this host; keep only for other hosts/CI.
-export BLOOD_CPU=generic
 npm ci
 npm run typecheck
 npm run build
