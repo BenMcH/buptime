@@ -13,12 +13,12 @@ COPY web ./web
 RUN npm run build
 
 # --- builder ---------------------------------------------------------------
-# Ubuntu 24.04 provides Clang 18, which meets Blood 0.0.27's Clang 16+ requirement.
+# Ubuntu 24.04 provides Clang 18, which meets Blood 0.0.28's Clang 16+ requirement.
 FROM ubuntu:24.04 AS builder
 
-ARG BLOOD_VERSION=0.0.27
-ARG BLOOD_ARCHIVE=blood-0.0.27-linux-x86_64.tar.gz
-ARG BLOOD_SHA256=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_ARCHIVE=blood-0.0.28-linux-x86_64.tar.gz
+ARG BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BLOOD_CPU=generic
