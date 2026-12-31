@@ -51,7 +51,7 @@ priv fn bt_rows_dump(rows: sql.Rows) -> Vec<str> {
 
 /// Deterministic dump of application schema, table rows and sequences used to
 /// assert exact round-trip parity between source, backup and restored databases.
-priv fn bt_dump_db(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn bt_dump_db(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, .{}) } {
         let out: Vec<str> = Vec.new<str>()
         let schema_q: str = "SELECT type, name, COALESCE(sql, '') AS sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
@@ -283,7 +283,7 @@ priv fn bt_seed_open(now: i64) needs { sql.Db } fails { sql.Error } {
     let _ = delete_monitor(temp_monitor.id)?
 }
 
-priv fn bt_seed_full_db(path: str, now: i64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn bt_seed_full_db(path: str, now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, .{}) } {
         bt_seed_open(now)?
     }
@@ -315,6 +315,7 @@ priv fn bt_assert_dump(label: str, got: Vec<str>, want: Vec<str>) needs { std.te
 priv fn bt_backup_error(source: str, output: str, force: bool) -> str needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     try {
         let _ = backup_database(source, output, force)?
@@ -327,6 +328,7 @@ priv fn bt_backup_error(source: str, output: str, force: bool) -> str needs {
 priv fn bt_restore_error(backup: str, target: str, force: bool) -> str needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     try {
         let _ = restore_database(backup, target, force)?
@@ -337,7 +339,7 @@ priv fn bt_restore_error(backup: str, target: str, force: bool) -> str needs {
 }
 
 test "backup and restore round-trip every app table, sequences and secrets" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("buptime-backup-full")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)
@@ -452,7 +454,7 @@ priv struct OutboxCheckRow {
 }
 
 test "backup works with WAL data and an open live connection" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("buptime-backup-wal")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)
@@ -499,7 +501,7 @@ test "backup works with WAL data and an open live connection" {
 }
 
 test "restore validates backups, requires force, preserves existing data and refuses while service holds lock" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("buptime-backup-validate")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)
@@ -611,7 +613,7 @@ test "restore validates backups, requires force, preserves existing data and ref
 }
 
 test "restore migrates an older schema backup on a staging copy" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let tmp = std.r#test.TempDir.with_prefix("buptime-backup-migrate")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir: str = std.r#test.TempDir.path(tmp)

@@ -38,7 +38,7 @@ priv fn incident_json_str(n: std.json.DocNode, key: str) -> str {
 }
 
 test "incident captures first failure, reason and failed check count" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(incident_test_input("Checkout API".clone()), 1i64, 1i64)?
         insert_heartbeat_in_tx(m.id, 100i64, "pending".clone(), 5.0, 0i64, "first timeout".clone())?
@@ -67,7 +67,7 @@ test "incident captures first failure, reason and failed check count" {
 }
 
 test "incident management persists private notes and public updates safely" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(incident_test_input("Payments".clone()), 1i64, 1i64)?
         insert_heartbeat_in_tx(m.id, 100i64, "down".clone(), 5.0, 503i64, "upstream 503".clone())?
@@ -133,7 +133,7 @@ test "incident management persists private notes and public updates safely" {
 }
 
 test "init_incidents migrates old incident rows and keeps silences" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(incident_test_input("Legacy".clone()), 1i64, 1i64)?
         let _ = sql.exec("DROP TRIGGER IF EXISTS incident_begin", [])?

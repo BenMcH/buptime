@@ -484,7 +484,7 @@ priv fn read_snapshot_in_tx(tx_id: u64) -> DatabaseSnapshot needs { sql.Db } fai
     DatabaseSnapshot { tables, sequences, has_sequence, needs_migration }
 }
 
-priv fn read_database_snapshot(path: str) -> DatabaseSnapshot needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+priv fn read_database_snapshot(path: str) -> DatabaseSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BackupError } {
     let snap_opt: Option<DatabaseSnapshot> = try {
         provide { sql.sqlite.Open(path, .{}) } {
             let tx_id: u64 = db_begin(sql.TxMode.Deferred)?
@@ -604,7 +604,7 @@ priv fn populate_connection_with_snapshot(snapshot: DatabaseSnapshot) needs { sq
     validate_db_connection()?
 }
 
-priv fn write_backup_file(path: str, snapshot: DatabaseSnapshot) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+priv fn write_backup_file(path: str, snapshot: DatabaseSnapshot) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BackupError } {
     let needs_migration: bool = snapshot.needs_migration
     let result: Option<u64> = try {
         provide { sql.sqlite.Open(path, .{}) } {
@@ -649,6 +649,7 @@ priv fn count_rows_in_db() -> u64 needs { sql.Db } fails { BackupError } {
 pub fn backup_database(source_path: str, output_path: str, force: bool) -> BackupSummary needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { BackupError } {
     if source_path.len() == 0 { fail BackupError { message: "source database path is required" } }
     if output_path.len() == 0 { fail BackupError { message: "backup output path is required" } }
@@ -705,7 +706,7 @@ pub fn backup_database(source_path: str, output_path: str, force: bool) -> Backu
 /// Validate a backup/database file without modifying it. Returns table and row
 /// counts after applying no migrations. Corrupt, empty or non-buptime files
 /// fail with a clear BackupError before any target database is touched.
-pub fn validate_backup_file(path: str) -> BackupValidation needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+pub fn validate_backup_file(path: str) -> BackupValidation needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BackupError } {
     if path.len() == 0 { fail BackupError { message: "database path is required" } }
     if !fs_exists(path)? { fail BackupError { message: "database file not found: ${path}" } }
     check_sqlite_magic(path)?
@@ -726,7 +727,7 @@ pub fn validate_backup_file(path: str) -> BackupValidation needs { std.sys.Fs, s
     result
 }
 
-priv fn migrate_staging_library(path: str) needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+priv fn migrate_staging_library(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BackupError } {
     let result: Option<()> = try {
         provide { sql.sqlite.Open(path, .{}) } {
             validate_db_connection()?
@@ -781,7 +782,7 @@ priv fn service_is_running(db_path: str) -> bool needs { std.sys.Fs } fails { Ba
     running
 }
 
-priv fn checkpoint_existing_target(path: str) needs { std.sys.Fs, std.sys.Clock } fails { BackupError } {
+priv fn checkpoint_existing_target(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { BackupError } {
     let result: Option<()> = try {
         provide { sql.sqlite.Open(path, .{}) } {
             wal_checkpoint_truncate()?
@@ -802,6 +803,7 @@ priv fn checkpoint_existing_target(path: str) needs { std.sys.Fs, std.sys.Clock 
 pub fn restore_database(backup_path: str, db_path: str, force: bool) -> RestoreSummary needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { BackupError } {
     if backup_path.len() == 0 { fail BackupError { message: "backup file path is required" } }
     if db_path.len() == 0 { fail BackupError { message: "target database path is required" } }
@@ -905,6 +907,7 @@ pub fn run_backup(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let output_path: str = "".clone()
     let db_path: str = "buptime.db".clone()
@@ -951,6 +954,7 @@ pub fn run_restore(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let backup_path: str = "".clone()
     let db_path: str = "buptime.db".clone()

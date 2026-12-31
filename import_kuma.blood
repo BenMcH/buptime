@@ -562,7 +562,7 @@ pub fn import_into_db(
     }
 }
 
-pub fn run_import(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn run_import(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let kuma_path: str = "".clone()
     let db_path: str = "buptime.db".clone()
     let days: i64 = 14i64

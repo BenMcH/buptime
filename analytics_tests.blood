@@ -84,7 +84,7 @@ test "percentile_sorted uses linear interpolation for even and odd samples" {
 }
 
 test "latency percentiles exclude pending and handle missing data" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(analytics_test_input("Percentiles".clone()), 1i64, 1i64)?
         let now: i64 = 1_000_000i64
@@ -135,7 +135,7 @@ test "latency percentiles exclude pending and handle missing data" {
 }
 
 test "stats bundle percentiles respect 24h 7d and 14d boundaries" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(analytics_test_input("Ranges".clone()), 1i64, 1i64)?
         let now: i64 = 2_000_000i64
@@ -168,7 +168,7 @@ test "stats bundle percentiles respect 24h 7d and 14d boundaries" {
 }
 
 test "analytics summarize rates outages downtime and slowest checks" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(analytics_test_input("Analytics".clone()), 1i64, 1i64)?
         let now: i64 = 1_000_000i64
@@ -231,7 +231,7 @@ test "analytics summarize rates outages downtime and slowest checks" {
 }
 
 test "batched stats bundles match per-monitor percentiles for many monitors" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let now: i64 = 3_000_000i64
         let ids: Vec<i64> = Vec.new<i64>()
@@ -262,7 +262,7 @@ test "batched stats bundles match per-monitor percentiles for many monitors" {
 }
 
 test "analytics stay accurate and fast on thousands of heartbeats" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_schema()?
         let now: i64 = 1_700_000_000i64
         let m = insert_monitor(analytics_test_input("LargeHistory".clone()), 1i64, 1i64)?

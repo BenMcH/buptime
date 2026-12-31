@@ -295,7 +295,7 @@ pub fn raw_http_probe(
     headers: Vec<RequestHeader>,
     method: str,
     timeout_ms: i64,
-) -> RawHttpResponse needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+) -> RawHttpResponse needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
     raw_http_probe_with_policy(url, host_override, headers, method, timeout_ms, public_only_enabled())
 }
 
@@ -307,7 +307,7 @@ pub fn raw_http_probe_with_policy(
     method: str,
     timeout_ms: i64,
     public_only: bool,
-) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc } {
+) -> RawHttpResponse needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
     if !valid_host_header_value(host_override.clone()) {
         return raw_fail("invalid Host header")
     }
@@ -408,7 +408,11 @@ pub fn raw_http_probe_with_policy(
         roots: roots,
         alpn: ["http/1.1".clone()],
     }
-    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    let hs: tls.io.Handshake = try {
+        tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())?
+    } catch {
+        err => return raw_fail(safe_tls_error(err)),
+    }
     let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
         if std.sys.Clock.now() >= deadline_ns {
             cur.close()

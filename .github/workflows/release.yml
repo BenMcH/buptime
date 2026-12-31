@@ -21,21 +21,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.blood
-          key: blood-toolchain-0.0.26-linux-x86_64
+          key: blood-toolchain-0.0.27-linux-x86_64
 
-      - name: Install Blood 0.0.26 and Clang
+      - name: Install Blood 0.0.27 and Clang
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.blood/toolchains/v0.0.26/blood" ]; then
+          if [ ! -x "$HOME/.blood/toolchains/v0.0.27/blood" ]; then
             curl -fsSL -o /tmp/blood.tar.gz \
-              "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz"
-            echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
-            mkdir -p "$HOME/.blood/toolchains/v0.0.26"
-            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.26"
+              "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz"
+            echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  /tmp/blood.tar.gz" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v0.0.27"
+            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.27"
             rm -f /tmp/blood.tar.gz
           fi
           mkdir -p "$HOME/.blood/bin"
-          ln -sfn toolchains/v0.0.26 "$HOME/.blood/default"
+          ln -sfn toolchains/v0.0.27 "$HOME/.blood/default"
           ln -sfn ../default/blood "$HOME/.blood/bin/blood"
           ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
@@ -167,13 +167,13 @@ jobs:
           cat > release-notes.md <<'NOTES'
           ## buptime @@REF_NAME@@
 
-          Lightweight self-hosted uptime monitor built with Blood 0.0.26.
+          Lightweight self-hosted uptime monitor built with Blood 0.0.27.
 
           ### Changes
 
           - Set `BUPTIME_PUBLIC_ONLY=1` to restrict outbound monitors and notification deliveries to public destinations. Private and local targets remain available by default.
           - When enabled, DNS monitors need a public resolver. Internal webhooks and monitors will fail until you disable the setting or change their targets.
-          - Pinned Blood 0.0.26 and enabled frozen builds after dependency fetch.
+          - Pinned Blood 0.0.27 and enabled frozen builds after dependency fetch.
 
           Create a standalone backup with `buptime backup` before upgrading (safe while running). 0.7.1 has no database schema changes; earlier upgrades apply automatically. Upgrade the binary and UI together. Backups contain raw secrets and must be protected.
 
@@ -201,7 +201,7 @@ jobs:
 
           ### Toolchain
 
-          - Built with Blood 0.0.26 and refreshed locked Blood dependencies from the v0.0.26 tag.
+          - Built with Blood 0.0.27 and refreshed locked Blood dependencies from the v0.0.27 tag.
           NOTES
           sed -i \
             -e "s|@@REF_NAME@@|${GITHUB_REF_NAME}|g" \

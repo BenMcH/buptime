@@ -70,7 +70,7 @@ test "push grace deadline is inclusive and token generation is 256-bit hex" {
 }
 
 test "push missed heartbeat transitions down once, records incident and recovers on late heartbeat" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(push_test_input("Nightly backup", 60i64, 30i64, 0i64, "push-token-1"), 1000i64, 1090i64)?
         assert m.kind == "push"
@@ -155,7 +155,7 @@ test "push missed heartbeat transitions down once, records incident and recovers
 }
 
 test "push on-time heartbeat marks up, reschedules the deadline and does not alert" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(push_test_input("On-time job", 60i64, 30i64, 0i64, "on-time-token"), 1000i64, 1090i64)?
         let ch = insert_channel("Ops hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 900i64)?
@@ -185,7 +185,7 @@ test "push on-time heartbeat marks up, reschedules the deadline and does not ale
 }
 
 test "push retries hold missed heartbeats pending before down and pending recovery does not alert up" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(push_test_input("Hourly sync", 60i64, 30i64, 2i64, "retry-token"), 1000i64, 1090i64)?
         let ch = insert_channel("Ops hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 900i64)?
@@ -245,7 +245,7 @@ test "push retries hold missed heartbeats pending before down and pending recove
 }
 
 test "push rejects missing invalid disabled and non-push tokens and omits secrets from public output" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(push_test_input("Backup", 60i64, 30i64, 0i64, "secret-token-abc"), 1000i64, 1090i64)?
         let dis_input = push_test_input("Disabled push", 60i64, 30i64, 0i64, "disabled-token")
@@ -311,7 +311,7 @@ test "push rejects missing invalid disabled and non-push tokens and omits secret
 }
 
 test "push monitor input defaults validate and preserve tokens while old databases migrate" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         // Simulate an existing database created before push columns existed.
         sql.exec_script("""
 CREATE TABLE monitors (

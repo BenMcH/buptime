@@ -42,7 +42,7 @@ priv fn tls_hdr_has_header_end(bs: [u8]) -> bool {
     false
 }
 
-priv fn tls_hdr_serve_one(listener: std.os.Fd, expected_host: str, expected_large: u64) needs { std.sys.Net, std.sys.Clock } {
+priv fn tls_hdr_serve_one(listener: std.os.Fd, expected_host: str, expected_large: u64) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
     let .Some(conn) = conn_opt else { return }
     let root_der: Vec<u8> = try { tls_hdr_root_der()? } catch {
@@ -76,8 +76,8 @@ priv fn tls_hdr_serve_one(listener: std.os.Fd, expected_host: str, expected_larg
             return
         },
     }
-    let srv: tls.TlsServer = try {
-        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1".clone()] })?
+    let srv: tls.Server = try {
+        tls.Tls.open_server(tls.ServerConfig { identities: [identity], alpn: ["http/1.1".clone()] })?
     } catch {
         err => {
             std.sys.Net.close_quiet(move conn)
@@ -85,8 +85,13 @@ priv fn tls_hdr_serve_one(listener: std.os.Fd, expected_host: str, expected_larg
         },
     }
     let seed: [u8; 32] = tls_hdr_key(7)
-    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move conn, seed)
-    srv.close()
+    let hs_opt: Option<tls.io.Handshake> = try {
+        .Some(tls.io.Handshake.server_manual(srv, move conn, seed)?)
+    } catch {
+        err => .None,
+    }
+    tls.Tls.close_server(move srv)
+    let .Some(hs) = hs_opt else { return }
     let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
     let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
         if std.sys.Clock.now() >= deadline {
@@ -197,6 +202,7 @@ priv fn tls_hdr_serve_one(listener: std.os.Fd, expected_host: str, expected_larg
 
 test "probe_http HTTPS Host override trusts injected root and sends large headers" {
     provide {
+        tls.Unaudited,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,

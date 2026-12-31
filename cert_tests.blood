@@ -46,7 +46,7 @@ priv fn ct_has_header_end(bs: [u8]) -> bool {
     false
 }
 
-priv fn ct_serve_one(listener: std.os.Fd, validity: tls.CertValidity) needs { std.sys.Net, std.sys.Clock } {
+priv fn ct_serve_one(listener: std.os.Fd, validity: tls.CertValidity) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
     let .Some(conn) = conn_opt else { return }
     let root_der: Vec<u8> = try { ct_root_der()? } catch {
@@ -80,8 +80,8 @@ priv fn ct_serve_one(listener: std.os.Fd, validity: tls.CertValidity) needs { st
             return
         },
     }
-    let srv: tls.TlsServer = try {
-        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1".clone()] })?
+    let srv: tls.Server = try {
+        tls.Tls.open_server(tls.ServerConfig { identities: [identity], alpn: ["http/1.1".clone()] })?
     } catch {
         _ => {
             std.sys.Net.close_quiet(move conn)
@@ -89,8 +89,13 @@ priv fn ct_serve_one(listener: std.os.Fd, validity: tls.CertValidity) needs { st
         },
     }
     let seed: [u8; 32] = ct_key(7)
-    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move conn, seed)
-    srv.close()
+    let hs_opt: Option<tls.io.Handshake> = try {
+        .Some(tls.io.Handshake.server_manual(srv, move conn, seed)?)
+    } catch {
+        _ => .None,
+    }
+    tls.Tls.close_server(move srv)
+    let .Some(hs) = hs_opt else { return }
     let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
     let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
         if std.sys.Clock.now() >= deadline {
@@ -180,7 +185,7 @@ priv fn ct_serve_one(listener: std.os.Fd, validity: tls.CertValidity) needs { st
     stream.close()
 }
 
-priv fn ct_serve(listener: std.os.Fd, validity: tls.CertValidity, count: i64) needs { std.sys.Net, std.sys.Clock } {
+priv fn ct_serve(listener: std.os.Fd, validity: tls.CertValidity, count: i64) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let i: i64 = 0i64
     while i < count {
         ct_serve_one(listener, validity)
@@ -285,7 +290,7 @@ test "certificate expiry pure helpers compute states, days and UTC dates" {
 }
 
 test "certificate alerts deduplicate, route on_down, retain on unreachable and re-alert after renewal" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let t0: i64 = 1_700_000_000i64
         let input: MonitorInput = ct_probe_input("Cert Site", "https://cert.example.test/health", 14i64)
@@ -406,7 +411,7 @@ test "certificate alerts deduplicate, route on_down, retain on unreachable and r
 }
 
 test "certificate config defaults validate, migrate old databases and reset on endpoint change" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         // Simulate an existing database created before certificate columns existed.
         sql.exec_script("""
 CREATE TABLE monitors (
@@ -507,7 +512,7 @@ VALUES('Legacy HTTPS', 'https', 'https://legacy.example.test/', 100, 100);
 }
 
 test "certificate admin fields expose expiry while public status stays target and secret safe" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         init_schema()?
         let t0: i64 = now_sec()
         let input: MonitorInput = ct_probe_input("Secret TLS", "https://secret-target.example.test/private?token=abc", 14i64)
@@ -572,6 +577,7 @@ priv fn ct_https_monitor(port: u16) -> MonitorRow {
 
 test "HTTPS probe collects valid certificate expiry and near-expiry warning state" {
     provide {
+        tls.Unaudited,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -640,6 +646,7 @@ test "HTTPS probe collects valid certificate expiry and near-expiry warning stat
 
 test "HTTPS probe reports expired certificate expiry and safe expired message" {
     provide {
+        tls.Unaudited,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -683,6 +690,7 @@ test "HTTPS probe reports expired certificate expiry and safe expired message" {
 
 test "HTTPS probe unreachable endpoint preserves no expiry and does not crash" {
     provide {
+        tls.Unaudited,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,

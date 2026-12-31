@@ -43,7 +43,7 @@ priv struct PolicyOutboxTestRow {
 }
 
 test "policy round-trips, zero disables and invalid references or cycles are rejected" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         init_policy()?
         init_policy()?
@@ -110,7 +110,7 @@ test "policy round-trips, zero disables and invalid references or cycles are rej
 }
 
 test "dependency suppression preserves silences and outbox dedup" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         init_policy()?
         let dep = insert_monitor(policy_test_input("Dependency", "http", "http://dep.test/"), 1i64, 2i64)?
@@ -184,7 +184,7 @@ test "dependency suppression preserves silences and outbox dedup" {
 }
 
 test "escalations fire once after delay for open unacknowledged incidents" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         init_policy()?
         let m = insert_monitor(policy_test_input("Escalate", "http", "http://esc.test/"), 1i64, 2i64)?
@@ -210,7 +210,7 @@ test "escalations fire once after delay for open unacknowledged incidents" {
 }
 
 test "escalations skip acknowledged closed silenced dependent disabled and zero-policy incidents" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         init_policy()?
         let ch = insert_channel("Escalation", "webhook", "{\"url\":\"http://esc.test/hook\"}", true, 1i64)?
@@ -263,7 +263,7 @@ test "escalations skip acknowledged closed silenced dependent disabled and zero-
 }
 
 test "flapping cooldown suppresses repeat down alerts and emits recovery summaries" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         init_policy()?
         let m = insert_monitor(policy_test_input("Flap", "http", "http://flap.test/"), 1i64, 2i64)?

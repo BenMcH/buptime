@@ -36,7 +36,7 @@ priv fn queue_link_channel(monitor_id: i64, channel_id: i64) needs { sql.Db } fa
 }
 
 test "notification outbox deduplicates retries and recovers after restart" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(queue_test_input("Outbox", "http", "http://outbox.test/", true), 100i64, 160i64)?
         let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\",\"method\":\"POST\"}", true, 100i64)?
@@ -147,7 +147,7 @@ test "notification outbox deduplicates retries and recovers after restart" {
 }
 
 test "probe completion applies rollup state and queue atomically and rejects stale edits" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(queue_test_input("Atomic", "http", "http://atomic.test/", true), 100i64, 160i64)?
         let ch = insert_channel("Hook", "webhook", "{\"url\":\"http://hook.test/post\"}", true, 100i64)?
@@ -248,7 +248,7 @@ test "probe completion applies rollup state and queue atomically and rejects sta
 }
 
 test "group evaluation enqueues durable alerts once and skips disabled channels" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(queue_test_input("Member", "http", "http://member.test/", true), 100i64, 160i64)?
         update_monitor_state(m.id, "down", 1.0, 100i64, 1i64, 160i64)?
@@ -288,7 +288,7 @@ test "group evaluation enqueues durable alerts once and skips disabled channels"
 }
 
 test "scheduler health snapshot reads persisted JSON safely" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         assert std.text.contains(scheduler_health_json(), "\"ok\":false")
         set_setting("scheduler_health", "{\"ok\":true,\"ticks\":7}")?

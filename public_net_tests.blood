@@ -156,6 +156,7 @@ test "private-address client error maps to the safe public-only message" {
 
 test "public-only HTTP client, probes and notifications reject loopback before connecting" {
     provide {
+        tls.Unaudited,
         std.sys.Host,
         std.os.Libc,
         std.tasks.PoolTasks,
@@ -216,6 +217,7 @@ test "public-only HTTP client, probes and notifications reject loopback before c
 
 test "public-only raw Host override and certificate handshake reject loopback" {
     provide {
+        tls.Unaudited,
         std.sys.Host,
         std.os.Libc,
         std.tasks.PoolTasks,
@@ -268,6 +270,7 @@ test "public-only raw Host override and certificate handshake reject loopback" {
 
 test "public-only mode can be enabled through the environment" {
     provide {
+        tls.Unaudited,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
@@ -382,6 +385,7 @@ test "public-only DNS monitor rejects loopback resolver literals and hostnames" 
 
 test "default mode still probes local HTTP and sends local notifications" {
     provide {
+        tls.Unaudited,
         std.sys.Host,
         std.os.Libc,
         std.tasks.PoolTasks,

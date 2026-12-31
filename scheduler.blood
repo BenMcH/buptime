@@ -242,6 +242,7 @@ priv fn probe_worker(
     std.sys.Fs,
     std.sys.Process,
     std.os.Libc,
+    tls.Tls,
 } {
     loop {
         let job_opt: Option<ProbeJob> = try {
@@ -681,6 +682,7 @@ pub fn run_scheduler(db_path: str, retention_default: i64, capacity: u64, public
     std.os.Libc,
     std.tasks.Tasks,
     http.Client,
+    tls.Tls,
 } {
     let probe_jobs: std.sync.Channel<ProbeJob> = std.sync.Channel.new<ProbeJob>(capacity)
     let probe_done: std.sync.Channel<ProbeCompletion> = std.sync.Channel.new<ProbeCompletion>(0u64)

@@ -227,7 +227,7 @@ priv fn cert_handshake_once(
     client: tls.Client,
     verify_sec: i64,
     deadline_ns: u64,
-) -> CertAttempt needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
+) -> CertAttempt needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, tls.Tls } {
     let fd_opt: Option<std.os.Fd> = cert_connect(addrs, deadline_ns)
     let .Some(fd) = fd_opt else {
         return CertAttempt { established: false, not_after: 0i64, fault: "connect".clone() }
@@ -259,52 +259,65 @@ priv fn cert_handshake_once(
     let verify_ts_sec: i64 = if verify_sec < 0i64 { 0i64 } else { verify_sec }
     let verify_ts: std.time.Timestamp = std.time.Timestamp { ns: verify_ts_sec * 1_000_000_000i64 }
     let wire: tls.io.Wire = tls.io.Wire.new(move fd)
-    let hs0: tls.TlsHandshake = client.handshake(seed, verify_ts)
-    let outcome: CertAttempt = loop (cur: tls.TlsHandshake = move hs0) {
-        let prog_opt: Option<tls.Progress> = try {
-            .Some(wire.step_client_handshake(move cur)?)
+    let conn: tls.Conn = try {
+        client.open(seed, verify_ts)?
+    } catch {
+        err => {
+            wire.close()
+            return CertAttempt { established: false, not_after: 0i64, fault: cert_fault_for(err) }
+        },
+    }
+    let outcome: CertAttempt = loop (state: tls.Conn = move conn) {
+        let prog_opt: Option<tls.Step> = try {
+            .Some(wire.step_handshake(state)?)
         } catch {
             err => {
+                tls.Tls.close(move state)
                 let _ = wire.drain()
                 break CertAttempt { established: false, not_after: 0i64, fault: cert_fault_for(err) }
             },
         }
         let .Some(prog) = prog_opt else {
+            tls.Tls.close(move state)
             break CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
         }
         match prog {
-            .Established { session, peer } => {
+            .Established { peer } => {
                 let not_after: i64 = peer.not_after
-                session.abort()
+                tls.Tls.close(move state)
                 break CertAttempt { established: true, not_after, fault: "".clone() }
             },
-            .NeedMore { hs: next } => {
+            .ServerEstablished { .. } => {
+                tls.Tls.close(move state)
+                break CertAttempt { established: false, not_after: 0i64, fault: "protocol".clone() }
+            },
+            .NeedMore => {
                 if !cert_drain(mut wire, deadline_ns) {
-                    let _ = next.abort()
+                    tls.Tls.close(move state)
                     break CertAttempt { established: false, not_after: 0i64, fault: "timeout".clone() }
                 }
                 if wire.needs_recv() {
                     if !cert_wait(wire.borrow(), std.os.POLLIN, deadline_ns) {
-                        let _ = next.abort()
+                        tls.Tls.close(move state)
                         break CertAttempt { established: false, not_after: 0i64, fault: "timeout".clone() }
                     }
                     match wire.receive() {
                         .Moved { .. } => (),
                         .Blocked => {
-                            let _ = next.abort()
+                            tls.Tls.close(move state)
                             break CertAttempt { established: false, not_after: 0i64, fault: "timeout".clone() }
                         },
                         .Ended => {
-                            let _ = next.abort()
+                            tls.Tls.close(move state)
                             break CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
                         },
                         .Failed { .. } => {
-                            let _ = next.abort()
+                            tls.Tls.close(move state)
                             break CertAttempt { established: false, not_after: 0i64, fault: "io".clone() }
                         },
                     }
                 }
-                continue(next)
+                continue(state)
             },
         }
     }
@@ -327,6 +340,7 @@ pub fn fetch_tls_cert_not_after(url: str, timeout_ms: i64, hint_not_after: i64) 
     std.sys.Random,
     std.sys.TlsRoots,
     std.os.Libc,
+    tls.Tls,
 } {
     fetch_tls_cert_not_after_with_policy(url, timeout_ms, hint_not_after, public_only_enabled())
 }
@@ -344,6 +358,7 @@ pub fn fetch_tls_cert_not_after_with_policy(
     std.sys.Random,
     std.sys.TlsRoots,
     std.os.Libc,
+    tls.Tls,
 } {
     let parsed_url: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => .None }
     let .Some(u) = parsed_url else { return 0i64 }

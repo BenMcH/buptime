@@ -222,7 +222,7 @@ test "map_kuma_heartbeat maps status and filters cutoff" {
 }
 
 test "store aggregates uptime stats and prunes old heartbeats" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let input = MonitorInput {
             name: "Test",
@@ -290,7 +290,7 @@ test "notification config masks secrets and preserves them on update" {
 }
 
 test "import_into_db maps monitors, imports window heartbeats and reuses monitors" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let now: i64 = 1_800_000_000i64
         let cutoff: i64 = now - 14i64 * 86_400i64
@@ -571,7 +571,7 @@ test "group aggregation handles down, healthy, pending, unknown and empty" {
 }
 
 test "group monitors persist members, aggregate state and cascade deletion" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         init_schema()?
         let m1_input = MonitorInput {
@@ -686,7 +686,7 @@ test "group monitors persist members, aggregate state and cascade deletion" {
 }
 
 test "group cycles are detected and deleting a member clears parent membership" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let empty_ids: Vec<i64> = Vec.new()
         let a_input = MonitorInput {
@@ -744,7 +744,7 @@ test "group cycles are detected and deleting a member clears parent membership" 
 }
 
 test "group propagation updates enabled ancestors promptly and skips disabled groups" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Member", "http", "http://m.test/", Vec.new<i64>()), 100i64, 160i64)?
         update_monitor_state(m.id, "up", 5.0, 100i64, 0i64, 160i64)?
@@ -817,7 +817,7 @@ test "group propagation updates enabled ancestors promptly and skips disabled gr
 }
 
 test "group evaluation orders children before parents across affected groups" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Leaf", "http", "http://leaf.test/", Vec.new<i64>()), 100i64, 160i64)?
         update_monitor_state(m.id, "down", 1.0, 100i64, 1i64, 160i64)?
@@ -846,7 +846,7 @@ test "group evaluation orders children before parents across affected groups" {
 }
 
 test "group failure marker suppresses repeated down alerts until recovery" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Member", "http", "http://m.test/", Vec.new<i64>()), 100i64, 160i64)?
         update_monitor_state(m.id, "down", 1.0, 100i64, 1i64, 160i64)?
@@ -998,7 +998,7 @@ test "request headers validate, reject framing/injection and round-trip JSON" {
 }
 
 test "monitor request headers persist through create and update" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let input: MonitorInput = test_monitor_input("Headers Monitor", "http", "http://example.test/", Vec.new<i64>())
         let doc: std.json.Doc = std.json.Doc.parse("[{\"name\":\"Host\",\"value\":\"virtual.test\"},{\"name\":\"X-Api-Key\",\"value\":\"secret-value\"}]")?
@@ -1024,6 +1024,7 @@ test "monitor request headers persist through create and update" {
 
 test "probe_http sends Host override on the wire without duplicating default Host" {
     provide {
+        tls.Unaudited,
         std.sys.Host,
         std.os.Libc,
         std.tasks.PoolTasks,
@@ -1061,7 +1062,7 @@ test "probe_http sends Host override on the wire without duplicating default Hos
 }
 
 test "incident survives retries, restart and pruning until confirmed recovery" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Incident", "http", "http://localhost", Vec.new<i64>()), 1, 1)?
         update_monitor_state(m.id, "down", 10.0, 10, 1, 20)?
@@ -1078,7 +1079,7 @@ test "incident survives retries, restart and pruning until confirmed recovery" {
     }
 }
 test "scheduled silence suppresses new alerts only within the requested window" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Silent", "tcp", "localhost", Vec.new<i64>()), 1, 1)?
         save_silence(m.id, 200, 300)?
@@ -1091,7 +1092,7 @@ test "scheduled silence suppresses new alerts only within the requested window" 
 }
 
 test "UTC day counts survive raw pruning and repeated initialization" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Archive", "http", "http://localhost", Vec.new<i64>()), 1, 1)?
         insert_heartbeat(m.id, 86399, "up", 1.0, 200, "")?
@@ -1110,7 +1111,7 @@ test "UTC day counts survive raw pruning and repeated initialization" {
 }
 
 test "failed delivery retry requires a live destination and is idempotent" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Retry", "tcp", "localhost", Vec.new<i64>()), 1, 1)?
         let ch = insert_channel("Alert", "webhook", "{}", true, 1)?
@@ -1125,7 +1126,7 @@ test "failed delivery retry requires a live destination and is idempotent" {
 }
 
 test "maintenance and private silences can overlap and cancel independently" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         let m = insert_monitor(test_monitor_input("Window", "tcp", "localhost", Vec.new<i64>()), 1, 1)?
         save_silence(m.id, 10, 20)?
