@@ -1,6 +1,6 @@
-This is the `buptime` Blood 0.0.28 package.
+This is the `buptime` Blood 0.0.30 package.
 
-- The official 0.0.28 release archive requires AVX2 (Haswell/Zen or newer). This host has AVX2 and uses the installed official Blood 0.0.28 toolchain, so run `blood` normally without `BLOOD_CPU=generic`. On non-AVX2 hosts, use a generic Blood 0.0.28 build and export `BLOOD_CPU=generic` for every Blood command.
+- The official 0.0.30 release archive requires AVX2 (Haswell/Zen or newer). This host has AVX2 and uses the installed official Blood 0.0.30 toolchain, so run `blood` normally without `BLOOD_CPU=generic`. On non-AVX2 hosts, use a generic Blood 0.0.30 build and export `BLOOD_CPU=generic` for every Blood command.
 - Isolated environments that build generic binaries (Docker/CI) set `BLOOD_CPU=generic` explicitly; keep that setting there.
 - Build: `blood build --release -o buptime`
 - Test: `blood test`

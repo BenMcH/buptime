@@ -21,21 +21,21 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.blood
-          key: blood-toolchain-0.0.28-linux-x86_64
+          key: blood-toolchain-0.0.30-linux-x86_64
 
-      - name: Install Blood 0.0.28 and Clang
+      - name: Install Blood 0.0.30 and Clang
         run: |
           set -euo pipefail
-          if [ ! -x "$HOME/.blood/toolchains/v0.0.28/blood" ]; then
+          if [ ! -x "$HOME/.blood/toolchains/v0.0.30/blood" ]; then
             curl -fsSL -o /tmp/blood.tar.gz \
-              "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz"
-            echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
-            mkdir -p "$HOME/.blood/toolchains/v0.0.28"
-            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.28"
+              "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz"
+            echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tar.gz" | sha256sum -c -
+            mkdir -p "$HOME/.blood/toolchains/v0.0.30"
+            tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.30"
             rm -f /tmp/blood.tar.gz
           fi
           mkdir -p "$HOME/.blood/bin"
-          ln -sfn toolchains/v0.0.28 "$HOME/.blood/default"
+          ln -sfn toolchains/v0.0.30 "$HOME/.blood/default"
           ln -sfn ../default/blood "$HOME/.blood/bin/blood"
           ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

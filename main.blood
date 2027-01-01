@@ -38,7 +38,7 @@ priv fn serve_loop(
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let lraw: i32 = listener.borrow().raw_fd()
     let reactor: http.Reactor = http.Reactor.open(http.Config { max_body: 1_048_576u64 }, lraw, 1000u64) ?? return
-    let t: http.SocketTransport = http.SocketTransport { listener: lraw }
+    let t: http.SocketTransport = http.SocketTransport { listener: listener.borrow() }
     defer reactor.close_sockets(t)
     let date_cache: http.DateCache = http.DateCache.new()
     std.sys.Stdio.eprintln("buptime: listening on http://${host}:${port} (db=${db_path})")
